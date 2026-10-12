@@ -6,7 +6,7 @@
 
 React 19 + Vite（rolldown 打包）+ Tailwind CSS 4 + shadcn 风格组件（`components/ui/`），纯静态 SPA，无服务端渲染、无路由库（Tab 状态切换）。所有数据走同源 `/functions/v1/app?action=…`（`action` 必须在 URL query，不放 body），接口契约见 `DESIGN.md` §5。
 
-目录：`src/`（入口 `main.tsx`、`App.tsx`、`views/` 各页面与抽屉、`api.ts`/`types.ts`/`fees.ts`）· `components/ui/`（shadcn 组件）· `lib/` `hooks/` · `vendor/`（vendored shadcn Tailwind CSS + 许可证，`src/globals.css` 以 `@import "../vendor/…"` 引入）· `scripts/`（`build.mjs`、`check-node.mjs`、`m5-e2e.mjs`、`m6-e2e.mjs`）· `dev/`（`local-server.mjs`：内存假数据库跑**真后端** `functions/handler.mjs` 的本地 fixture API）。
+目录：`src/`（入口 `main.tsx`、`App.tsx`、`views/` 各页面与抽屉、`api.ts`/`types.ts`/`fees.ts`）· `components/ui/`（shadcn 组件）· `lib/` `hooks/` · `vendor/`（vendored shadcn Tailwind CSS + 许可证，`src/globals.css` 以 `@import "../vendor/…"` 引入）· `scripts/`（`build.mjs`、`check-node.mjs`、`m5-e2e.mjs`、`m6-e2e.mjs`、`m6-trade-e2e.mjs`）· `dev/`（`local-server.mjs`：内存假数据库跑**真后端** `functions/handler.mjs` 的本地 fixture API）。
 
 别名 `@` = 本目录（`vite.config.ts` 与 `tsconfig.json` 的 `paths` 一致），所以 `src/`、`components/` 必须在同一层，勿单独挪动。
 
@@ -37,7 +37,7 @@ PORT=8000 DB_DEV=memory node server.mjs
 npm run dev
 ```
 
-也可以用 `node dev/local-server.mjs`（同一套 handler + 持久化到 `dev/local-store.json` 的假 Supabase，行情打真实上游；该文件已 gitignore）。端到端断言：起一个后端后 `node scripts/m6-e2e.mjs`（默认打 `127.0.0.1:8011`，故常用 `PORT=8011 DB_DEV=memory node server.mjs`）。
+也可以用 `node dev/local-server.mjs`（同一套 handler + 持久化到 `dev/local-store.json` 的假 Supabase，行情打真实上游；该文件已 gitignore）。端到端断言：起一个后端后依次跑 `node scripts/m5-e2e.mjs`、`m6-e2e.mjs`、`m6-trade-e2e.mjs`（均默认打 `127.0.0.1:8011`，故常用 `PORT=8011 DB_DEV=memory node server.mjs`）。`m6-trade-e2e.mjs` 覆盖交易录入三条后端能力线：金额式申购（M6.4）、价格留空自动净值与 `navwait` 待补单（M6.2）、场内佣金（M6.1）；待补路径用「下一个周六」下单，断言与当日净值是否已公布无关。
 
 `package.json` 里的 `dev:function` / `check:function` 是 Qoder Sites（deno + `functions/index.ts`）时代遗留，本仓库无 deno 与该文件，**忽略即可**。
 

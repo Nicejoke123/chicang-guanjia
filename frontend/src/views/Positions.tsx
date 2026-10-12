@@ -11,6 +11,24 @@ import {
 
 const ASSET_TYPES = ["stock", "etf", "fund", "gold"] as const;
 
+// 流水行文案。待补净值单（source=navwait，后端 M6.2 自动净值 / M6.4 金额式申购）
+// 在净值公布前份额或价格未知：后端按「金额式」记账时 quantity=0 且 net_amount=投入金额，
+// 按「份额式」记账时 quantity 已知而 price=0。两种都要渲染成待确认文案，不能显示 0 @ 0。
+function describeTrade(t: TradeRow): { main: string; pending: boolean } {
+  const buy = t.side === "buy";
+  const qty = Number(t.quantity);
+  if (t.source === "navwait") {
+    if (qty === 0 && t.net_amount != null) {
+      return { main: `${buy ? "申购" : "赎回"} ¥${fmtNum(Number(t.net_amount))} · 份额待折算`, pending: true };
+    }
+    return { main: `${buy ? "买入" : "卖出"} ${fmtNum(qty, 4)} 份 · 净值待确认`, pending: true };
+  }
+  return {
+    main: `${buy ? "买入" : "卖出"} ${fmtNum(qty, 4)} @ ${fmtNum(Number(t.price))}`,
+    pending: false,
+  };
+}
+
 export default function Positions({
   userId, positions, feeDefaults, feeCfgByPos, onChanged, notify, addSignal,
 }: {
@@ -30,13 +48,17 @@ export default function Positions({
   const [confirmTrade, setConfirmTrade] = useState<TradeRow | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [trades, setTrades] = useState<TradeRow[]>([]);
+  const [tradesTick, setTradesTick] = useState(0);
   const [tab, setTab] = useState<string>("all");
 
+  // 流水列表在弹窗开关时会自动重取；删除流水/删除持仓不改变这些依赖，
+  // 故额外用 tradesTick 显式触发（否则删掉待补单后行仍留在界面上）。
   useEffect(() => {
     apiGet("trades", { user_id: userId })
       .then((d) => setTrades((d as { trades: TradeRow[] }).trades))
       .catch(() => setTrades([]));
-  }, [userId, showAdd, trading, dcaFor]);
+  }, [userId, showAdd, trading, dcaFor, tradesTick]);
+  const reloadTrades = () => setTradesTick((x) => x + 1);
 
   useEffect(() => {
     if (addSignal > 0) setShowAdd(true);
@@ -163,17 +185,22 @@ export default function Positions({
           <p className="text-xs text-muted-foreground">暂无交易流水</p>
         ) : (
           <div className="overflow-hidden rounded-lg border border-border">
-            {trades.slice(0, 15).map((t) => (
+            {trades.slice(0, 15).map((t) => {
+              const desc = describeTrade(t);
+              return (
               <div key={t.id} className="num flex items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs last:border-b-0 odd:bg-card even:bg-secondary/40">
                 <span className="min-w-0 truncate">
                   {t.trade_date} · {t.position_name}
                   {t.source === "dca" && (
                     <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] text-primary">定投</span>
                   )}
+                  {desc.pending && (
+                    <span className="ml-1 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-400">待确认净值</span>
+                  )}
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
                   <span className={t.side === "buy" ? "text-red-400" : "text-emerald-400"}>
-                    {t.side === "buy" ? "买入" : "卖出"} {fmtNum(Number(t.quantity), 4)} @ {fmtNum(Number(t.price))}
+                    {desc.main}
                   </span>
                   {t.fee != null && (
                     <span className="text-muted-foreground">
@@ -185,7 +212,8 @@ export default function Positions({
                     onClick={() => setConfirmTrade(t)}>删除</button>
                 </span>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -253,6 +281,7 @@ export default function Positions({
                   }
                   setConfirmDel(null);
                   notify("已删除", "ok");
+                  reloadTrades();
                   onChanged({ refresh: true });
                 } catch (e) {
                   notify(e instanceof ApiError ? e.message : "删除失败", "err");
@@ -264,9 +293,10 @@ export default function Positions({
       {confirmTrade && (
         <Modal title={`删除这笔流水？`} onClose={() => setConfirmTrade(null)}>
           <p className="text-sm text-muted-foreground">
-            {confirmTrade.trade_date} · {confirmTrade.position_name}：
-            {confirmTrade.side === "buy" ? "买入" : "卖出"} {fmtNum(Number(confirmTrade.quantity), 4)} @ {fmtNum(Number(confirmTrade.price))}
-            。删除后持仓份额与成本将按剩余流水自动重算。若这是定投生成的记录，该期不会再次自动生成。
+            {confirmTrade.trade_date} · {confirmTrade.position_name}：{describeTrade(confirmTrade).main}
+            。删除后持仓份额与成本将按剩余流水自动重算。
+            {confirmTrade.source === "dca" ? "若这是定投生成的记录，该期不会再次自动生成。" : ""}
+            {confirmTrade.source === "navwait" ? "这是待确认净值的记录，删除后该期不再自动补齐入账。" : ""}
           </p>
           <div className="mt-4 flex justify-end gap-2">
             <Button variant="outline" size="sm" onClick={() => setConfirmTrade(null)}>取消</Button>
@@ -276,6 +306,7 @@ export default function Positions({
                   await apiPost("delete_trade", { user_id: userId, id: confirmTrade.id });
                   setConfirmTrade(null);
                   notify("流水已删除，持仓已重算", "ok");
+                  reloadTrades();
                   onChanged({ refresh: true });
                 } catch (e) {
                   notify(e instanceof ApiError ? e.message : "删除失败", "err");
@@ -434,8 +465,10 @@ function Modal({ title, children, onClose }: {
   );
 }
 
-const Field = ({ label, children }: { label: string; children: React.ReactNode }) => (
-  <label className="block">
+const Field = ({ label, children, className }: {
+  label: string; children: React.ReactNode; className?: string;
+}) => (
+  <label className={className ? `block ${className}` : "block"}>
     <span className="mb-1.5 block text-xs text-muted-foreground">{label}</span>
     {children}
   </label>
@@ -453,6 +486,7 @@ function AddForm({ userId, onClose, onDone, notify }: {
   const [hits, setHits] = useState<LookupHit[]>([]);
   const [quantity, setQuantity] = useState("");
   const [cost, setCost] = useState("");
+  const [fee, setFee] = useState("");
   const [date, setDate] = useDateState();
   const [busy, setBusy] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -480,14 +514,16 @@ function AddForm({ userId, onClose, onDone, notify }: {
     if (busy) return;
     setBusy(true);
     try {
-      await apiPost("add_position", {
+      const body: Record<string, unknown> = {
         user_id: userId,
         code: assetType === "gold" ? "gold" : code.trim(),
         asset_type: assetType,
         quantity: quantity.trim() || (assetType === "gold" ? "1" : ""),
         cost_price: cost.trim(),
         opened_date: date,
-      });
+      };
+      if (assetType !== "fund" && fee.trim()) body.fee = fee.trim(); // 建仓佣金，计入成本
+      await apiPost("add_position", body);
       onDone("持仓已添加，正在重算建议…");
     } catch (e) {
       notify(e instanceof ApiError ? e.message : "添加失败", "err");
@@ -550,7 +586,17 @@ function AddForm({ userId, onClose, onDone, notify }: {
           <Field label={assetType === "gold" ? "每克成本（元）" : "成本价 / 买入净值"}>
             <Input inputMode="decimal" value={cost} onChange={(e) => setCost(e.target.value)} placeholder="0" />
           </Field>
+          {assetType !== "fund" && (
+            <Field label="建仓佣金（元，可选）" className="col-span-2">
+              <Input inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} placeholder="0" />
+            </Field>
+          )}
         </div>
+        {assetType !== "fund" && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            佣金会并入成本价（口径与券商摊薄成本一致）：成本 =（数量 × 成交价 + 佣金）/ 数量。
+          </p>
+        )}
         <Field label="买入日期">
           <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="num" />
         </Field>
@@ -578,27 +624,63 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
   onClose: () => void; onDone: (msg: string) => void;
   notify: (m: string, k?: "ok" | "err") => void;
 }) {
+  const isFund = position.asset_type === "fund";
   const [side, setSide] = useState<"buy" | "sell">("buy");
+  // 金额式申购（M6.4 / design 10.4）：手机上只知道「买 1000 元」，份额由后端按确认日净值折算
+  const [qtyMode, setQtyMode] = useState<"amount" | "shares">(isFund ? "amount" : "shares");
   const [price, setPrice] = useState("");
   const [quantity, setQuantity] = useState("");
+  const [amount, setAmount] = useState("");
+  const [fee, setFee] = useState("");
+  const [afterClose, setAfterClose] = useState(false);
   const [date, setDate] = useState(new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10));
   const [busy, setBusy] = useState(false);
 
+  const amountBuy = isFund && side === "buy" && qtyMode === "amount";
+  const amtN = Number(amount.replace(/[,，￥¥\s]/g, "")) || 0;
+  const qtyN = Number(quantity) || 0;
+  const priceN = Number(price) || 0;
+  const feeN = Number(fee) || 0;
+  // 场内：价格留空沿用旧口径代填当前现价；基金：留空即提交空值，由后端按确认日净值入账
+  const priceFilled = price.trim() || (isFund ? "" : String(position.price ?? ""));
+  const priceEff = Number(priceFilled) || 0;
+  // 费用预估用的净值参考：填了用填的，否则退回最新净值/估值
+  const navRef = priceN || Number(position.price) || position.est?.est_nav || 0;
+  const autoNav = isFund && !amountBuy && !price.trim();
+  const byNav = isFund && (amountBuy || autoNav);
+  const qtyOk = amountBuy ? amtN > 0 && amtN < 1e9 : qtyN > 0;
+  const priceOk = isFund || priceEff > 0;
+
   const submit = async () => {
-    if (busy) return;
+    if (busy || !qtyOk || !priceOk) return;
     setBusy(true);
     try {
-      const res = await apiPost("add_trade", {
+      const body: Record<string, unknown> = {
         user_id: userId, position_id: position.id, side,
-        price: price.trim() || String(position.price ?? ""),
-        quantity: quantity.trim(), trade_date: date,
-      }) as { fee?: string | null; net_amount?: string | null };
+        price: priceFilled, // 基金留空=提交空值 → 后端按确认净值；场内留空=代填现价
+        trade_date: date,
+      };
+      if (amountBuy) { body.quantity = ""; body.amount = String(amtN); }
+      else body.quantity = quantity.trim();
+      if (byNav && afterClose) body.after_close = true; // 显式 15 点后 → 顺延下一交易日
+      if (!isFund && fee.trim()) body.fee = fee.trim(); // 场内佣金（M6.1 后端 fee）
+      const res = await apiPost("add_trade", body) as {
+        fee?: string | null; net_amount?: string | null;
+        pending?: boolean; nav_date?: string; shares_added?: string;
+      };
+      if (res.pending) {
+        onDone(`已记为待确认单${res.nav_date ? `（确认日 ${res.nav_date}）` : ""}，净值公布后自动折算份额与成本`);
+        return;
+      }
       const feeNote = res.fee != null
         ? side === "sell" && res.net_amount != null
           ? `，预计赎回费 ¥${fmtNum(Number(res.fee))}，到账约 ¥${fmtNum(Number(res.net_amount))}`
           : `，申购费约 ¥${fmtNum(Number(res.fee))}`
         : "";
-      onDone(side === "buy" ? `买入已记录，成本自动加权（含费）${feeNote}` : `卖出已记录，持仓已更新${feeNote}`);
+      const navNote = amountBuy && res.shares_added != null
+        ? `，按 ${res.nav_date ?? "确认日"} 净值折算 ${fmtNum(Number(res.shares_added), 2)} 份`
+        : "";
+      onDone(side === "buy" ? `买入已记录，成本自动加权（含费）${feeNote}${navNote}` : `卖出已记录，持仓已更新${feeNote}`);
     } catch (e) {
       notify(e instanceof ApiError ? e.message : "提交失败", "err");
     } finally {
@@ -607,20 +689,35 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
   };
 
   const r2 = (n: number) => Math.round(n * 100) / 100;
-  const qtyN = Number(quantity) || 0;
-  const priceN = Number(price) || Number(position.price) || 0;
   let feePreview: string | null = null;
-  if (feeCfg && position.asset_type === "fund" && qtyN > 0 && priceN > 0) {
-    if (side === "buy") {
-      const net = r2(qtyN * priceN);
-      const fee = r2(net * feeCfg.subscribePct / 100);
-      feePreview = `申购费约 ¥${fmtNum(fee)}（${fmtNum(feeCfg.subscribePct, 2)}%），实付约 ¥${fmtNum(net + fee)}；净申购 ¥${fmtNum(net)}，成本按含费摊入`;
-    } else if (qtyN <= Number(position.quantity) + 1e-9) {
-      const est = sellFeeEstimate(buildBuyLots(positionTrades), qtyN, priceN, feeCfg, date);
-      feePreview = est.fee > 0
-        ? `按持有期 FIFO 预计赎回费 ¥${fmtNum(est.fee)}（约 ${fmtNum(est.pct, 2)}%），到手约 ¥${fmtNum(est.net)}`
-        : `按持有期 FIFO 免赎回费，预计到手 ¥${fmtNum(est.net)}`;
+  let feeSuffix = "（预估，以实际确认为准）";
+  if (isFund && feeCfg) {
+    if (amountBuy && amtN > 0) {
+      // 与后端同口径：净申购 = 金额 /(1+申购费率)，份额 = 净申购 /确认净值
+      const netAmt = r2(amtN / (1 + feeCfg.subscribePct / 100));
+      const feeAmt = r2(amtN - netAmt);
+      feePreview = `申购费 ¥${fmtNum(feeAmt)}（${fmtNum(feeCfg.subscribePct, 2)}%），净申购 ¥${fmtNum(netAmt)}`
+        + (navRef > 0
+          ? `；按净值 ${fmtNum(navRef)} 约可折 ${fmtNum(r2(netAmt / navRef), 2)} 份`
+          : "；份额待确认日净值折算");
+      feeSuffix = "（份额以确认日实际净值为准）";
+    } else if (qtyN > 0 && navRef > 0) {
+      if (side === "buy") {
+        const net = r2(qtyN * navRef);
+        const feeAmt = r2(net * feeCfg.subscribePct / 100);
+        feePreview = `申购费约 ¥${fmtNum(feeAmt)}（${fmtNum(feeCfg.subscribePct, 2)}%），实付约 ¥${fmtNum(net + feeAmt)}；净申购 ¥${fmtNum(net)}，成本按含费摊入`;
+      } else if (qtyN <= Number(position.quantity) + 1e-9) {
+        const est = sellFeeEstimate(buildBuyLots(positionTrades), qtyN, navRef, feeCfg, date);
+        feePreview = est.fee > 0
+          ? `按持有期 FIFO 预计赎回费 ¥${fmtNum(est.fee)}（约 ${fmtNum(est.pct, 2)}%），到手约 ¥${fmtNum(est.net)}`
+          : `按持有期 FIFO 免赎回费，预计到手 ¥${fmtNum(est.net)}`;
+      }
     }
+  } else if (!isFund && feeN > 0 && qtyN > 0 && priceEff > 0) {
+    feePreview = side === "buy"
+      ? `佣金 ¥${fmtNum(feeN)} 计入成本，含费成本约 ¥${fmtNum((qtyN * priceEff + feeN) / qtyN, 4)}`
+      : `佣金 ¥${fmtNum(feeN)} 从成交额扣除，到账约 ¥${fmtNum(r2(qtyN * priceEff - feeN))}`;
+    feeSuffix = "";
   }
 
   return (
@@ -644,31 +741,79 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
             </button>
           ))}
         </div>
+        {isFund && side === "buy" && (
+          <div className="grid grid-cols-2 gap-2">
+            {([["amount", "按金额（申购 ¥）"], ["shares", "按份额（确认份数）"]] as const).map(([k, lbl]) => (
+              <button key={k} type="button"
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  qtyMode === k
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border bg-secondary/40 text-muted-foreground"
+                }`}
+                onClick={() => setQtyMode(k)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-3">
-          <Field label={position.asset_type === "gold" ? "克数" : "数量 / 份额"}>
-            <Input inputMode="decimal" value={quantity} onChange={(e) => setQuantity(e.target.value)}
-              placeholder={`当前 ${fmtNum(Number(position.quantity), 4)}`} />
-          </Field>
-          <Field label={`成交价${position.asset_type === "fund" ? "（确认净值）" : ""}`}>
-            <Input inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)}
-              placeholder={position.price != null ? `现价 ${fmtNum(position.price)}` : "0"} />
-          </Field>
+          {amountBuy ? (
+            <Field label="申购金额（元）" className="col-span-2">
+              <Input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="1000" />
+            </Field>
+          ) : (
+            <>
+              <Field label={position.asset_type === "gold" ? "克数" : "数量 / 份额"}>
+                <Input inputMode="decimal" value={quantity} onChange={(e) => setQuantity(e.target.value)}
+                  placeholder={`当前 ${fmtNum(Number(position.quantity), 4)}`} />
+              </Field>
+              <Field label={isFund ? "成交净值（留空=按确认日净值）" : "成交价（留空=按现价）"}>
+                <Input inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)}
+                  placeholder={position.price != null ? `最新 ${fmtNum(position.price)}` : "0"} />
+              </Field>
+            </>
+          )}
+          {!isFund && (
+            <Field label="佣金（元，可选）" className="col-span-2">
+              <Input inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} placeholder="0" />
+            </Field>
+          )}
         </div>
         <Field label="交易日期">
           <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="num" />
         </Field>
+        {byNav && (
+          <>
+            <label className="flex items-center gap-2 rounded-lg bg-secondary/50 p-3 text-xs text-muted-foreground">
+              <input type="checkbox" checked={afterClose} onChange={(e) => setAfterClose(e.target.checked)}
+                className="h-4 w-4 shrink-0 accent-primary" />
+              <span>这是 15:00 之后下的单（确认日顺延到下一交易日）</span>
+            </label>
+            <p className="rounded-lg bg-secondary/50 p-3 text-xs leading-relaxed text-muted-foreground">
+              <b className="text-foreground">按确认日净值自动入账</b>：确认日 = 15:00 前下单取当日净值，15:00 后（或周末/节假日）顺延下一交易日。
+              净值一般当日 20:30 前后公布——已公布会立即折算份额与成本；尚未公布则先记一条<b className="text-foreground">待确认</b>流水，
+              净值一出来（刷新概览时）自动补齐份额、费用和持仓，无需再录一次。
+            </p>
+          </>
+        )}
+        {!isFund && !price.trim() && priceEff > 0 && quantity.trim() !== "" && (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            成交价留空 → 按当前现价 <b className="num text-foreground">{fmtNum(priceEff)}</b> 入账；
+            与券商实际成交价不同时，请手动填真实价格（佣金可另填）。
+          </p>
+        )}
         {feePreview && (
           <p className="rounded-lg bg-secondary/50 p-3 text-xs leading-relaxed text-muted-foreground">
-            {feePreview}（预估，以实际确认为准）
+            {feePreview}{feeSuffix}
           </p>
         )}
         <p className="text-xs leading-relaxed text-muted-foreground">
-          买入自动重算加权成本；卖出数量超持仓会被拒绝。
+          买入自动重算加权成本{isFund ? "（含申购费）" : "，佣金计入成本"}；卖出数量超持仓会被拒绝。
         </p>
         <div className="flex justify-end gap-2">
           <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
-          <Button size="sm" disabled={busy || !quantity.trim()} onClick={submit}>
-            {busy ? "提交中…" : "记录交易"}
+          <Button size="sm" disabled={busy || !qtyOk || !priceOk} onClick={submit}>
+            {busy ? "提交中…" : amountBuy ? "提交申购" : "记录交易"}
           </Button>
         </div>
       </div>
