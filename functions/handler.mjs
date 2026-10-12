@@ -250,10 +250,90 @@ async function billDcaPlans(supabase, userId, today) {
   return billed;
 }
 
+// ---------- auto NAV for manual fund trades (design 10.4) ----------
+// 15:00 截止规则：3 点前下单 → 当日净值；3 点后（或非交易日）→ 顺延下一交易日。
+// 录入约定：价格栏留空/填 0 = 自动取净值；历史单按「确认日」录入最直接。
+const isNavwait = (t) => t.source === "navwait";
+
+function navDateFor(tradeDate, afterClose, nowMinutes, today) {
+  if (afterClose === true) return nextWeekday(tradeDate); // 显式 3 点后
+  if (tradeDate === today) return nowMinutes >= 15 * 60 ? nextWeekday(tradeDate) : tradeDate; // 当天单按录入钟点
+  return tradeDate; // 历史单默认 3 点前；3 点后的请直接录下一交易日的日期（=确认日）
+}
+
+async function fetchNavOnDate(pureCode, dateStr) {
+  const navs = await fetchFundNavHistory(pureCode, 15).catch(() => []);
+  const hit = navs.find((d) => d.date === dateStr);
+  return hit && Number(hit.nav) > 0 ? Number(hit.nav) : null;
+}
+
+const NAVWAIT_KEY = (userId) => `navwait:${userId}`;
+async function getNavwait(supabase, userId) {
+  const v = await getRunState(supabase, NAVWAIT_KEY(userId));
+  return Array.isArray(v) ? v.filter((x) => x && x.tradeId) : [];
+}
+async function setNavwait(supabase, userId, list) {
+  await setRunState(supabase, NAVWAIT_KEY(userId), list);
+}
+
+// 补齐器：净值公布后回填价格/费用并更新持仓。dashboard/refresh 每次触发，幂等可重入。
+// exported for tests/ops scripts
+export async function resolvePendingNavTrades(supabase, userId, today) {
+  const list = await getNavwait(supabase, userId);
+  if (!list.length) return 0;
+  const remaining = [];
+  let filled = 0;
+  for (const item of [...list].sort((a, b) => (a.navDate < b.navDate ? -1 : 1))) {
+    if (item.navDate > today) { remaining.push(item); continue; } // 净值日未到
+    try {
+      const trade = (await selectWhere(supabase, "trades",
+        "id,position_id,side,quantity,source", { id: item.tradeId, user_id: userId }))[0];
+      if (!trade || trade.source !== "navwait") continue; // 已删/已补：自愈出队
+      const pos = (await selectWhere(supabase, "positions",
+        "code,quantity,cost_price,overrides", { id: trade.position_id, user_id: userId }))[0];
+      if (!pos) { remaining.push(item); continue; }
+      const nav = await fetchNavOnDate(pos.code.slice(1), item.navDate);
+      if (nav == null) { remaining.push(item); continue; } // 尚未公布，下轮再试
+      const [settingsRows] = await Promise.all([
+        selectWhere(supabase, "settings", "data", { user_id: userId }),
+      ]);
+      const cfg = feeConfig(settingsRows[0]?.data ?? {}, pos.overrides ?? {});
+      const q = Number(trade.quantity);
+      let qty = Number(pos.quantity), cost = Number(pos.cost_price), fee, net, newQty, newCost;
+      if (trade.side === "buy") {
+        net = round2(q * nav);
+        fee = round2(net * cfg.subscribePct / 100);
+        newCost = (qty * cost + net + fee) / (qty + q);
+        newQty = qty + q;
+      } else {
+        const rows = (await selectWhere(supabase, "trades", "side,quantity,trade_date,source",
+          { user_id: userId, position_id: trade.position_id }, ["trade_date", true]))
+          .filter((t) => !isNavwait(t));
+        const est = sellFeeEstimate(buildBuyLots(rows), q, nav, cfg, item.navDate);
+        fee = est.fee; net = est.net;
+        newQty = Math.max(0, qty - q); newCost = cost;
+      }
+      const upd = await supabase.from("trades").update({
+        price: String(nav), fee: String(fee), net_amount: String(net),
+        trade_date: item.navDate, source: "manual",
+      }).eq("id", trade.id).eq("user_id", userId);
+      if (upd.error) throw new Error("db_trades_update");
+      const r = await supabase.from("positions")
+        .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 8)), updated_at: new Date().toISOString() })
+        .eq("id", trade.position_id).eq("user_id", userId);
+      if (r.error) throw new Error("db_positions_update");
+      filled++;
+    } catch { remaining.push(item); } // 单条失败不阻断，下轮重试
+  }
+  if (remaining.length !== list.length) await setNavwait(supabase, userId, remaining);
+  return filled;
+}
+
 async function rebuildPositionFromTrades(supabase, userId, positionId) {
   // deterministic replay of remaining trades (used after a manual trade deletion)
-  const trades = await selectWhere(supabase, "trades", "side,price,quantity,fee",
-    { user_id: userId, position_id: positionId }, ["trade_date", true]);
+  // 待补净值单（source=navwait，price=0）不参与重放，补齐后按普通单入账
+  const trades = (await selectWhere(supabase, "trades", "side,price,quantity,fee,source",
+    { user_id: userId, position_id: positionId }, ["trade_date", true])).filter((t) => !isNavwait(t));
   let qty = 0, cost = 0;
   for (const t of trades) {
     const q = Number(t.quantity), p = Number(t.price);
@@ -371,7 +451,7 @@ async function regenerateAdvices(supabase, userId, realtime, { today, minutes })
     selectWhere(supabase, "positions",
       "id,code,name,asset_type,quantity,cost_price,opened_date,overrides", { user_id: userId }),
     selectWhere(supabase, "settings", "data", { user_id: userId }),
-    selectWhere(supabase, "trades", "position_id,side,trade_date,quantity", { user_id: userId }),
+    selectWhere(supabase, "trades", "position_id,side,trade_date,quantity,source", { user_id: userId }),
     selectWhere(supabase, "dca_plans", PLAN_COLS, { user_id: userId, status: "active" }),
   ]);
   const dcaByPos = Object.fromEntries(dcaRows.map((r) => [r.position_id, r]));
@@ -400,7 +480,7 @@ async function regenerateAdvices(supabase, userId, realtime, { today, minutes })
   const out = [];
   for (const e of enriched) {
     const posTrades = tradesAll
-      .filter((t) => t.position_id === e.p.id)
+      .filter((t) => t.position_id === e.p.id && !isNavwait(t)) // 待补净值单不进 FIFO/最后买入日
       .sort((a, b) => (a.trade_date < b.trade_date ? -1 : 1));
     const lastBuys = posTrades.filter((t) => t.side === "buy").map((t) => t.trade_date);
     const isFund = e.p.asset_type === "fund";
@@ -452,7 +532,7 @@ function dayPnlOf(row, trades) {
   let bQty = 0, bAmt = 0, bFee = 0, sQty = 0, sAmt = 0;
   for (const t of trades) {
     const q = Number(t.quantity), p = Number(t.price);
-    if (!(q > 0) || !Number.isFinite(p)) continue;
+    if (!(q > 0) || !(p > 0)) continue; // 无价/待补净值的流水不计
     if (t.side === "buy") { bQty += q; bAmt += q * p; bFee += Number(t.fee) || 0; }
     else { sQty += q; sAmt += q * p; }
   }
@@ -573,7 +653,11 @@ async function route(action, method, request, supabase, url) {
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);    if (action === "dashboard") {
       const parts0 = cnParts();
-      try { await billDcaPlans(supabase, uid, parts0.today); } catch { /* billing must never break viewing */ }
+      try {
+        await billDcaPlans(supabase, uid, parts0.today);
+        // 自动净值待补单：净值公布后回填（不阻断查看）
+        await resolvePendingNavTrades(supabase, uid, parts0.today);
+      } catch { /* billing must never break viewing */ }
       const [positions, advToday, dcaRows, settingsRows, todayTrades] = await Promise.all([
         selectWhere(supabase, "positions",
           "id,code,name,asset_type,quantity,cost_price,opened_date,overrides", { user_id: uid }),
@@ -884,8 +968,9 @@ async function route(action, method, request, supabase, url) {
       }
     }
     const billed = await billDcaPlans(supabase, uid, parts.today);
+    const navFilled = await resolvePendingNavTrades(supabase, uid, parts.today);
     const { totalValue } = await regenerateAdvices(supabase, uid, realtime, parts);
-    return json({ ok: true, realtime, regenerated_at: parts.today, total_value: totalValue, dca_billed: billed });
+    return json({ ok: true, realtime, regenerated_at: parts.today, total_value: totalValue, dca_billed: billed, nav_filled: navFilled });
   }
 
   if (action === "add_position") {
@@ -1014,13 +1099,16 @@ async function route(action, method, request, supabase, url) {
     const price = amountStr(body.price);
     const quantity = amountStr(body.quantity);
     const tradeDate = String(body.trade_date ?? "");
-    if (!price || !quantity || !DATE_RE.test(tradeDate)) {
+    if (!quantity || !DATE_RE.test(tradeDate)) {
       return json({ error: "invalid_trade", ok: false }, 400);
     }
     if (side === "sell" && tradeDate > parts.today) return json({ error: "invalid_date", ok: false }, 400);
     const pos = await selectWhere(supabase, "positions",
-      "id,asset_type,quantity,cost_price,overrides", { id: pid, user_id: uid });
+      "id,asset_type,code,quantity,cost_price,overrides", { id: pid, user_id: uid });
     if (!pos.length) return json({ error: "not_found", ok: false }, 404);
+    // 基金交易价格留空/填 0 = 自动取净值（design 10.4）；场内仍必须填价
+    const autoNav = pos[0].asset_type === "fund" && !price;
+    if (!price && !autoNav) return json({ error: "invalid_trade", ok: false }, 400);
     const qty = Number(pos[0].quantity), cost = Number(pos[0].cost_price);
     const qtyN = Number(quantity), priceN = Number(price);
     if (side === "sell" && quantity > qty + 1e-9) {
@@ -1031,13 +1119,60 @@ async function route(action, method, request, supabase, url) {
     if (Number.isNaN(feeIn)) return json({ error: "invalid_fee", ok: false }, 400);
     if (pos[0].asset_type === "fund") {
       // OTC fund subscription/redemption fees (design 10.2); FIFO lots from trade history
-      const [settingsRows, tradeRows] = await Promise.all([
+      // （待补净值单不进 FIFO，防止 0 价污染持有天数）
+      const [settingsRows, tradeRowsAll] = await Promise.all([
         selectWhere(supabase, "settings", "data", { user_id: uid }),
-        selectWhere(supabase, "trades", "side,quantity,trade_date", { user_id: uid, position_id: pid },
+        selectWhere(supabase, "trades", "side,quantity,trade_date,source", { user_id: uid, position_id: pid },
           ["trade_date", true]),
       ]);
+      const tradeRows = tradeRowsAll.filter((t) => !isNavwait(t));
       const cfg = feeConfig(settingsRows[0]?.data ?? {}, pos[0].overrides ?? {});
       const lots = buildBuyLots(tradeRows);
+      if (autoNav) {
+        // 确认净值日：3 点前=当日；3 点后顺延下一交易日（design 10.4）
+        const navDate = navDateFor(tradeDate, body.after_close === true, parts.minutes, parts.today);
+        const nav = await fetchNavOnDate(pos[0].code.slice(1), navDate);
+        if (nav != null) {
+          // 净值已公布：按确认日立即入账
+          if (side === "buy") {
+            net = round2(qtyN * nav);
+            fee = round2(net * cfg.subscribePct / 100);
+            newCost = (qty * cost + net + fee) / (qty + qtyN);
+            newQty = qty + qtyN;
+          } else {
+            const est = sellFeeEstimate(lots, qtyN, nav, cfg, navDate);
+            fee = est.fee; net = est.net;
+            newQty = Math.max(0, qty - qtyN); newCost = cost;
+          }
+          await insertRow(supabase, "trades", {
+            id: crypto.randomUUID(), user_id: uid, position_id: pid, side, price: String(nav),
+            quantity: String(quantity), trade_date: navDate, source: "manual",
+            fee: String(fee), net_amount: String(net), created_at: new Date().toISOString(),
+          });
+          const r = await supabase.from("positions")
+            .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 8)), updated_at: new Date().toISOString() })
+            .eq("id", pid).eq("user_id", uid);
+          if (r.error) throw new Error("db_positions_update");
+          return json({
+            ok: true, quantity: String(round(newQty)), cost_price: String(round(newCost, 8)),
+            fee: String(fee), net_amount: String(net), nav_date: navDate, pending: false,
+          });
+        }
+        // 净值未公布（约 20:30 前或节假日）：先记待补单，持仓不动，公布后自动补齐
+        const tradeId = crypto.randomUUID();
+        await insertRow(supabase, "trades", {
+          id: tradeId, user_id: uid, position_id: pid, side, price: "0",
+          quantity: String(quantity), trade_date: tradeDate, source: "navwait",
+          fee: null, net_amount: null, created_at: new Date().toISOString(),
+        });
+        const list = await getNavwait(supabase, uid);
+        list.push({ tradeId, positionId: pid, side, quantity, navDate, pureCode: pos[0].code.slice(1) });
+        await setNavwait(supabase, uid, list);
+        return json({
+          ok: true, pending: true, nav_date: navDate,
+          quantity: String(round(qty)), cost_price: String(round(cost, 8)),
+        });
+      }
       if (side === "buy") {
         net = round2(qtyN * priceN);
         fee = round2(net * cfg.subscribePct / 100);
@@ -1157,9 +1292,14 @@ async function route(action, method, request, supabase, url) {
     const tid = body.id;
     if (!UUID_RE.test(tid ?? "")) return json({ error: "invalid_id", ok: false }, 400);
     const t = await supabase.from("trades").delete()
-      .eq("id", tid).eq("user_id", uid).select("position_id").maybeSingle();
+      .eq("id", tid).eq("user_id", uid).select("position_id,source").maybeSingle();
     if (t.error) throw new Error("db_trades_delete");
     if (!t.data) return json({ error: "not_found", ok: false }, 404);
+    if (t.data.source === "navwait") {
+      // 待补净值单：同步出队（普通单走下面的重放重算）
+      const list = (await getNavwait(supabase, uid)).filter((x) => x.tradeId !== tid);
+      await setNavwait(supabase, uid, list);
+    }
     const rebuilt = await rebuildPositionFromTrades(supabase, uid, t.data.position_id);
     return json({ ok: true, ...rebuilt });
   }

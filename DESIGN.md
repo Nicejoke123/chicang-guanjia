@@ -29,6 +29,7 @@
 | M5 | 场外基金手续费（申购/赎回 FIFO、实付/到账净额） | `migrate-m5.sql`：trades.fee、trades.net_amount |
 | M6 | 「今日收益」Tab（design 11，只读，无 DDL） | 无 |
 | M6.1（2026-10-12） | 今日盈亏对齐券商口径、场内佣金录入、成本 8 位精度、联接基金目标 ETF 估算（§6.9） | 无 DDL（复用 trades.fee/net_amount）；run_state 换 `fundmeta3:` key |
+| M6.2（2026-10-12） | 基金买卖自动净值：价格留空/0 → 按 15:00 截止规则取确认日净值，未公布先记待补、公布后自动回填（§6.10） | 无 DDL（trades.source 复用 `navwait` 值）；run_state 增 `navwait:{userId}` |
 
 ### 1.3 技术栈
 
@@ -481,6 +482,28 @@ snapshots（按 code 全局共享，跨用户）
 7. **粗估覆盖门槛 20% → 15%**（`EST_MIN_COVERAGE`）：f002834（19.2%）纳入；债基/低仓位仍不估。
 8. **QDII 指数联接兜底**：目标 ETF 不在 A 股行情源时，按名称关键词（恒生科技/纳指100/恒生指数）映射已验证的海外指数；仅对 ftype 为「指数型」的基金生效，主动基金不受影响。
 9. **delete_position 级联清理 dca_plans**（残留计划会一直挂在列表里）。
+
+### 6.10 基金买卖自动净值（M6.2，design 10.4）
+
+**动机**：场外基金申购/赎回按净值成交，15:00 截止决定用哪天净值；用户补录时不想手查净值。
+
+**语义**（仅 `asset_type=fund` 的 add_trade）：
+
+- **触发**：`price` 留空或 `0` → 自动净值模式；填了正常价格 → 完全走原手动路径（向后兼容）。
+- **确认净值日 navDate**（`navDateFor`）：`after_close:true`（API 参数，3 点后）→ `nextWeekday(tradeDate)`；
+  未提供时——当天单按**录入钟点**推断（≥15:00 视为 3 点后）；历史单默认 3 点前（3 点后的直接录下一交易日=确认日）。
+- **净值已公布** → 按 navDate 立即入账：trade_date 存 navDate（确认日），申购费/赎回费照旧自动计算，持仓照旧更新；
+  响应 `{ok, nav_date, pending:false}`。
+- **未公布**（约 20:30 前或节假日）→ 记**待补单**：trades 落库 `source:'navwait'`、price='0'，**持仓不动**；
+  待补队列写 run_state `navwait:{userId}`（数组 {tradeId, navDate,…}）；响应 `{ok, pending:true, nav_date}`。
+- **补齐器 `resolvePendingNavTrades`**：dashboard/refresh 每次触发。按 navDate 升序逐条：查净值（东财）
+  → 回填 price/fee/net、trade_date=navDate、source→'manual'，并按 side 更新持仓（买：加权成本含费；卖：FIFO 赎回费）。
+  未公布继续保留，删除自愈（trade 不存在即出队）。
+
+**隔离约定**：`source='navwait'` 的流水**不参与** FIFO lots（buildBuyLots 输入过滤）、账本重放（rebuildPositionFromTrades）、
+建议引擎（regenerateAdvices 的 posTrades）、今日盈亏分段（dayPnlOf 跳过 price≤0）——防止 0 价污染成本与费率档。
+
+**边界**：交易日内 navDate 按周末顺延（无节假日表，§11-4 同源限制）；待补卖出若与后续持仓冲突会一直重试（显示价 0），可删除重录。
 
 ---
 
