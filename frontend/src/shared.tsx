@@ -74,6 +74,13 @@ export function groupAdvicesByType(list: Advice[]) {
 
 export const fmtMoney = (n: number | null | undefined) =>
   n == null ? "--" : `¥${n.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}`;
+// M9 日期回显：一律显示具体日期（避免"第二天/第三天"与交易日混淆）
+export const fmtMD = (s?: string | null) => (s ? s.slice(5).replace("-", "-") : "--");
+const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+export const weekdayCN = (s?: string | null) => {
+  if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  return WEEKDAYS[new Date(`${s}T00:00:00Z`).getUTCDay()];
+};
 export const fmtNum = (n: number | null | undefined, d = 3) =>
   n == null ? "--" : n.toLocaleString("zh-CN", { maximumFractionDigits: d });
 export const fmtPct = (n: number | null | undefined, sign = true) =>

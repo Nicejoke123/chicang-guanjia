@@ -213,5 +213,141 @@ let autoNavPrice = null;
   ok(nav > 0.5 && nav < 10, "赎回净额+费用 = 份额×净值", String(nav.toFixed(4)));
 }
 
+// ================= M9：3 点前 / 3 点后分档 + 「哪天能看到收益」 =================
+const navDates = (params = {}) => get("navdates", params);
+{
+  const early = await navDates({ date: lastTd, after_close: "false" });
+  ok(early.body.ok === true && early.body.is_trading_day === true
+    && early.body.nav_date === lastTd && early.body.deferred === false,
+    "navdates 3点前：确认净值日=下单当日", JSON.stringify(early.body));
+  ok(early.body.publish_date === addDays(lastTd, 1),
+    "3点前 → 当晚公布，次一个自然日起可见收益", String(early.body.publish_date));
+
+  const late = await navDates({ date: lastTd, after_close: "true" });
+  ok(late.body.nav_date === nextTradingDay(lastTd) && late.body.deferred === true
+    && late.body.is_trading_day === true,
+    "navdates 3点后：确认日顺延下一交易日", JSON.stringify(late.body));
+  ok(late.body.publish_date === addDays(nextTradingDay(lastTd), 1),
+    "3点后 → 可见日再晚一个自然日", String(late.body.publish_date));
+
+  const sat = await navDates({ date: orderSat });
+  ok(sat.body.is_trading_day === false && sat.body.nav_date === satNavDate
+    && sat.body.deferred === true,
+    "navdates 周六单：确认日=下一交易日", JSON.stringify(sat.body));
+  ok(sat.body.publish_date === addDays(satNavDate, 1), "周六单可见日=确认日+1",
+    String(sat.body.publish_date));
+
+  const qdii = await navDates({ date: lastTd, after_close: "false", qdii: "true" });
+  ok(qdii.body.qdii === true && qdii.body.publish_date === addDays(lastTd, 2),
+    "QDII 净值 T+2 公布 → 可见日再多一天", JSON.stringify(qdii.body));
+
+  const legacy = await navDates({ date: lastTd });
+  ok(legacy.body.nav_date === lastTd,
+    "缺省分档：历史日期不被当下钟点改写（旧客户端口径不变）", JSON.stringify(legacy.body));
+
+  const bad = await navDates({ date: "2026-13-99" });
+  ok(bad.status === 400 && bad.body.error === "invalid_date", "navdates 拒绝伪日期",
+    JSON.stringify(bad.body));
+  const far = await navDates({ date: "2020-01-01" });
+  ok(far.status === 400 && far.body.error === "invalid_date", "navdates 拒绝超窗口日期",
+    String(far.status));
+
+  const omit = await navDates();
+  ok(omit.body.ok === true && omit.body.trade_date === today,
+    "navdates 缺省按今日", JSON.stringify(omit.body).slice(0, 160));
+
+  const viaCode = await navDates({ date: lastTd, after_close: "false", code: "f017437" });
+  // 与既有净值断言同源：都依赖真实基金档案接口，qdii 由后端 fundMeta 判定
+  ok(viaCode.body.ok === true && viaCode.body.qdii === true
+    && viaCode.body.publish_date === addDays(lastTd, 2),
+    "navdates 带 code：后端按基金档案判 QDII（前端不复算日历）", JSON.stringify(viaCode.body));
+  const bareCode = await navDates({ date: lastTd, after_close: "false", code: "017437" });
+  ok(bareCode.body.qdii === false && bareCode.body.publish_date === addDays(lastTd, 1),
+    "非 f 前缀 code 不做档案查询，按国内口径（前端须透传持仓 code）",
+    JSON.stringify(bareCode.body));
+}
+
+// ---------------- add_trade 显式分档：两档确认日不同 ----------------
+{
+  const before = await get("trades", { user_id: uid });
+  const seen = new Set(before.body.trades.map((x) => x.id));
+  const qBefore = Number((await get("dashboard", { user_id: uid })).body.positions
+    .find((p) => String(p.code).includes("110020")).quantity);
+
+  const tEarly = await post("add_trade", { user_id: uid, position_id: fundAId, side: "buy",
+    price: "", quantity: "50", trade_date: lastTd, after_close: false });
+  const tLate = await post("add_trade", { user_id: uid, position_id: fundAId, side: "buy",
+    price: "", quantity: "50", trade_date: lastTd, after_close: true });
+  ok(tEarly.body.ok === true && tLate.body.ok === true, "同一日期两档均可录入",
+    JSON.stringify(tLate.body).slice(0, 140));
+  ok(tEarly.body.nav_date === lastTd && tLate.body.nav_date === nextTradingDay(lastTd),
+    "after_close 显式改写确认净值日", `${tEarly.body.nav_date} / ${tLate.body.nav_date}`);
+  ok(tEarly.body.pending === false, "3点前单：确认日净值已公布→立即入账",
+    String(tEarly.body.pending));
+  if (tLate.body.pending === true) {
+    ok(tLate.body.publish_date === addDays(tLate.body.nav_date, 1)
+      || (tLate.body.qdii && tLate.body.publish_date === addDays(tLate.body.nav_date, 2)),
+      "3点后单：待确认响应带出自动入账日", JSON.stringify(tLate.body));
+  } else {
+    ok(tLate.body.nav_date > tEarly.body.nav_date, "3点后单顺延（当日净值已公布则立即入账）",
+      JSON.stringify(tLate.body).slice(0, 140));
+  }
+
+  const after = await get("trades", { user_id: uid });
+  const newIds = after.body.trades.filter((x) => !seen.has(x.id)).map((x) => x.id);
+  ok(newIds.length === 2, "两档各生成一条流水", String(newIds.length));
+  for (const id of newIds) await post("delete_trade", { user_id: uid, id });
+  const cleaned = await get("dashboard", { user_id: uid });
+  ok(Number(cleaned.body.positions.find((p) => String(p.code).includes("110020")).quantity)
+    === qBefore, "清理分档测试单后持仓回到原值");
+}
+
+// ---------------- 待确认单 / 流水行 / 今日页的可见日 ----------------
+{
+  const amtOrder = await post("add_trade", { user_id: uid, position_id: fundBId, side: "buy",
+    price: "", quantity: "", amount: 300, trade_date: orderSat });
+  ok(amtOrder.body.pending === true && amtOrder.body.nav_date === satNavDate,
+    "金额式周末单：确认日 = 下个交易日", JSON.stringify(amtOrder.body).slice(0, 160));
+  ok(amtOrder.body.publish_date === addDays(satNavDate, amtOrder.body.qdii ? 2 : 1),
+    "金额式待确认单带出「哪天自动入账」", String(amtOrder.body.publish_date));
+
+  const tr = await get("trades", { user_id: uid });
+  const row = tr.body.trades.find((x) => x.source === "navwait" && x.position_id === fundBId);
+  ok(row && row.nav_date === satNavDate
+    && row.publish_date === addDays(satNavDate, amtOrder.body.qdii ? 2 : 1),
+    "流水接口给 navwait 行补出 nav_date/publish_date（不加表列）", JSON.stringify(row));
+  const plain = tr.body.trades.find((x) => x.source !== "navwait");
+  ok(plain && plain.publish_date === undefined, "普通流水不掺可见日", JSON.stringify(plain));
+  if (row) await post("delete_trade", { user_id: uid, id: row.id });
+
+  // 今日页 pending 行：单独用一只净值滞后的 QDII 基金验证（不污染主用户持仓计数）
+  const u2 = await post("create_user", { name: `可见日${Date.now()}` });
+  const uid2 = u2.body.user.id;
+  await post("add_position", { user_id: uid2, code: "017437", asset_type: "fund",
+    quantity: "100", cost_price: "1.5", opened_date: "2026-06-01" });
+  const t2 = await get("today", { user_id: uid2 });
+  const q = (t2.body.groups ?? []).flatMap((g) => g.rows).find((r) => String(r.code).includes("017437"));
+  ok(q && q.status === "pending" && /^\d{4}-\d{2}-\d{2}$/.test(q.visible_date ?? "")
+    && q.visible_date > (q.ref_date ?? ""),
+    "今日页 pending 基金行给出预计可见日",
+    JSON.stringify(q && [q.status, q.ref_date, q.visible_date]));
+  if (q?.visible_date) {
+    const expVisible = addDays(nextTradingDay(q.ref_date ?? t2.body.anchor_date), q.is_qdii ? 2 : 1);
+    ok(q.visible_date === expVisible, "今日页可见日与 navdates 同口径（QDII 再晚一天）",
+      `${q.visible_date} vs ${expVisible}（is_qdii=${q.is_qdii}）`);
+  }
+
+  const t = await get("today", { user_id: uid });
+  const fundRows = (t.body.groups ?? []).filter((g) => g.type === "fund").flatMap((g) => g.rows);
+  const pend = fundRows.filter((r) => r.status === "pending");
+  if (!pend.length) console.log("INFO 今日页暂无 pending 基金行（可见日断言为空集通过）");
+  ok(pend.every((r) => typeof r.visible_date === "string"
+    && /^\d{4}-\d{2}-\d{2}$/.test(r.visible_date) && r.visible_date > (r.ref_date ?? "")),
+    "今日页 pending 基金行标出预计可见日", JSON.stringify(pend.map((r) => [r.code, r.ref_date, r.visible_date])));
+  ok(fundRows.filter((r) => r.status !== "pending").every((r) => r.visible_date == null),
+    "非 pending 行不带可见日（避免误导）",
+    JSON.stringify(fundRows.filter((r) => r.visible_date != null).map((r) => [r.code, r.status])));
+}
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

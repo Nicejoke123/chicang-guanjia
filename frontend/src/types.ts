@@ -80,6 +80,9 @@ export interface TradeRow {
   source?: string;
   fee?: string | null;
   net_amount?: string | null;
+  // M9：仅 source="navwait" 的行返回——确认净值日 / 预计自动入账（收益可见）日
+  nav_date?: string | null;
+  publish_date?: string | null;
 }
 
 // M6 今日收益（design 11.3）
@@ -106,6 +109,7 @@ export interface TodayRow {
   pnl_amount?: number | null;
   days_held?: number | null;
   advice?: TodayAdvice | null;
+  visible_date?: string | null; // M9：pending 行的预计收益可见日（下一个待公布净值日的次日）
 }
 export interface TodayGroup {
   type: "fund" | "etf" | "gold" | "stock";

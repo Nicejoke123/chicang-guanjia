@@ -292,9 +292,17 @@ const isNavwait = (t) => t.source === "navwait";
 function navDateFor(tradeDate, afterClose, nowMinutes, today) {
   if (!isTradingDayOf(tradeDate)) return nextTradingDay(tradeDate); // 非交易日（周末/节假日）下单 → 顺延
   if (afterClose === true) return nextTradingDay(tradeDate); // 显式 3 点后
+  if (afterClose === false) return tradeDate; // 显式 3 点前（M9 分档控件；不再被录入钟点改写）
   if (tradeDate === today && nowMinutes >= 15 * 60) return nextTradingDay(tradeDate); // 当天单按录入钟点
   return tradeDate; // 历史单默认 3 点前；3 点后的请直接录下一交易日的日期（=确认日）
 }
+
+// 收益可见日（M9 口径）：确认净值日的净值当晚约 20:30 后陆续公布，故次日起可见该笔收益；
+// QDII/海外标的净值发布通常再晚一天 → 确认日 +2。纯自然日推算，与 isTradingDay 无关（周末也照样能看到）。
+function publishDateFor(navDate, qdii) { return addDays(navDate, qdii ? 2 : 1); }
+
+// 显式三态：未传 = 按钟点自动判定（旧客户端口径不变）；传了 = 用户明确选的 3 点前/后
+const afterCloseFlag = (v) => (v === true || v === "true" ? true : v === false || v === "false" ? false : undefined);
 
 async function fetchNavOnDate(pureCode, dateStr) {
   const navs = await fetchFundNavHistory(pureCode, 15).catch(() => []);
@@ -698,6 +706,33 @@ async function route(action, method, request, supabase, url) {
       return json({ ok: true, points: data.slice(0, days).reverse()
         .map((s) => ({ date: s.snapshot_date, price: s.price })) });
     }
+    if (action === "navdates") {
+      // 基金「3 点前 / 3 点后」→ 确认净值日 / 预计收益可见日（M9，design 6.12）。
+      // 休市表在后端（M6.3），前端不复制日历以免口径漂移；纯日历推算、不落库、不含用户数据，
+      // 故与 holdings/fundinfo/history 同区免 user_id。
+      const parts = cnParts();
+      const date = (url.searchParams.get("date") ?? "").trim() || parts.today;
+      // 只允许真实可解析、且落在合理窗口内的日期（否则 nextTradingDay 会一路跳过 Invalid Date）
+      if (!DATE_RE.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))
+        || date < addDays(parts.today, -1095) || date > addDays(parts.today, 365)) {
+        return json({ error: "invalid_date", ok: false }, 400);
+      }
+      let qdii = url.searchParams.get("qdii") === "true";
+      // 带 code 时由后端判 QDII（前端不复制判定规则）；fundMeta 有 7 天缓存，热路径通常零上游调用
+      const codeRaw = (url.searchParams.get("code") ?? "").trim();
+      if (!qdii && isFundCode(codeRaw)) {
+        try { qdii = !!(await fundMeta(supabase, codeRaw, null)).qdii; } catch { /* 档案取不到按国内口径 */ }
+      }
+      const afterClose = afterCloseFlag(url.searchParams.get("after_close")); // 缺省 = 按当下钟点自动判定
+      const navDate = navDateFor(date, afterClose, parts.minutes, parts.today);
+      return json({
+        ok: true, trade_date: date,
+        is_trading_day: isTradingDayOf(date),
+        after_close: afterClose ?? (date === parts.today && parts.minutes >= 15 * 60),
+        nav_date: navDate, deferred: navDate !== date,
+        publish_date: publishDateFor(navDate, qdii), qdii,
+      });
+    }
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);    if (action === "dashboard") {
       const parts0 = cnParts();
@@ -886,6 +921,9 @@ async function route(action, method, request, supabase, url) {
                 row.day_amount = prev != null ? round2((nav - prev) * qty) : null;
                 row.ref_date = navDate;
                 row.market_value = round2(nav * qty);
+                // M9：下一个待公布净值日 = ref_date 的下一交易日，当晚公布 → 次日起可见（QDII 再晚一天）
+                row.visible_date = publishDateFor(nextTradingDay(row.ref_date ?? anchor),
+                  !!qdiiByCode[p.code]);
               }
             }
           } else {
@@ -947,7 +985,14 @@ async function route(action, method, request, supabase, url) {
         "id,position_id,side,price,quantity,trade_date,source,fee,net_amount", { user_id: uid }, ["trade_date", false]);
       const positions = await selectWhere(supabase, "positions", "id,name,code", { user_id: uid });
       const names = Object.fromEntries(positions.map((p) => [p.id, p.name]));
-      return json({ ok: true, trades: data.map((t) => ({ ...t, position_name: names[t.position_id] ?? t.position_id })) });
+      // M9：待补净值单把「哪天自动入账」带出来——navDate/publishDate 存在 run_state 队列里，不加表列
+      const queue = data.some(isNavwait) ? await getNavwait(supabase, uid) : [];
+      const qByTrade = Object.fromEntries(queue.map((x) => [x.tradeId, x]));
+      return json({ ok: true, trades: data.map((t) => ({
+        ...t, position_name: names[t.position_id] ?? t.position_id,
+        ...(isNavwait(t) ? { nav_date: qByTrade[t.id]?.navDate ?? null,
+          publish_date: qByTrade[t.id]?.publishDate ?? null } : {}),
+      })) });
     }
     if (action === "dcas") {
       const [plans, positions] = await Promise.all([
@@ -1146,12 +1191,12 @@ async function route(action, method, request, supabase, url) {
     }
     const price = amountStr(body.price);
     const tradeDate = String(body.trade_date ?? "");
-    if (!DATE_RE.test(tradeDate)) {
+    if (!DATE_RE.test(tradeDate) || Number.isNaN(Date.parse(`${tradeDate}T00:00:00Z`))) {
       return json({ error: "invalid_trade", ok: false }, 400);
     }
     if (side === "sell" && tradeDate > parts.today) return json({ error: "invalid_date", ok: false }, 400);
     const pos = await selectWhere(supabase, "positions",
-      "id,asset_type,code,quantity,cost_price,overrides", { id: pid, user_id: uid });
+      "id,asset_type,name,code,quantity,cost_price,overrides", { id: pid, user_id: uid });
     if (!pos.length) return json({ error: "not_found", ok: false }, 404);
     // 金额式基金买入（design 10.4）：申购时只知道投入金额，份额由确认净值折算。
     // 录入约定：份额栏填「1000元」/「¥1000」（前端原样透传），或 API 直传 amount 且份额留空。
@@ -1170,6 +1215,15 @@ async function route(action, method, request, supabase, url) {
     // 基金交易价格填 0 = 自动取净值（design 10.4；前端留空会代填当前净值，必须显式填 0）；场内仍必须填价
     const autoNav = pos[0].asset_type === "fund" && !price;
     if (!price && !autoNav && !amountMode) return json({ error: "invalid_trade", ok: false }, 400);
+    // M9：分档录入——前端「3 点前 / 3 点后」显式传 after_close=true/false；缺省（旧客户端）仍按录入钟点判定
+    const afterCloseIn = afterCloseFlag(body.after_close);
+    const fundNavDate = navDateFor(tradeDate, afterCloseIn, parts.minutes, parts.today); // 纯日历推算，零成本
+    // 待确认单才用：净值一般确认日当晚 20:30 后公布 → 次日可见收益；QDII 再晚一天
+    async function fundPublishDate() {
+      let isQdii = false;
+      try { isQdii = !!(await fundMeta(supabase, pos[0].code, pos[0].name)).qdii; } catch { /* 档案取不到按国内口径 */ }
+      return { qdii: isQdii, publish_date: publishDateFor(fundNavDate, isQdii) };
+    }
     const qty = Number(pos[0].quantity), cost = Number(pos[0].cost_price);
     const qtyN = Number(quantity), priceN = Number(price);
     if (side === "sell" && quantity > qty + 1e-9) {
@@ -1191,7 +1245,7 @@ async function route(action, method, request, supabase, url) {
       const lots = buildBuyLots(tradeRows);
       if (amountMode) {
         // 金额式买入：份额 = (金额/(1+申购费率))/确认净值，与定投计费同口径（billDcaPlans）
-        const navDate = navDateFor(tradeDate, body.after_close === true, parts.minutes, parts.today);
+        const navDate = fundNavDate; // M9：3 点前/3 后由 afterCloseIn 决定（旧客户端未传仍按钟点）
         const nav = await fetchNavOnDate(pos[0].code.slice(1), navDate);
         const gross = round2(buyAmount);
         if (nav != null) {
@@ -1218,6 +1272,7 @@ async function route(action, method, request, supabase, url) {
           });
         }
         // 净值未公布：先记待补单（份额未知记 0，净额=已知投入金额），公布后自动折算份额
+        const pubA = await fundPublishDate();
         const tradeId = crypto.randomUUID();
         await insertRow(supabase, "trades", {
           id: tradeId, user_id: uid, position_id: pid, side: "buy", price: "0",
@@ -1225,16 +1280,18 @@ async function route(action, method, request, supabase, url) {
           fee: null, net_amount: String(gross), created_at: new Date().toISOString(),
         });
         const list = await getNavwait(supabase, uid);
-        list.push({ tradeId, positionId: pid, side: "buy", kind: "amount", amount: gross, navDate, pureCode: pos[0].code.slice(1) });
+        list.push({ tradeId, positionId: pid, side: "buy", kind: "amount", amount: gross, navDate,
+          publishDate: pubA.publish_date, pureCode: pos[0].code.slice(1) });
         await setNavwait(supabase, uid, list);
         return json({
           ok: true, pending: true, nav_date: navDate,
+          publish_date: pubA.publish_date, qdii: pubA.qdii,
           quantity: String(round(qty)), cost_price: String(round(cost, 8)),
         });
       }
       if (autoNav) {
         // 确认净值日：3 点前=当日；3 点后顺延下一交易日（design 10.4）
-        const navDate = navDateFor(tradeDate, body.after_close === true, parts.minutes, parts.today);
+        const navDate = fundNavDate; // M9：3 点前/3 后由 afterCloseIn 决定（旧客户端未传仍按钟点）
         const nav = await fetchNavOnDate(pos[0].code.slice(1), navDate);
         if (nav != null) {
           // 净值已公布：按确认日立即入账
@@ -1263,6 +1320,7 @@ async function route(action, method, request, supabase, url) {
           });
         }
         // 净值未公布（约 20:30 前或节假日）：先记待补单，持仓不动，公布后自动补齐
+        const pubB = await fundPublishDate();
         const tradeId = crypto.randomUUID();
         await insertRow(supabase, "trades", {
           id: tradeId, user_id: uid, position_id: pid, side, price: "0",
@@ -1270,10 +1328,12 @@ async function route(action, method, request, supabase, url) {
           fee: null, net_amount: null, created_at: new Date().toISOString(),
         });
         const list = await getNavwait(supabase, uid);
-        list.push({ tradeId, positionId: pid, side, quantity, navDate, pureCode: pos[0].code.slice(1) });
+        list.push({ tradeId, positionId: pid, side, quantity, navDate,
+          publishDate: pubB.publish_date, pureCode: pos[0].code.slice(1) });
         await setNavwait(supabase, uid, list);
         return json({
           ok: true, pending: true, nav_date: navDate,
+          publish_date: pubB.publish_date, qdii: pubB.qdii,
           quantity: String(round(qty)), cost_price: String(round(cost, 8)),
         });
       }

@@ -32,6 +32,7 @@ function RowItem({ row, onOpen }: { row: TodayRow; onOpen: (r: TodayRow) => void
           {row.bank ? ` · ${row.bank}` : ""}
           {row.status === "pending" && row.ref_date ? ` · 收益截至 ${row.ref_date.slice(5)}` : ""}
           {row.status === "pending" && row.is_qdii ? " · QDII 净值约 T+2 公布" : ""}
+          {row.status === "pending" && row.visible_date ? ` · 预计 ${row.visible_date.slice(5)} 可见` : ""}
           {row.price != null ? ` · 现价 ${fmtNum(row.price, 3)}` : ""}
           {row.market_value != null ? ` · 市值 ${fmtMoney(row.market_value)}` : ""}
         </p>

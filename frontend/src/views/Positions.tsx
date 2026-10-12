@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiGet, apiPost, ApiError } from "../api";
-import { TYPE_LABELS, TYPE_ORDER, fmtMoney, fmtNum, fmtPct, pnlCls } from "../shared";
+import { TYPE_LABELS, TYPE_ORDER, fmtMoney, fmtNum, fmtMD, weekdayCN, fmtPct, pnlCls } from "../shared";
 import { DEFAULT_FEE, buildBuyLots, resolveFeeCfg, sellFeeEstimate } from "../fees";
 import {
   DEFAULT_THRESHOLDS, THRESHOLD_FIELDS,
@@ -14,19 +14,26 @@ const ASSET_TYPES = ["stock", "etf", "fund", "gold"] as const;
 // 流水行文案。待补净值单（source=navwait，后端 M6.2 自动净值 / M6.4 金额式申购）
 // 在净值公布前份额或价格未知：后端按「金额式」记账时 quantity=0 且 net_amount=投入金额，
 // 按「份额式」记账时 quantity 已知而 price=0。两种都要渲染成待确认文案，不能显示 0 @ 0。
-function describeTrade(t: TradeRow): { main: string; pending: boolean } {
+function describeTrade(t: TradeRow): { main: string; pending: boolean; note: string | null } {
   const buy = t.side === "buy";
   const qty = Number(t.quantity);
+  const note = t.publish_date ? `预计 ${fmtMD(t.publish_date)} 自动入账` : null; // M9
   if (t.source === "navwait") {
     if (qty === 0 && t.net_amount != null) {
-      return { main: `${buy ? "申购" : "赎回"} ¥${fmtNum(Number(t.net_amount))} · 份额待折算`, pending: true };
+      return { main: `${buy ? "申购" : "赎回"} ¥${fmtNum(Number(t.net_amount))} · 份额待折算`, pending: true, note };
     }
-    return { main: `${buy ? "买入" : "卖出"} ${fmtNum(qty, 4)} 份 · 净值待确认`, pending: true };
+    return { main: `${buy ? "买入" : "卖出"} ${fmtNum(qty, 4)} 份 · 净值待确认`, pending: true, note };
   }
   return {
     main: `${buy ? "买入" : "卖出"} ${fmtNum(qty, 4)} @ ${fmtNum(Number(t.price))}`,
-    pending: false,
+    pending: false, note: null,
   };
+}
+
+// M9：后端 navdates 只读接口的返回（休市表与 QDII 判定都在后端，前端只展示）
+interface NavPlan {
+  trade_date: string; is_trading_day: boolean; after_close: boolean;
+  nav_date: string; deferred: boolean; publish_date: string; qdii: boolean;
 }
 
 export default function Positions({
@@ -195,7 +202,9 @@ export default function Positions({
                     <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] text-primary">定投</span>
                   )}
                   {desc.pending && (
-                    <span className="ml-1 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-400">待确认净值</span>
+                    <span className="ml-1 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-400">
+                      {desc.note ?? "待确认净值"}
+                    </span>
                   )}
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
@@ -296,7 +305,9 @@ export default function Positions({
             {confirmTrade.trade_date} · {confirmTrade.position_name}：{describeTrade(confirmTrade).main}
             。删除后持仓份额与成本将按剩余流水自动重算。
             {confirmTrade.source === "dca" ? "若这是定投生成的记录，该期不会再次自动生成。" : ""}
-            {confirmTrade.source === "navwait" ? "这是待确认净值的记录，删除后该期不再自动补齐入账。" : ""}
+            {confirmTrade.source === "navwait"
+              ? `这是待确认净值的记录（${describeTrade(confirmTrade).note ?? "净值公布后自动入账"}），删除后该期不再自动补齐入账。`
+              : ""}
           </p>
           <div className="mt-4 flex justify-end gap-2">
             <Button variant="outline" size="sm" onClick={() => setConfirmTrade(null)}>取消</Button>
@@ -632,9 +643,16 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
   const [quantity, setQuantity] = useState("");
   const [amount, setAmount] = useState("");
   const [fee, setFee] = useState("");
-  const [afterClose, setAfterClose] = useState(false);
-  const [date, setDate] = useState(new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10));
+  // M9 分档：3 点前=当日净值（当晚公布、次日起可见收益）；3 点后或非交易日=顺延下一交易日（第三天可见）。
+  // 默认按时钟判定（仅当交易日=今天且已过 15:00 才默认 3 点后，补录历史单一律 3 点前），用户可手动覆盖。
+  const cnNow = new Date(Date.now() + 8 * 3600e3);
+  const todayStr = cnNow.toISOString().slice(0, 10);
+  const minutesNow = cnNow.getUTCHours() * 60 + cnNow.getUTCMinutes();
+  const autoAfterClose = (d: string) => d === todayStr && minutesNow >= 15 * 60;
+  const [date, setDate] = useState(todayStr);
+  const [afterClose, setAfterClose] = useState(() => autoAfterClose(todayStr));
   const [busy, setBusy] = useState(false);
+  const [navPlan, setNavPlan] = useState<NavPlan | null>(null);
 
   const amountBuy = isFund && side === "buy" && qtyMode === "amount";
   const amtN = Number(amount.replace(/[,，￥¥\s]/g, "")) || 0;
@@ -651,6 +669,18 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
   const qtyOk = amountBuy ? amtN > 0 && amtN < 1e9 : qtyN > 0;
   const priceOk = isFund || priceEff > 0;
 
+  // M9：分档或日期一变就问一次后端「确认净值日 / 预计可见日」（防抖 250ms；取不到只是不回显，不挡提交）
+  useEffect(() => {
+    if (!byNav) { setNavPlan(null); return; }
+    let dead = false;
+    const timer = setTimeout(() => {
+      apiGet("navdates", { code: position.code, date, after_close: String(afterClose) })
+        .then((d) => { if (!dead) setNavPlan(d as unknown as NavPlan); })
+        .catch(() => { if (!dead) setNavPlan(null); });
+    }, 250);
+    return () => { dead = true; clearTimeout(timer); };
+  }, [byNav, date, afterClose, position.code]);
+
   const submit = async () => {
     if (busy || !qtyOk || !priceOk) return;
     setBusy(true);
@@ -662,14 +692,16 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
       };
       if (amountBuy) { body.quantity = ""; body.amount = String(amtN); }
       else body.quantity = quantity.trim();
-      if (byNav && afterClose) body.after_close = true; // 显式 15 点后 → 顺延下一交易日
+      if (byNav) body.after_close = afterClose; // M9：显式分档（3 点前=false 也不会再被录入钟点改写）
       if (!isFund && fee.trim()) body.fee = fee.trim(); // 场内佣金（M6.1 后端 fee）
       const res = await apiPost("add_trade", body) as {
         fee?: string | null; net_amount?: string | null;
-        pending?: boolean; nav_date?: string; shares_added?: string;
+        pending?: boolean; nav_date?: string; publish_date?: string; shares_added?: string;
       };
       if (res.pending) {
-        onDone(`已记为待确认单${res.nav_date ? `（确认日 ${res.nav_date}）` : ""}，净值公布后自动折算份额与成本`);
+        onDone(`已记为待确认单：${res.nav_date ?? "下一交易日"} 出净值`
+          + (res.publish_date ? `，${fmtMD(res.publish_date)} 起自动折算份额并计入收益`
+            : "，净值公布后自动折算份额与成本"));
         return;
       }
       const feeNote = res.fee != null
@@ -780,15 +812,34 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
           )}
         </div>
         <Field label="交易日期">
-          <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="num" />
+          <Input type="date" value={date} className="num"
+            onChange={(e) => {
+              const v = e.target.value;
+              setDate(v);
+              if (isFund) setAfterClose(autoAfterClose(v)); // 改日期重算默认分档（仍可手动切）
+            }} />
         </Field>
         {byNav && (
           <>
-            <label className="flex items-center gap-2 rounded-lg bg-secondary/50 p-3 text-xs text-muted-foreground">
-              <input type="checkbox" checked={afterClose} onChange={(e) => setAfterClose(e.target.checked)}
-                className="h-4 w-4 shrink-0 accent-primary" />
-              <span>这是 15:00 之后下的单（确认日顺延到下一交易日）</span>
-            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {([[false, "3 点前下单"], [true, "3 点后下单"]] as const).map(([v, lbl]) => (
+                <button key={String(v)} type="button" onClick={() => setAfterClose(v)}
+                  className={`rounded-lg border px-3 py-2.5 text-sm ${afterClose === v
+                    ? "border-primary/60 bg-primary/10 text-foreground"
+                    : "border-border bg-secondary/40 text-muted-foreground"}`}>
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            {navPlan && (
+              <p className="rounded-lg bg-secondary/50 p-3 text-xs leading-relaxed text-muted-foreground">
+                {!navPlan.is_trading_day && <>该日非交易日，按下一交易日 </>}
+                确认净值日 <b className="num text-foreground">{fmtMD(navPlan.nav_date)}（{weekdayCN(navPlan.nav_date)}）</b>
+                {" · "}当晚约 20:30 后公布 · <b className="num text-foreground">{fmtMD(navPlan.publish_date)}</b> 起可见收益
+                {navPlan.qdii && <>（QDII 净值通常再晚一天）</>}
+                {side === "sell" && <>；赎回资金到账另计</>}
+              </p>
+            )}
             <p className="rounded-lg bg-secondary/50 p-3 text-xs leading-relaxed text-muted-foreground">
               <b className="text-foreground">按确认日净值自动入账</b>：确认日 = 15:00 前下单取当日净值，15:00 后（或周末/节假日）顺延下一交易日。
               净值一般当日 20:30 前后公布——已公布会立即折算份额与成本；尚未公布则先记一条<b className="text-foreground">待确认</b>流水，
