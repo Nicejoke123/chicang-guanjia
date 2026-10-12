@@ -26,7 +26,8 @@ function cnParts(now = new Date()) {
   const minutes = cn.getUTCHours() * 60 + cn.getUTCMinutes();
   return { today: `${y}-${m}-${d}`, minutes, weekday: cn.getUTCDay() };
 }
-const isTradingDay = ({ weekday }) => weekday >= 1 && weekday <= 5;
+// 交易日 = 周一~周五且非法定休市日（HOLIDAY_SET 定义于下方日历区，调用时已初始化）
+const isTradingDay = (p) => isTradingDayOf(p.today);
 
 // snapshot cutoffs (China minutes): stocks/ETF after 15:05, gold after 20:30, funds after 20:30
 const CUTOFF = { exchange: 15 * 60 + 5, gold: 20 * 60 + 30, fund: 20 * 60 + 30 };
@@ -35,8 +36,41 @@ const CUTOFF = { exchange: 15 * 60 + 5, gold: 20 * 60 + 30, fund: 20 * 60 + 30 }
 const parseYmd = (s) => new Date(`${s}T00:00:00Z`);
 const addDays = (s, n) => new Date(parseYmd(s).getTime() + n * 86400000).toISOString().slice(0, 10);
 const weekdayOf = (s) => parseYmd(s).getUTCDay(); // 0=Sun
-const nextWeekday = (s) => { let d = s; while (weekdayOf(d) === 0 || weekdayOf(d) === 6) d = addDays(d, 1); return d; };
 const round2 = (n) => Math.round(n * 100) / 100;
+
+// ---------- A股交易日历（design 11-4 修复） ----------
+// 仅列「周一~周五恰逢法定节假日休市」的日期；周末天然休市（且国务院调休上班的周末
+// 股市同样不开市），由星期判定单独处理。数据经上证指数日线反推核对（2025-10~2026-10），
+// 2025 年其余假期按国务院公告。每年 11 月国务院公布次年安排后，向下一节追加新一年条目；
+// 逾期未补只影响顺延日期的精确性（退化为跳过周末），不影响资金安全。
+export const MARKET_HOLIDAYS = [
+  // 2025
+  "2025-01-01", // 元旦
+  "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31", "2025-02-03", "2025-02-04", // 春节
+  "2025-04-04", // 清明
+  "2025-05-01", "2025-05-02", "2025-05-05", // 劳动节
+  "2025-06-02", // 端午
+  "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08", // 国庆·中秋
+  // 2026（指数日线反推核对）
+  "2026-01-01", "2026-01-02", // 元旦
+  "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23", // 春节
+  "2026-04-06", // 清明
+  "2026-05-01", "2026-05-04", "2026-05-05", // 劳动节
+  "2026-06-19", // 端午
+  "2026-09-25", // 中秋
+  "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07", // 国庆
+  // 2027
+  "2027-01-01", // 元旦（法定固定；其余待 2026-11 官方公告后补）
+];
+const HOLIDAY_SET = new Set(MARKET_HOLIDAYS);
+// exported for tests/ops scripts
+const isTradingDayOf = (dateStr) => {
+  const wd = weekdayOf(dateStr);
+  return wd >= 1 && wd <= 5 && !HOLIDAY_SET.has(dateStr);
+};
+// 下一交易日（跳过周末与法定休市日）；exported for tests/ops scripts
+const nextTradingDay = (s) => { let d = s; do { d = addDays(d, 1); } while (!isTradingDayOf(d)); return d; };
+export { isTradingDayOf, nextTradingDay };
 
 // ---------- small db helpers ----------
 async function rows(supabase, table, build) {
@@ -181,7 +215,7 @@ const dcaFreqLabel = (p) =>
 
 function isDcaOccurrence(plan, dateStr) {
   const wd = weekdayOf(dateStr);
-  if (plan.freq === "daily") return wd >= 1 && wd <= 5; // daily DCA deducts on trading days only
+  if (plan.freq === "daily") return isTradingDayOf(dateStr); // daily DCA 仅在交易日扣款（节假日顺延）
   if (plan.freq === "weekly") return wd === Number(plan.wday);
   if (plan.freq === "monthly") return Number(dateStr.slice(8, 10)) === Number(plan.mday);
   return false;
@@ -213,7 +247,7 @@ async function billDcaPlans(supabase, userId, today) {
       cursor = addDays(occ, 1);
       const stateKey = `dca:${plan.id}:${occ}`;
       if (await getRunState(supabase, stateKey)) continue; // already billed (or manually corrected)
-      const billDate = nextWeekday(occ); // weekend debit shifts to Monday
+      const billDate = nextTradingDay(occ); // 周末/节假日扣款顺延到下一交易日
       if (billDate > today) break;       // not debited yet
       const nav = snaps.find((s) => s.snapshot_date >= occ && s.snapshot_date <= addDays(occ, 12)
         && Number(s.price) > 0);
@@ -256,8 +290,9 @@ async function billDcaPlans(supabase, userId, today) {
 const isNavwait = (t) => t.source === "navwait";
 
 function navDateFor(tradeDate, afterClose, nowMinutes, today) {
-  if (afterClose === true) return nextWeekday(tradeDate); // 显式 3 点后
-  if (tradeDate === today) return nowMinutes >= 15 * 60 ? nextWeekday(tradeDate) : tradeDate; // 当天单按录入钟点
+  if (!isTradingDayOf(tradeDate)) return nextTradingDay(tradeDate); // 非交易日（周末/节假日）下单 → 顺延
+  if (afterClose === true) return nextTradingDay(tradeDate); // 显式 3 点后
+  if (tradeDate === today && nowMinutes >= 15 * 60) return nextTradingDay(tradeDate); // 当天单按录入钟点
   return tradeDate; // 历史单默认 3 点前；3 点后的请直接录下一交易日的日期（=确认日）
 }
 
@@ -727,7 +762,7 @@ async function route(action, method, request, supabase, url) {
       let anchor = parts.today;
       if (!tradingToday) {
         let d = parts.today;
-        do { d = addDays(d, -1); } while (weekdayOf(d) === 0 || weekdayOf(d) === 6);
+        do { d = addDays(d, -1); } while (!isTradingDayOf(d)); // 跳过周末与法定休市日
         anchor = d;
       }
       const exchSession = tradingToday && parts.minutes >= SESSION.start && parts.minutes < SESSION.end;
