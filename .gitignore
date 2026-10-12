@@ -2,3 +2,6 @@ node_modules/
 .env
 *.log
 .diag/
+frontend/node_modules/
+frontend/dist/
+frontend/dev/local-store.json

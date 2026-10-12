@@ -1,0 +1,180 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Toaster, toast } from "sonner";
+import { apiGet, apiPost } from "./api";
+import { annotatePositions } from "./shared";
+import type { DashboardData, UserInfo } from "./types";
+import Entry from "./views/Entry";
+import Dashboard from "./views/Dashboard";
+import Today from "./views/Today";
+import Positions from "./views/Positions";
+import History from "./views/History";
+import Settings from "./views/Settings";
+
+const USER_KEY = "cc_user";
+const TABS = [
+  { id: "dash", label: "总览" },
+  { id: "today", label: "今日" },
+  { id: "positions", label: "持仓" },
+  { id: "history", label: "建议记录" },
+  { id: "settings", label: "设置" },
+] as const;
+type TabId = (typeof TABS)[number]["id"];
+
+export default function App() {
+  const [user, setUser] = useState<UserInfo | null>(() => {
+    try {
+      const raw = localStorage.getItem(USER_KEY);
+      if (!raw) return null;
+      const u = JSON.parse(raw);
+      return typeof u?.id === "string" && typeof u?.name === "string" ? u : null;
+    } catch {
+      return null;
+    }
+  });
+  const [tab, setTab] = useState<TabId>("dash");
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [addSignal, setAddSignal] = useState(0);
+  const sessionRefreshed = useRef(false);
+
+  const notify = useCallback((msg: string, kind: "ok" | "err" = "ok") => {
+    kind === "ok" ? toast.success(msg) : toast.error(msg);
+  }, []);
+
+  const loadDashboard = useCallback(async () => {
+    if (!user) return;
+    try {
+      const d = (await apiGet("dashboard", { user_id: user.id })) as unknown as DashboardData;
+      setData(d);
+      setLoadError(false);
+    } catch {
+      setLoadError(true);
+    }
+  }, [user]);
+
+  const refreshAll = useCallback(async (silent = false) => {
+    if (!user || refreshing) return;
+    setRefreshing(true);
+    try {
+      await apiPost("refresh", { user_id: user.id });
+      await loadDashboard();
+      if (!silent) notify("行情已更新，建议已重算");
+    } catch {
+      if (!silent) notify("行情源暂时不可用，显示的是最近快照", "err");
+      await loadDashboard();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [user, refreshing, loadDashboard, notify]);
+
+  const onChanged = useCallback((opts?: { refresh?: boolean }) => {
+    if (opts?.refresh) void refreshAll(true);
+    else void loadDashboard();
+  }, [refreshAll, loadDashboard]);
+
+  useEffect(() => {
+    if (!user) return;
+    void loadDashboard();
+    if (!sessionRefreshed.current) {
+      sessionRefreshed.current = true;
+      void refreshAll(true);
+    }
+    const iv = setInterval(() => void loadDashboard(), 60_000);
+    return () => clearInterval(iv);
+  }, [user, loadDashboard, refreshAll]);
+
+  const annotatedPositions = useMemo(() => (data ? annotatePositions(data) : []), [data]);
+
+  const enter = (u: UserInfo) => {
+    localStorage.setItem(USER_KEY, JSON.stringify(u));
+    sessionRefreshed.current = false;
+    setData(null);
+    setTab("dash");
+    setUser(u);
+  };
+  const switchUser = () => {
+    localStorage.removeItem(USER_KEY);
+    setUser(null);
+    setData(null);
+  };
+
+  if (!user) {
+    return (
+      <div className="min-h-dvh bg-background text-foreground">
+        <Entry onEnter={enter} />
+        <Toaster position="top-center" theme="dark" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto flex min-h-dvh max-w-lg flex-col bg-background text-foreground">
+      <header className="sticky top-0 z-30 border-b border-border bg-background/90 backdrop-blur">
+        <div className="flex items-center justify-between px-4 py-3">
+          <h1 className="text-sm font-semibold tracking-wide">
+            持仓管家
+            <span className="ml-2 rounded-full bg-secondary px-2 py-0.5 text-xs font-normal text-secondary-foreground">
+              {user.name}
+            </span>
+          </h1>
+          <button className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            onClick={switchUser}>
+            切换用户
+          </button>
+        </div>
+        <nav className="flex gap-1 px-3 pb-2">
+          {TABS.map((t) => (
+            <button key={t.id}
+              className={`flex-1 rounded-md px-2 py-1.5 text-sm transition-colors ${
+                tab === t.id
+                  ? "bg-primary/10 font-medium text-primary"
+                  : "text-muted-foreground hover:bg-secondary/60"
+              }`}
+              onClick={() => setTab(t.id)}>
+              {t.label}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <main className="flex-1 px-4 pt-4">
+        {loadError && !data && (
+          <div className="rounded-lg border border-destructive/40 p-4 text-center text-sm text-destructive">
+            数据加载失败，请检查网络后
+            <button className="underline" onClick={() => loadDashboard()}>重试</button>
+          </div>
+        )}
+        {!data ? (
+          loadError ? null : (
+            <div className="space-y-4 pt-4">
+              {[96, 140, 88].map((h, i) => (
+                <div key={i} className="animate-pulse rounded-xl bg-card" style={{ height: h }} />
+              ))}
+              <p className="text-center text-xs text-muted-foreground">正在加载行情与建议…</p>
+            </div>
+          )
+        ) : tab === "dash" ? (
+          <Dashboard data={data} refreshing={refreshing}
+            onAddPosition={() => { setTab("positions"); setAddSignal((n) => n + 1); }}
+            onManualRefresh={() => refreshAll()} />
+        ) : tab === "today" ? (
+          <Today userId={user.id} />
+        ) : tab === "positions" ? (
+          <Positions userId={user.id} positions={annotatedPositions}
+            feeDefaults={data.fee_defaults} feeCfgByPos={data.fee_cfg_by_pos}
+            onChanged={onChanged} notify={notify} addSignal={addSignal} />
+        ) : tab === "history" ? (
+          <History userId={user.id} />
+        ) : (
+          <Settings userId={user.id} notify={notify} onChanged={onChanged} />
+        )}
+      </main>
+
+      <footer className="px-4 pb-5 pt-3 text-center text-[10px] leading-relaxed text-muted-foreground">
+        建议由规则引擎基于公开行情计算，仅供参考，不构成投资建议；场外基金净值为 T+1 确认价，积存金基准价与银行成交价存在价差
+      </footer>
+      <Toaster position="top-center" theme="dark" />
+    </div>
+  );
+}

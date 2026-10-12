@@ -1,0 +1,866 @@
+import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { apiGet, apiPost, ApiError } from "../api";
+import { TYPE_LABELS, TYPE_ORDER, fmtMoney, fmtNum, fmtPct, pnlCls } from "../shared";
+import { DEFAULT_FEE, buildBuyLots, resolveFeeCfg, sellFeeEstimate } from "../fees";
+import {
+  DEFAULT_THRESHOLDS, THRESHOLD_FIELDS,
+  type DcaPlan, type FeeCfg, type LookupHit, type PositionView, type TradeRow,
+} from "../types";
+
+const ASSET_TYPES = ["stock", "etf", "fund", "gold"] as const;
+
+export default function Positions({
+  userId, positions, feeDefaults, feeCfgByPos, onChanged, notify, addSignal,
+}: {
+  userId: string;
+  positions: PositionView[];
+  feeDefaults?: Partial<FeeCfg>;
+  feeCfgByPos?: Record<string, FeeCfg>;
+  onChanged: (opts?: { refresh?: boolean }) => void;
+  notify: (msg: string, kind?: "ok" | "err") => void;
+  addSignal: number;
+}) {
+  const [editing, setEditing] = useState<PositionView | null>(null);
+  const [trading, setTrading] = useState<PositionView | null>(null);
+  const [dcaFor, setDcaFor] = useState<PositionView | null>(null);
+  const [retyping, setRetyping] = useState<PositionView | null>(null);
+  const [confirmDel, setConfirmDel] = useState<PositionView | null>(null);
+  const [confirmTrade, setConfirmTrade] = useState<TradeRow | null>(null);
+  const [showAdd, setShowAdd] = useState(false);
+  const [trades, setTrades] = useState<TradeRow[]>([]);
+  const [tab, setTab] = useState<string>("all");
+
+  useEffect(() => {
+    apiGet("trades", { user_id: userId })
+      .then((d) => setTrades((d as { trades: TradeRow[] }).trades))
+      .catch(() => setTrades([]));
+  }, [userId, showAdd, trading, dcaFor]);
+
+  useEffect(() => {
+    if (addSignal > 0) setShowAdd(true);
+  }, [addSignal]);
+
+  const grandTotal = positions.reduce((s, p) => s + p.market_value, 0);
+  const typeTabs = TYPE_ORDER
+    .map((t) => {
+      const items = positions
+        .filter((p) => p.asset_type === t)
+        .sort((a, b) => b.market_value - a.market_value);
+      return {
+        t,
+        items,
+        mv: items.reduce((s, p) => s + p.market_value, 0),
+        pnl: items.reduce((s, p) => s + (p.pnl_amount ?? 0), 0),
+      };
+    })
+    .filter((g) => g.items.length > 0);
+  const cur = tab !== "all" && typeTabs.some((g) => g.t === tab)
+    ? typeTabs.find((g) => g.t === tab)!
+    : null;
+
+  return (
+    <div className="space-y-4 pb-4">
+      <Button className="w-full" onClick={() => setShowAdd(true)}>+ 添加持仓</Button>
+
+      <section className="space-y-3">
+        <h2 className="text-sm font-medium">持仓管理（{positions.length}）</h2>
+        {positions.length === 0 && (
+          <p className="rounded-lg border border-dashed border-border p-4 text-center text-sm text-muted-foreground">
+            暂无持仓，点击上方按钮录入
+          </p>
+        )}
+        {positions.length > 0 && (
+          <>
+            <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+              <button
+                type="button"
+                className={`shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors ${
+                  !cur ? "border-primary bg-primary/10 font-medium text-primary" : "border-border bg-secondary/40 text-muted-foreground"
+                }`}
+                onClick={() => setTab("all")}>
+                全部 {positions.length}
+              </button>
+              {typeTabs.map((g) => (
+                <button key={g.t} type="button"
+                  className={`shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors ${
+                    cur?.t === g.t ? "border-primary bg-primary/10 font-medium text-primary" : "border-border bg-secondary/40 text-muted-foreground"
+                  }`}
+                  onClick={() => setTab(g.t)}>
+                  {TYPE_LABELS[g.t]} {g.items.length}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-end justify-between px-0.5">
+              <p className="text-xs font-medium text-muted-foreground">
+                {cur ? `${TYPE_LABELS[cur.t]} · ${cur.items.length} 只` : `共 ${typeTabs.length} 类 · ${positions.length} 只`}
+              </p>
+              <p className="num text-xs text-muted-foreground">
+                小计 {fmtMoney(cur ? cur.mv : grandTotal)}
+                {" · "}{grandTotal ? ((cur ? cur.mv : grandTotal) / grandTotal * 100).toFixed(1) : "0"}%
+                <span className={pnlCls(cur ? cur.pnl : positions.reduce((s, p) => s + (p.pnl_amount ?? 0), 0))}>
+                  {" · "}{(cur ? cur.pnl : positions.reduce((s, p) => s + (p.pnl_amount ?? 0), 0)) >= 0 ? "+" : "-"}
+                  {fmtMoney(Math.abs(cur ? cur.pnl : positions.reduce((s, p) => s + (p.pnl_amount ?? 0), 0)))}
+                </span>
+              </p>
+            </div>
+            <div className="space-y-2">
+            {(cur ? cur.items : positions.slice().sort((a, b) => b.market_value - a.market_value)).map((p) => (
+              <div key={p.id} className="rounded-lg border border-border bg-card p-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium">
+                      {p.name}
+                      {p.asset_type === "fund" && p.dca && (
+                        <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] ${
+                          p.dca.status === "active" ? "bg-amber-500/15 text-primary" : "bg-secondary text-muted-foreground"
+                        }`}>
+                          定投 {fmtMoney(Number(p.dca.amount))}·{p.dca.freq_label}
+                          {p.dca.status === "paused" ? "·已暂停" : ""}
+                        </span>
+                      )}
+                    </p>
+                    <p className="num mt-1 text-xs text-muted-foreground">
+                      {p.code} · 成本 {fmtNum(Number(p.cost_price))} × {fmtNum(Number(p.quantity), 4)}
+                      {p.asset_type === "gold" ? "克" : ""} · 开仓 {p.opened_date}
+                      {p.asset_type === "fund" && p.est && (
+                        <span className={pnlCls(p.est.pct)}> · {p.est.label} {fmtNum(p.est.est_nav, 4)} ({fmtNum(p.est.pct, 2)}%)</span>
+                      )}
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <p className="num text-sm font-medium">{fmtMoney(p.market_value)}</p>
+                    <p className={`num mt-0.5 text-xs ${pnlCls(p.pnl_pct)}`}>
+                      {fmtPct(p.pnl_pct)}
+                      {p.pnl_amount != null && (
+                        <span className="ml-1">{p.pnl_amount >= 0 ? "+" : "-"}{fmtMoney(Math.abs(p.pnl_amount))}</span>
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-2.5 flex flex-wrap justify-end gap-1.5">
+                  <Button size="sm" variant="outline" onClick={() => setTrading(p)}>买卖</Button>
+                  {p.asset_type === "fund" && (
+                    <Button size="sm" variant="outline" onClick={() => setDcaFor(p)}>定投</Button>
+                  )}
+                  <Button size="sm" variant="outline" onClick={() => setEditing(p)}>规则</Button>
+                  {(p.asset_type === "stock" || p.asset_type === "etf") && (
+                    <Button size="sm" variant="outline" onClick={() => setRetyping(p)}>改类型</Button>
+                  )}
+                  <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => setConfirmDel(p)}>删除</Button>
+                </div>
+              </div>
+            ))}
+            </div>
+          </>
+        )}
+      </section>
+
+      <section>
+        <h2 className="mb-2 text-sm font-medium">最近交易流水</h2>
+        {trades.length === 0 ? (
+          <p className="text-xs text-muted-foreground">暂无交易流水</p>
+        ) : (
+          <div className="overflow-hidden rounded-lg border border-border">
+            {trades.slice(0, 15).map((t) => (
+              <div key={t.id} className="num flex items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs last:border-b-0 odd:bg-card even:bg-secondary/40">
+                <span className="min-w-0 truncate">
+                  {t.trade_date} · {t.position_name}
+                  {t.source === "dca" && (
+                    <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] text-primary">定投</span>
+                  )}
+                </span>
+                <span className="flex shrink-0 items-center gap-2">
+                  <span className={t.side === "buy" ? "text-red-400" : "text-emerald-400"}>
+                    {t.side === "buy" ? "买入" : "卖出"} {fmtNum(Number(t.quantity), 4)} @ {fmtNum(Number(t.price))}
+                  </span>
+                  {t.fee != null && (
+                    <span className="text-muted-foreground">
+                      费 {fmtNum(Number(t.fee))}
+                      {t.side === "sell" && t.net_amount != null ? ` · 到手 ${fmtNum(Number(t.net_amount))}` : ""}
+                    </span>
+                  )}
+                  <button className="text-muted-foreground underline-offset-2 hover:underline"
+                    onClick={() => setConfirmTrade(t)}>删除</button>
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {showAdd && (
+        <AddForm
+          userId={userId}
+          onClose={() => setShowAdd(false)}
+          onDone={(msg) => { setShowAdd(false); notify(msg, "ok"); onChanged({ refresh: true }); }}
+          notify={notify}
+        />
+      )}
+      {trading && (
+        <TradeForm
+          position={trading} userId={userId}
+          feeCfg={trading.asset_type === "fund"
+            ? feeCfgByPos?.[trading.id] ?? resolveFeeCfg(feeDefaults, (trading.overrides?.FEE ?? undefined) as Partial<FeeCfg> | undefined)
+            : undefined}
+          positionTrades={trades.filter((t) => t.position_id === trading.id)}
+          onClose={() => setTrading(null)}
+          onDone={(msg) => { setTrading(null); notify(msg, "ok"); onChanged({ refresh: true }); }}
+          notify={notify}
+        />
+      )}
+      {dcaFor && (
+        <DcaForm
+          position={dcaFor} plan={dcaFor.dca ?? null} userId={userId}
+          onClose={() => setDcaFor(null)}
+          onDone={(msg) => { setDcaFor(null); notify(msg, "ok"); onChanged({ refresh: true }); }}
+          notify={notify}
+        />
+      )}
+      {editing && (
+        <OverridesForm
+          position={editing} userId={userId}
+          feeCfg={editing.asset_type === "fund"
+            ? feeCfgByPos?.[editing.id] ?? resolveFeeCfg(feeDefaults, (editing.overrides?.FEE ?? undefined) as Partial<FeeCfg> | undefined)
+            : undefined}
+          onClose={() => setEditing(null)}
+          onDone={(msg) => { setEditing(null); notify(msg, "ok"); onChanged({ refresh: true }); }}
+          notify={notify}
+        />
+      )}
+      {retyping && (
+        <RetypeForm
+          position={retyping} userId={userId}
+          onClose={() => setRetyping(null)}
+          onDone={(msg) => { setRetyping(null); notify(msg, "ok"); onChanged({ refresh: true }); }}
+          notify={notify}
+        />
+      )}
+      {confirmDel && (
+        <Modal title={`删除「${confirmDel.name}」？`} onClose={() => setConfirmDel(null)}>
+          <p className="text-sm text-muted-foreground">
+            将同时移除该持仓的交易流水{confirmDel.asset_type === "fund" && confirmDel.dca ? "及其定投计划" : ""}。此操作不可撤销。
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setConfirmDel(null)}>取消</Button>
+            <Button size="sm" className="bg-destructive text-white"
+              onClick={async () => {
+                try {
+                  await apiPost("delete_position", { user_id: userId, id: confirmDel.id });
+                  if (confirmDel.asset_type === "fund" && confirmDel.dca) {
+                    await apiPost("delete_dca", { user_id: userId, id: confirmDel.dca.id }).catch(() => {});
+                  }
+                  setConfirmDel(null);
+                  notify("已删除", "ok");
+                  onChanged({ refresh: true });
+                } catch (e) {
+                  notify(e instanceof ApiError ? e.message : "删除失败", "err");
+                }
+              }}>删除</Button>
+          </div>
+        </Modal>
+      )}
+      {confirmTrade && (
+        <Modal title={`删除这笔流水？`} onClose={() => setConfirmTrade(null)}>
+          <p className="text-sm text-muted-foreground">
+            {confirmTrade.trade_date} · {confirmTrade.position_name}：
+            {confirmTrade.side === "buy" ? "买入" : "卖出"} {fmtNum(Number(confirmTrade.quantity), 4)} @ {fmtNum(Number(confirmTrade.price))}
+            。删除后持仓份额与成本将按剩余流水自动重算。若这是定投生成的记录，该期不会再次自动生成。
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setConfirmTrade(null)}>取消</Button>
+            <Button size="sm" className="bg-destructive text-white"
+              onClick={async () => {
+                try {
+                  await apiPost("delete_trade", { user_id: userId, id: confirmTrade.id });
+                  setConfirmTrade(null);
+                  notify("流水已删除，持仓已重算", "ok");
+                  onChanged({ refresh: true });
+                } catch (e) {
+                  notify(e instanceof ApiError ? e.message : "删除失败", "err");
+                }
+              }}>删除</Button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ---------------- DCA plan form ----------------
+const WDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+function DcaForm({ position, plan, userId, onClose, onDone, notify }: {
+  position: PositionView; plan: DcaPlan | null; userId: string;
+  onClose: () => void; onDone: (msg: string) => void;
+  notify: (m: string, k?: "ok" | "err") => void;
+}) {
+  const [amount, setAmount] = useState(plan?.amount ?? "");
+  const [freq, setFreq] = useState<"daily" | "weekly" | "monthly">(plan?.freq ?? "weekly");
+  const [wday, setWday] = useState(plan?.wday ?? "4");
+  const [mday, setMday] = useState(plan?.mday ?? "1");
+  const [start, setStart] = useState(plan?.start_date ?? new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10));
+  const [busy, setBusy] = useState(false);
+
+  const save = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const payload: Record<string, unknown> = {
+        user_id: userId, amount: amount.trim(), freq, start_date: start,
+      };
+      if (freq === "weekly") payload.wday = Number(wday);
+      if (freq === "monthly") payload.mday = Number(mday);
+      const res = plan
+        ? await apiPost("update_dca", { ...payload, id: plan.id })
+        : await apiPost("add_dca", { ...payload, position_id: position.id });
+      const billed = Number((res as { billed?: number }).billed ?? 0);
+      onDone(plan
+        ? `定投计划已更新${billed ? `，自动补记 ${billed} 笔扣款` : ""}`
+        : `定投计划已创建${billed ? `，已补记历史扣款 ${billed} 笔` : "，此后扣款将自动记入流水"}`);
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "保存失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const togglePause = async () => {
+    if (!plan || busy) return;
+    try {
+      await apiPost("update_dca", { user_id: userId, id: plan.id, status: plan.status === "active" ? "paused" : "active" });
+      onDone(plan.status === "active" ? "定投已暂停（已记流水保留）" : "定投已恢复");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "操作失败", "err");
+    }
+  };
+
+  const remove = async () => {
+    if (!plan || busy) return;
+    try {
+      await apiPost("delete_dca", { user_id: userId, id: plan.id });
+      onDone("定投计划已删除（已记入的流水保留，可在流水中逐笔修正）");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "删除失败", "err");
+    }
+  };
+
+  return (
+    <Modal title={`${position.name} · 定投计划`} onClose={onClose}>
+      <div className="space-y-4">
+        <Field label="每次扣款金额（元）">
+          <Input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="500" />
+        </Field>
+        <Field label="扣款频率">
+          <div className="grid grid-cols-3 gap-2">
+            {(["daily", "weekly", "monthly"] as const).map((f) => (
+              <button key={f} type="button"
+                className={`rounded-lg border px-2 py-2 text-xs transition-colors ${
+                  freq === f
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border bg-secondary/40 text-muted-foreground"
+                }`}
+                onClick={() => setFreq(f)}>
+                {f === "daily" ? "每日" : f === "weekly" ? "每周" : "每月"}
+              </button>
+            ))}
+          </div>
+        </Field>
+        {freq === "weekly" && (
+          <Field label="扣款星期">
+            <div className="grid grid-cols-7 gap-1.5">
+              {WDAY_LABELS.map((l, i) => (
+                <button key={i} type="button"
+                  className={`rounded-md border py-1.5 text-[11px] ${
+                    wday === String(i) ? "border-primary bg-primary/10 text-primary" : "border-border bg-secondary/40 text-muted-foreground"
+                  }`}
+                  onClick={() => setWday(String(i))}>
+                  {l.slice(1)}
+                </button>
+              ))}
+            </div>
+          </Field>
+        )}
+        {freq === "monthly" && (
+          <Field label="扣款日期（每月 1-28 号）">
+            <Input inputMode="numeric" value={mday} onChange={(e) => setMday(e.target.value.trim())} placeholder="1" />
+          </Field>
+        )}
+        <Field label="开始日期">
+          <Input type="date" value={start} onChange={(e) => setStart(e.target.value)} className="num" />
+        </Field>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          扣款遇到周末顺延至下一交易日；份额按扣款日（或其后首个公布日）的确认净值自动计算并记入流水。
+          支付宝偶发调整（节假日顺延、扣款失败）时，可在流水里删除该笔，系统不会重复生成。
+        </p>
+        <div className="flex justify-end gap-2">
+          {plan && plan.status === "active" && (
+            <Button variant="outline" size="sm" onClick={togglePause}>暂停</Button>
+          )}
+          {plan && plan.status === "paused" && (
+            <Button variant="outline" size="sm" onClick={togglePause}>恢复</Button>
+          )}
+          {plan && (
+            <Button variant="ghost" size="sm" className="text-destructive" onClick={remove}>删除计划</Button>
+          )}
+          <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
+          <Button size="sm" disabled={busy || !amount.trim()} onClick={save}>
+            {busy ? "保存中…" : plan ? "保存修改" : "创建定投"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------- shared modal shell ----------------
+function Modal({ title, children, onClose }: {
+  title: string; children: React.ReactNode; onClose: () => void;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-6"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-border bg-card p-5 sm:rounded-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 className="mb-4 text-base font-medium">{title}</h3>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+const Field = ({ label, children }: { label: string; children: React.ReactNode }) => (
+  <label className="block">
+    <span className="mb-1.5 block text-xs text-muted-foreground">{label}</span>
+    {children}
+  </label>
+);
+
+// ---------------- add position ----------------
+function AddForm({ userId, onClose, onDone, notify }: {
+  userId: string;
+  onDone: (msg: string) => void;
+  notify: (m: string, k?: "ok" | "err") => void;
+  onClose: () => void;
+}) {
+  const [assetType, setAssetType] = useState<(typeof ASSET_TYPES)[number]>("fund");
+  const [code, setCode] = useState("");
+  const [hits, setHits] = useState<LookupHit[]>([]);
+  const [quantity, setQuantity] = useState("");
+  const [cost, setCost] = useState("");
+  const [date, setDate] = useDateState();
+  const [busy, setBusy] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const onCodeChange = (v: string) => {
+    setCode(v);
+    if (timer.current) clearTimeout(timer.current);
+    if (assetType === "gold") return;
+    timer.current = setTimeout(() => {
+      const q = v.trim();
+      if (/^[0-9A-Za-z]{3,10}$/.test(q)) {
+        apiGet("lookup", { q })
+          .then((d) => setHits((d as { results: LookupHit[] }).results))
+          .catch(() => setHits([]));
+      } else setHits([]);
+    }, 350);
+  };
+
+  const pickHit = (h: LookupHit) => {
+    setCode(h.code);
+    setHits([]);
+  };
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiPost("add_position", {
+        user_id: userId,
+        code: assetType === "gold" ? "gold" : code.trim(),
+        asset_type: assetType,
+        quantity: quantity.trim() || (assetType === "gold" ? "1" : ""),
+        cost_price: cost.trim(),
+        opened_date: date,
+      });
+      onDone("持仓已添加，正在重算建议…");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "添加失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="添加持仓" onClose={onClose}>
+      <div className="space-y-4">
+        <Field label="资产类型">
+          <div className="grid grid-cols-4 gap-2">
+            {ASSET_TYPES.map((t) => (
+              <button
+                key={t} type="button"
+                className={`rounded-lg border px-2 py-2 text-xs transition-colors ${
+                  assetType === t
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border bg-secondary/40 text-muted-foreground"
+                }`}
+                onClick={() => { setAssetType(t); setHits([]); }}
+              >
+                {TYPE_LABELS[t]}
+              </button>
+            ))}
+          </div>
+        </Field>
+
+        {assetType === "gold" ? (
+          <p className="rounded-lg bg-secondary/50 p-3 text-xs leading-relaxed text-muted-foreground">
+            积存金以<b className="text-foreground">上金所 Au99.99（元/克）</b>为基准价计算信号；
+            请填写你在银行的<b className="text-foreground">实际成交克数和每克成本价</b>，收益按你的真实成本算。
+          </p>
+        ) : (
+          <Field label={assetType === "fund" ? "基金代码（6位）" : "代码（如 sh600519，可输入数字搜索）"}>
+            <div className="relative">
+              <Input value={code} onChange={(e) => onCodeChange(e.target.value)}
+                placeholder={assetType === "fund" ? "000001" : "sh518880 / 600519"} />
+              {hits.length > 0 && (
+                <div className="absolute z-10 mt-1 w-full overflow-hidden rounded-lg border border-border bg-popover shadow-lg">
+                  {hits.map((h) => (
+                    <button key={h.code} type="button"
+                      className="flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-accent"
+                      onClick={() => pickHit(h)}>
+                      <span>{h.name}</span>
+                      <span className="num text-xs text-muted-foreground">{h.code}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Field>
+        )}
+
+        <div className="grid grid-cols-2 gap-3">
+          <Field label={assetType === "gold" ? "克数" : assetType === "fund" ? "份额" : "数量（股/份）"}>
+            <Input inputMode="decimal" value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="0" />
+          </Field>
+          <Field label={assetType === "gold" ? "每克成本（元）" : "成本价 / 买入净值"}>
+            <Input inputMode="decimal" value={cost} onChange={(e) => setCost(e.target.value)} placeholder="0" />
+          </Field>
+        </div>
+        <Field label="买入日期">
+          <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="num" />
+        </Field>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
+          <Button size="sm" disabled={busy} onClick={submit}>
+            {busy ? "提交中…" : "添加并重算"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function useDateState() {
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  return useState(today);
+}
+
+// ---------------- buy / sell ----------------
+function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, notify }: {
+  position: PositionView; userId: string;
+  feeCfg?: FeeCfg; positionTrades: TradeRow[];
+  onClose: () => void; onDone: (msg: string) => void;
+  notify: (m: string, k?: "ok" | "err") => void;
+}) {
+  const [side, setSide] = useState<"buy" | "sell">("buy");
+  const [price, setPrice] = useState("");
+  const [quantity, setQuantity] = useState("");
+  const [date, setDate] = useState(new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10));
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiPost("add_trade", {
+        user_id: userId, position_id: position.id, side,
+        price: price.trim() || String(position.price ?? ""),
+        quantity: quantity.trim(), trade_date: date,
+      }) as { fee?: string | null; net_amount?: string | null };
+      const feeNote = res.fee != null
+        ? side === "sell" && res.net_amount != null
+          ? `，预计赎回费 ¥${fmtNum(Number(res.fee))}，到账约 ¥${fmtNum(Number(res.net_amount))}`
+          : `，申购费约 ¥${fmtNum(Number(res.fee))}`
+        : "";
+      onDone(side === "buy" ? `买入已记录，成本自动加权（含费）${feeNote}` : `卖出已记录，持仓已更新${feeNote}`);
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "提交失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  const qtyN = Number(quantity) || 0;
+  const priceN = Number(price) || Number(position.price) || 0;
+  let feePreview: string | null = null;
+  if (feeCfg && position.asset_type === "fund" && qtyN > 0 && priceN > 0) {
+    if (side === "buy") {
+      const net = r2(qtyN * priceN);
+      const fee = r2(net * feeCfg.subscribePct / 100);
+      feePreview = `申购费约 ¥${fmtNum(fee)}（${fmtNum(feeCfg.subscribePct, 2)}%），实付约 ¥${fmtNum(net + fee)}；净申购 ¥${fmtNum(net)}，成本按含费摊入`;
+    } else if (qtyN <= Number(position.quantity) + 1e-9) {
+      const est = sellFeeEstimate(buildBuyLots(positionTrades), qtyN, priceN, feeCfg, date);
+      feePreview = est.fee > 0
+        ? `按持有期 FIFO 预计赎回费 ¥${fmtNum(est.fee)}（约 ${fmtNum(est.pct, 2)}%），到手约 ¥${fmtNum(est.net)}`
+        : `按持有期 FIFO 免赎回费，预计到手 ¥${fmtNum(est.net)}`;
+    }
+  }
+
+  return (
+    <Modal title={`${position.name} · 记录买卖`} onClose={onClose}>
+      <div className="space-y-4">
+        {position.fee_warning && side === "sell" && (
+          <p className="rounded-lg bg-amber-500/10 p-3 text-xs leading-relaxed text-primary">
+            该基金持有仅 {position.days_held} 天（&lt;7 天），赎回费通常高达 1.5%（惩罚性费率），请确认是否仍要赎回。
+          </p>
+        )}
+        <div className="grid grid-cols-2 gap-2">
+          {(["buy", "sell"] as const).map((s) => (
+            <button key={s} type="button"
+              className={`rounded-lg border px-3 py-2.5 text-sm ${
+                side === s
+                  ? s === "buy" ? "border-red-400/60 bg-red-500/10 text-red-300" : "border-emerald-400/60 bg-emerald-500/10 text-emerald-300"
+                  : "border-border bg-secondary/40 text-muted-foreground"
+              }`}
+              onClick={() => setSide(s)}>
+              {s === "buy" ? "买入 / 加仓" : "卖出 / 赎回"}
+            </button>
+          ))}
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label={position.asset_type === "gold" ? "克数" : "数量 / 份额"}>
+            <Input inputMode="decimal" value={quantity} onChange={(e) => setQuantity(e.target.value)}
+              placeholder={`当前 ${fmtNum(Number(position.quantity), 4)}`} />
+          </Field>
+          <Field label={`成交价${position.asset_type === "fund" ? "（确认净值）" : ""}`}>
+            <Input inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)}
+              placeholder={position.price != null ? `现价 ${fmtNum(position.price)}` : "0"} />
+          </Field>
+        </div>
+        <Field label="交易日期">
+          <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="num" />
+        </Field>
+        {feePreview && (
+          <p className="rounded-lg bg-secondary/50 p-3 text-xs leading-relaxed text-muted-foreground">
+            {feePreview}（预估，以实际确认为准）
+          </p>
+        )}
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          买入自动重算加权成本；卖出数量超持仓会被拒绝。
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
+          <Button size="sm" disabled={busy || !quantity.trim()} onClick={submit}>
+            {busy ? "提交中…" : "记录交易"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------- per-position rule overrides (+ fund fee override) ----------------
+const TIER_DEFS: { maxDays: number | null; label: string }[] = [
+  { maxDays: 7, label: "持有 <7 天（惩罚性）" },
+  { maxDays: 365, label: "持有 <1 年" },
+  { maxDays: 730, label: "持有 <2 年" },
+  { maxDays: null, label: "持有 ≥2 年" },
+];
+const tk = (d: number | null) => (d == null ? "inf" : String(d));
+
+function OverridesForm({ position, userId, feeCfg, onClose, onDone, notify }: {
+  position: PositionView; userId: string; feeCfg?: FeeCfg;
+  onClose: () => void; onDone: (msg: string) => void;
+  notify: (m: string, k?: "ok" | "err") => void;
+}) {
+  const fields = THRESHOLD_FIELDS[position.asset_type] ?? [];
+  const [values, setValues] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    for (const f of fields) {
+      const v = position.overrides?.[f.rule]?.[f.key];
+      init[`${f.rule}.${f.key}`] = v != null ? String(v) : "";
+    }
+    return init;
+  });
+  const feeOverride = (position.overrides?.FEE ?? null) as Partial<FeeCfg> | null;
+  const GOLD_BANK_OPTIONS: [string, string][] = [
+    ["", "上金所基准"], ["CZB", "浙商"], ["ICBC", "工商"], ["CMBC", "民生"],
+    ["CNCB", "中信"], ["CGB", "广发"], ["CIB", "兴业"],
+  ];
+  const [bank, setBank] = useState<string>(
+    ((position.overrides as Record<string, unknown> | null)?.gold_bank as string) ?? "");
+  const [feeSub, setFeeSub] = useState(feeOverride?.subscribePct != null ? String(feeOverride.subscribePct) : "");
+  const [tierVals, setTierVals] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    for (const td of TIER_DEFS) {
+      const t = feeOverride?.tiers?.find((x) => x.maxDays === td.maxDays);
+      init[tk(td.maxDays)] = t != null ? String(t.pct) : "";
+    }
+    return init;
+  });
+  const [busy, setBusy] = useState(false);
+
+  const save = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const overrides: Record<string, Record<string, unknown>> = { ...(position.overrides ?? {}) };
+      for (const f of fields) {
+        const raw = values[`${f.rule}.${f.key}`].trim();
+        if (raw === "") {
+          if (overrides[f.rule]?.[f.key] != null) delete overrides[f.rule][f.key];
+          if (!Object.keys(overrides[f.rule] ?? {}).length) delete overrides[f.rule];
+          continue;
+        }
+        const n = Number(raw);
+        if (!Number.isFinite(n)) throw new Error("bad");
+        (overrides[f.rule] ??= {})[f.key] = n;
+      }
+      if (position.asset_type === "fund") {
+        const fee: Partial<FeeCfg> = {};
+        const subRaw = feeSub.trim();
+        if (subRaw !== "") {
+          const n = Number(subRaw);
+          if (!Number.isFinite(n) || n < 0 || n > 2) throw new Error("bad");
+          fee.subscribePct = n;
+        }
+        if (TIER_DEFS.some((td) => tierVals[tk(td.maxDays)].trim() !== "")) {
+          fee.tiers = TIER_DEFS.map((td) => {
+            const raw = tierVals[tk(td.maxDays)].trim();
+            const def = DEFAULT_FEE.tiers.find((x) => x.maxDays === td.maxDays)?.pct ?? 0;
+            const n = raw === "" ? def : Number(raw);
+            if (!Number.isFinite(n) || n < 0 || n > 5) throw new Error("bad");
+            return { maxDays: td.maxDays, pct: n };
+          });
+        }
+        if (fee.subscribePct != null || fee.tiers) overrides.FEE = fee as unknown as Record<string, unknown>;
+        else delete overrides.FEE;
+      }
+      await apiPost("update_position", {
+        user_id: userId, id: position.id,
+        overrides: Object.keys(overrides).length ? overrides : null,
+        ...(position.asset_type === "gold" ? { gold_bank: bank } : {}),
+      });
+      onDone(position.asset_type === "gold" ? "设置已保存并重算（报价渠道即时生效）"
+        : "规则/费率设置已保存并重算");
+    } catch (e) {
+      notify(e instanceof ApiError && e.code !== "bad" ? e.message : "请输入有效数字（费率限 0-2%，赎回档 0-5%）", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`${position.name} · 规则覆盖（留空 = 跟随全局默认）`} onClose={onClose}>
+      <div className="space-y-4">
+        {fields.map((f) => (
+          <Field key={`${f.rule}.${f.key}`}
+            label={`${f.rule} ${f.label}${f.unit ? `（${f.unit}）` : ""} — 默认 ${DEFAULT_THRESHOLDS[f.rule]?.[f.key] ?? "--"}`}>
+            <Input inputMode="decimal" value={values[`${f.rule}.${f.key}`]}
+              onChange={(e) => setValues((s) => ({ ...s, [`${f.rule}.${f.key}`]: e.target.value }))}
+              placeholder="留空使用默认" className="num" />
+          </Field>
+        ))}
+        {position.asset_type === "fund" && (
+          <div className="space-y-3 rounded-lg border border-border bg-secondary/30 p-3">
+            <p className="text-xs font-medium text-primary">手续费率覆盖（FEE）</p>
+            <Field label={`申购费率 % — 当前生效 ${feeCfg ? fmtNum(feeCfg.subscribePct, 2) : "0.15"}`}>
+              <Input inputMode="decimal" value={feeSub}
+                onChange={(e) => setFeeSub(e.target.value)}
+                placeholder="留空使用默认" className="num" />
+            </Field>
+            {TIER_DEFS.map((td) => (
+              <Field key={tk(td.maxDays)}
+                label={`赎回费 ${td.label} % — 当前生效 ${feeCfg ? fmtNum(feeCfg.tiers.find((x) => x.maxDays === td.maxDays)?.pct ?? 0, 2) : "--"}`}>
+                <Input inputMode="decimal" value={tierVals[tk(td.maxDays)]}
+                  onChange={(e) => setTierVals((s) => ({ ...s, [tk(td.maxDays)]: e.target.value }))}
+                  placeholder="留空使用默认" className="num" />
+              </Field>
+            ))}
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              填写任一档赎回费率将整档替换默认阶梯。费率用于买卖费用预估与建议文案，买入成本按含费摊入。
+            </p>
+          </div>
+        )}
+        {position.asset_type === "gold" && (
+          <div className="space-y-2 rounded-lg border border-border bg-secondary/30 p-3">
+            <p className="text-xs font-medium text-primary">积存金报价渠道（实时价）</p>
+            <div className="flex flex-wrap gap-1.5">
+              {GOLD_BANK_OPTIONS.map(([v, l]) => (
+                <button key={v || "sge"} type="button" onClick={() => setBank(v)}
+                  className={`rounded-full px-2.5 py-1 text-[11px] transition-colors ${
+                    bank === v ? "bg-primary/15 font-medium text-primary"
+                      : "bg-secondary/60 text-muted-foreground hover:bg-secondary"}`}>
+                  {l}
+                </button>
+              ))}
+            </div>
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              银行积存金实时价来自公开行情（浙商支持 24 小时报价），约等于上金所价+各行点差；
+              所选渠道接口不可用时自动回退上金所基准。招商银行无公开行情接口，暂未覆盖。
+              买卖信号与建议仍按上金所基准计算，不受渠道选择影响。
+            </p>
+          </div>
+        )}
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
+          <Button size="sm" disabled={busy} onClick={save}>{busy ? "保存中…" : "保存并重算"}</Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------- stock <-> etf reclassification ----------------
+function RetypeForm({ position, userId, onClose, onDone, notify }: {
+  position: PositionView; userId: string;
+  onClose: () => void; onDone: (msg: string) => void;
+  notify: (m: string, k?: "ok" | "err") => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const target = position.asset_type === "stock" ? "etf" : "stock";
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiPost("update_position", { user_id: userId, id: position.id, asset_type: target });
+      onDone(`已改判为${TYPE_LABELS[target]}，规则集已按新类型重算`);
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "改判失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`将「${position.name}」改为${TYPE_LABELS[target]}？`} onClose={onClose}>
+      <div className="space-y-4">
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          用于纠正录入选错的类型：代码与历史流水保持不变，建议将改按{TYPE_LABELS[target]}规则组（
+          {target === "etf" ? "E1/E2/E3 网格与止盈" : "S1-S4 止损止盈回撤"}）重算。
+          仅支持股票↔ETF 互转；场外基金/黄金数据源不同，需删除后重新录入。
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
+          <Button size="sm" disabled={busy} onClick={submit}>{busy ? "提交中…" : "确认改判并重算"}</Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

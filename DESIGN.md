@@ -37,7 +37,7 @@
 
 | 层 | 选型 |
 | --- | --- |
-| 前端 | React + Tailwind CSS + recharts（已构建产物 `dist/`，**源码不在本仓库**，见 §8.4） |
+| 前端 | React + Vite(rolldown) + Tailwind CSS 4 + recharts（源码 `frontend/`，部署产物 `dist/`，见 §8.4） |
 | 运行时 | Node.js ≥ 22（ESM，原生 fetch/Request/Response/crypto.randomUUID/node:sqlite） |
 | 后端 | 自写 `node:http` 单容器服务 `server.mjs`（静态文件 + API 桥接） |
 | 业务 | `functions/handler.mjs`（路由+业务）、`functions/quotes.mjs`（行情）、`functions/rules.mjs`（规则，纯函数） |
@@ -475,7 +475,7 @@ snapshots（按 code 全局共享，跨用户）
 1. **今日盈亏对齐券商口径**（dashboard `day_pnl` + today 行 `day_amount`，仅场内资产）：
    `(现价−昨收)×昨日持有 + (现价−今日买入均价)×今日买入 − 今日买入佣金 + (今日卖出均价−昨收)×今日卖出`。
    昨日持有 = 当前量 + 今日卖出 − 今日买入。之前对不上账的根因：整仓都按昨收算，当日加仓份额的（加仓价−昨收）差额被放大到全天持仓（昊 sz159971 差 ~80 元即此）。
-2. **场内佣金**：`add_position`/`add_trade` 接受可选 `fee`（非基金资产）；买入佣金摊入成本（与券商一致），卖出佣金只扣到账额。基金费率仍自动计算、忽略手工输入。前端无源码暂无输入框，佣金走 DB 补录或后续前端版本。
+2. **场内佣金**：`add_position`/`add_trade` 接受可选 `fee`（非基金资产）；买入佣金摊入成本（与券商一致），卖出佣金只扣到账额。基金费率仍自动计算、忽略手工输入。前端尚无佣金输入框（源码已入仓 `frontend/`，加输入框是纯前端活），当前佣金走 DB 补录或 API 直传。
 3. **成本精度 4→8 位**（add_position/add_trade/账本重放/定投扣费 4 处）：消除两位用户加仓后成本被 toFixed(4) 截断的分位差。
 4. **场内代码误录为 fund**（如 sz161217 国投资源 LOF）：today Tab 按 `isExchangeCode` 判定 → 归入场内组、走实时/收盘状态机，不再永远「待更新」。
    注：实际用户案例中该 LOF 为**场外申购**（923.27 份带小数），最终按数据层修正——持仓代码改录为 `f161217` 走净值口径（弃场内价快照、回填 90 天净值历史、fundmeta3 绑定 sh000961 中证资源指数实时估算）；本条代码路径保留给真正持有场内份额的场景。
@@ -550,9 +550,12 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 `G1再平衡 G2集中度 S1止损 S2止盈 S3阶梯止盈 S4回撤卖出 S5均线趋势 F1阶梯补仓 F2基金止盈 F3回撤兑现 F5跑输基准 E1网格 E2 ETF止盈 E3 ETF回撤 GD1黄金配置 GD2超买观察 GD3配置区间 GD4单日急变 GD5定投节奏`。
 严重度徽章：`high→紧急(红) mid→建议(琥珀) info→知悉(天蓝)`。
 
-### 8.4 ⚠️ 源码缺口
+### 8.4 前端源码位置（缺口已闭合，2026-10-12）
 
-本仓库只含**构建产物** `dist/`，前端源码在剥离前的 shuaishuaiBook 仓库（README-git 亦仅说「自带前端（dist/）」）。后续改前端必须找回/重建源码工程（React+Vite 推测，`npm run build` 产物名 `index-*.js`），否则每次改动只能逆向改 bundle——不可持续。
+前端源码已随本仓库一并纳入 `frontend/`（React 19 + Vite/rolldown + Tailwind 4 + shadcn 风格组件；`src/` `components/` `hooks/` `lib/` `vendor/` `scripts/` `dev/` + vite/ts/postcss 配置），构建与同步流程见 `frontend/README.md`。
+
+注意：`dist/`（仓库根）仍是唯一的部署产物，镜像只 `COPY dist/`；改完前端必须在 `frontend/` 内 `npm ci && npm run build`，再 `rsync -a --delete dist/ ../dist/`，源码与 `dist/` 一起提交。若只提交 `frontend/` 而没更新根 `dist/`，线上前端不会变。`frontend/dist/`、`frontend/node_modules/`、`frontend/dev/local-store.json` 已 gitignore；根 `.dockerignore` 排除 `frontend`，源码不进镜像。
+
 
 ---
 
@@ -619,7 +622,7 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 | 7 | **积存金历史为代理** | sh518880 缩放近似，与 Au99.99 实际走势有基差 → GD 规则的回撤/均线判断在回填初期有偏差 | 标注 source=`proxy:*`；可换用有免费历史的金源 |
 | 8 | **run_state 只增不清** | `snap:*` 每码每日一条、`dca:*` 每期一条，长期膨胀 | 加定期清理（>2 年 snap、>1 年 dca 已完成期次、过期 fundmeta） |
 | 9 | **成本口径历史断层** | M5 前流水无 fee，旧持仓成本不含费（README 已声明不追溯） | 产品侧已告知；如需精确须删流水重录 |
-| 10 | **前端源码缺失** | 仅 dist 产物（§8.4） | 找回源码工程入仓（含 CI 构建） |
+| 10 | ~~**前端源码缺失**~~ **已解决（2026-10-12）** | 源码已入仓 `frontend/`（§8.4） | 剩余项：`npm run build` 自动化（CI），以及场内佣金输入框（后端 M6.1 已支持 `fee` 参数） |
 | 11 | **无测试/CI** | 只有 memory 模式手工冒烟；规则引擎是纯函数，很适合单测 | 对 rules.mjs/费用模型/FIFO/日期工具补 vitest 单测 |
 | 12 | **建议同日重建** | 当日多次 refresh 会删插覆盖（预期行为，但失败半途会短暂空窗） | 可改为 upsert by (user, code, rule_id, date) |
 
@@ -628,7 +631,7 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 ## 12. 后续开发建议
 
 ### 12.1 短期（低成本高收益）
-1. **补前端源码工程入仓** + `npm run build` CI，消除 §8.4 缺口（含场内佣金输入框，M6.1 后端已支持 `fee` 参数）；
+1. ~~补前端源码工程入仓~~（**已完成 2026-10-12**，见 `frontend/` 与 §8.4）；剩余：`npm run build` CI 化 + 场内佣金输入框（M6.1 后端已支持 `fee` 参数）；
 2. ~~**delete_position 级联处理 dca_plans**（§11-6）~~ 已完成；
 3. **rules.mjs 单测**：FIFO/赎回费阶梯/成本重放/日期工具（纯函数，零成本高保障）；
 4. **run_state 清理任务**（启动时或每周触发一次轻量清理）；
@@ -684,4 +687,5 @@ add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
 | M5 | 场外基金手续费：trades.fee/net_amount；成本含申购费；FIFO 赎回费 |
 | M4 | 定投 dca_plans；trades.source；盘中估算 |
 | M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
+| 2026-10-12 · 前端源码入仓 | `frontend/` 收录 React+Vite 源码（修复 §8.4 缺口）；部署产物仍是仓库根 `dist/`；新增根 `.dockerignore` 排除 frontend |
 | 2026-10 | 从 shuaishuaiBook 剥离为独立仓库；Supabase → MySQL 存储层 |
