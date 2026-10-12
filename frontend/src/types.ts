@@ -83,6 +83,8 @@ export interface TradeRow {
   // M9：仅 source="navwait" 的行返回——确认净值日 / 预计自动入账（收益可见）日
   nav_date?: string | null;
   publish_date?: string | null;
+  // M10：待确认行是否来自定投自动补记（design 6.13）
+  dca?: boolean;
 }
 
 // M6 今日收益（design 11.3）

@@ -228,18 +228,31 @@ function nextDcaOccurrence(plan, fromDate) {
 
 async function billDcaPlans(supabase, userId, today) {
   const plans = await selectWhere(supabase, "dca_plans", PLAN_COLS, { user_id: userId, status: "active" });
-  let billed = 0;
+  let billed = 0; // 本次写入流水条数（立即入账 + 待确认占位，design 6.13）
   const settingsRows = await selectWhere(supabase, "settings", "data", { user_id: userId });
   const settingsData = settingsRows[0]?.data ?? {};
+  // M10：定投补记要回溯几十个扣款日，所以按 code 一次性取回整段净值窗口再查表；
+  // 窗口太窄会把 start_date 较早的计划误判成「净值未公布」而永久卡在待确认。
+  const histCache = new Map(); // pureCode -> { map, oldest, newest }
+  const histOf = async (pureCode) => {
+    if (!histCache.has(pureCode)) {
+      const map = await navHistoryOf(pureCode);
+      const keys = [...map.keys()].sort();
+      histCache.set(pureCode, { map, oldest: keys[0] ?? null, newest: keys[keys.length - 1] ?? null });
+    }
+    return histCache.get(pureCode);
+  };
+  const queue = await getNavwait(supabase, userId);
+  const queuedKeys = new Set(queue.map((x) => x.planId ? `${x.planId}:${x.occ}` : null));
+  let queueDirty = false;
   for (const plan of plans) {
-    const pos = await selectWhere(supabase, "positions", "id,code,quantity,cost_price,overrides",
+    const pos = await selectWhere(supabase, "positions", "id,code,name,quantity,cost_price,overrides",
       { id: plan.position_id, user_id: userId });
     if (!pos.length) continue;
     const feeCfg = feeConfig(settingsData, pos[0].overrides ?? {});
+    const pureCode = String(pos[0].code).slice(1);
     let cursor = plan.last_billed_date ? addDays(plan.last_billed_date, 1) : plan.start_date;
     if (cursor > today) continue;
-    const snaps = await selectWhere(supabase, "snapshots", "snapshot_date,price",
-      { code: pos[0].code }, ["snapshot_date", true]);
     let qty = Number(pos[0].quantity), cost = Number(pos[0].cost_price);
     for (let n = 0; n < 40; n++) { // bound work per trigger
       const occ = nextDcaOccurrence(plan, cursor);
@@ -247,24 +260,53 @@ async function billDcaPlans(supabase, userId, today) {
       cursor = addDays(occ, 1);
       const stateKey = `dca:${plan.id}:${occ}`;
       if (await getRunState(supabase, stateKey)) continue; // already billed (or manually corrected)
-      const billDate = nextTradingDay(occ); // 周末/节假日扣款顺延到下一交易日
-      if (billDate > today) break;       // not debited yet
-      const nav = snaps.find((s) => s.snapshot_date >= occ && s.snapshot_date <= addDays(occ, 12)
-        && Number(s.price) > 0);
-      if (!nav) break; // NAV not published yet (holiday/evening): stop, catch up next trigger
-      // debit amount is gross: fee = net*r, shares bought with net = amount/(1+r)
-      const amount = Number(plan.amount);
-      const netAmt = amount / (1 + feeCfg.subscribePct / 100);
-      const addQty = Math.round((netAmt / Number(nav.price)) * 100) / 100;
-      const feeAmt = round2(amount - netAmt);
+      // M10 口径（design 6.13，与手动单统一）：交易日扣款→确认净值日=当日；非交易日→顺延下一交易日。
+      // 旧口径 nextTradingDay(occ) 会把流水日期记成 T+1 却用 T 日净值，日期与净值错开一天。
+      const navDate = isTradingDayOf(occ) ? occ : nextTradingDay(occ);
+      const gross = round2(Number(plan.amount));
+      const hist = await histOf(pureCode);
+      const nav = navDate > today ? null : hist.map.get(navDate) ?? null;
+      // 窗口覆盖不到的久远扣款日（比最近 NAV_WINDOW_DAYS 个交易日还早）：
+      // 既不是「尚未公布」也无从折算 → 不推进游标、不生成永远待确认的占位行，更早的历史请手工补录。
+      if (nav == null && hist.oldest != null && navDate < hist.oldest) continue;
+      // 钱已扣（支付宝侧），游标必须先走：立即入账与待确认两条路径都推进 last_billed_date
+      const bump = await supabase.from("dca_plans")
+        .update({ last_billed_date: occ, updated_at: new Date().toISOString() }).eq("id", plan.id);
+      if (bump.error) throw new Error("db_dca_plans_update");
+      plan.last_billed_date = occ;
+      if (nav == null) {
+        // 净值尚未公布（当晚 20:30 前 / QDII T+2 / 确认日未到）：
+        // 立刻记一条待确认流水，公布后由补齐器自动折算份额、费用和持仓（design 6.13）
+        const qk = `${plan.id}:${occ}`;
+        if (queuedKeys.has(qk)) continue;
+        const tradeId = crypto.randomUUID();
+        await insertRow(supabase, "trades", {
+          id: tradeId, user_id: userId, position_id: pos[0].id, side: "buy", price: "0",
+          quantity: "0", trade_date: occ, source: "navwait",
+          fee: null, net_amount: String(gross), created_at: new Date().toISOString(),
+        });
+        let isQdii = false;
+        try { isQdii = !!(await fundMeta(supabase, pos[0].code, pos[0].name)).qdii; } catch { /* 档案取不到按国内口径 */ }
+        queue.push({ tradeId, positionId: pos[0].id, side: "buy", kind: "amount", amount: gross,
+          navDate, publishDate: publishDateFor(navDate, isQdii), pureCode,
+          origin: "dca", planId: plan.id, occ });
+        queuedKeys.add(qk);
+        queueDirty = true;
+        billed++;
+        continue; // 不再 break：一个计划里"净值未到"不该挡住后续扣款日
+      }
+      // 净值已公布：毛额扣款 → 净申购 = 金额/(1+申购费率)，份额 = 净申购/确认日净值
+      const netAmt = gross / (1 + feeCfg.subscribePct / 100);
+      const addQty = Math.round((netAmt / nav) * 100) / 100;
+      const feeAmt = round2(gross - netAmt);
       if (addQty > 0) {
         const newCost = qty + addQty > 0
-          ? (qty * cost + amount) / (qty + addQty) : amount / addQty;
+          ? (qty * cost + gross) / (qty + addQty) : gross / addQty;
         const newQty = qty + addQty;
         await insertRow(supabase, "trades", {
           id: crypto.randomUUID(), user_id: userId, position_id: pos[0].id, side: "buy",
-          price: nav.price, quantity: String(addQty), trade_date: billDate, source: "dca",
-          fee: String(feeAmt), net_amount: String(round2(addQty * Number(nav.price))),
+          price: String(nav), quantity: String(addQty), trade_date: navDate, source: "dca",
+          fee: String(feeAmt), net_amount: String(round2(addQty * nav)),
           created_at: new Date().toISOString(),
         });
         const r = await supabase.from("positions")
@@ -272,15 +314,12 @@ async function billDcaPlans(supabase, userId, today) {
           .eq("id", pos[0].id).eq("user_id", userId);
         if (r.error) throw new Error("db_positions_update");
         qty = newQty; cost = newCost;
-        await setRunState(supabase, stateKey, billDate);
-        const up = await supabase.from("dca_plans")
-          .update({ last_billed_date: occ, updated_at: new Date().toISOString() }).eq("id", plan.id);
-        if (up.error) throw new Error("db_dca_plans_update");
-        plan.last_billed_date = occ;
+        await setRunState(supabase, stateKey, navDate);
         billed++;
       }
     }
   }
+  if (queueDirty) await setNavwait(supabase, userId, queue);
   return billed;
 }
 
@@ -304,10 +343,21 @@ function publishDateFor(navDate, qdii) { return addDays(navDate, qdii ? 2 : 1); 
 // 显式三态：未传 = 按钟点自动判定（旧客户端口径不变）；传了 = 用户明确选的 3 点前/后
 const afterCloseFlag = (v) => (v === true || v === "true" ? true : v === false || v === "false" ? false : undefined);
 
+// 净值窗口取 60 个交易日（约 3 个月）。原先 15 条只够回溯两周：定投按计划起始日补记时，
+// 更早的扣款日会被当成「净值尚未公布」而永久卡在待确认，手工补录历史单同样会漏判。
+const NAV_WINDOW_DAYS = 60;
+async function navHistoryOf(pureCode) {
+  const list = await fetchFundNavHistory(pureCode, NAV_WINDOW_DAYS).catch(() => []);
+  const m = new Map();
+  for (const d of list) {
+    const v = Number(d.nav);
+    if (v > 0) m.set(String(d.date), v);
+  }
+  return m;
+}
+
 async function fetchNavOnDate(pureCode, dateStr) {
-  const navs = await fetchFundNavHistory(pureCode, 15).catch(() => []);
-  const hit = navs.find((d) => d.date === dateStr);
-  return hit && Number(hit.nav) > 0 ? Number(hit.nav) : null;
+  return (await navHistoryOf(pureCode)).get(dateStr) ?? null;
 }
 
 const NAVWAIT_KEY = (userId) => `navwait:${userId}`;
@@ -341,6 +391,8 @@ export async function resolvePendingNavTrades(supabase, userId, today) {
         selectWhere(supabase, "settings", "data", { user_id: userId }),
       ]);
       const cfg = feeConfig(settingsRows[0]?.data ?? {}, pos.overrides ?? {});
+      // M10：定投行折算完成后来源回到 "dca"，手工单照旧 "manual"（design 6.13）
+      const src = item.origin === "dca" ? "dca" : "manual";
       const q = Number(trade.quantity);
       let qty = Number(pos.quantity), cost = Number(pos.cost_price), fee, net, newQty, newCost, updTrade;
       if (trade.side === "buy" && item.kind === "amount") {
@@ -354,14 +406,14 @@ export async function resolvePendingNavTrades(supabase, userId, today) {
         newCost = addQty > 0 ? (qty * cost + gross) / newQty : cost;
         updTrade = {
           price: String(nav), quantity: String(addQty), fee: String(fee), net_amount: String(net),
-          trade_date: item.navDate, source: "manual",
+          trade_date: item.navDate, source: src,
         };
       } else if (trade.side === "buy") {
         net = round2(q * nav);
         fee = round2(net * cfg.subscribePct / 100);
         newCost = (qty * cost + net + fee) / (qty + q);
         newQty = qty + q;
-        updTrade = { price: String(nav), fee: String(fee), net_amount: String(net), trade_date: item.navDate, source: "manual" };
+        updTrade = { price: String(nav), fee: String(fee), net_amount: String(net), trade_date: item.navDate, source: src };
       } else {
         const rows = (await selectWhere(supabase, "trades", "side,quantity,trade_date,source",
           { user_id: userId, position_id: trade.position_id }, ["trade_date", true]))
@@ -369,7 +421,7 @@ export async function resolvePendingNavTrades(supabase, userId, today) {
         const est = sellFeeEstimate(buildBuyLots(rows), q, nav, cfg, item.navDate);
         fee = est.fee; net = est.net;
         newQty = Math.max(0, qty - q); newCost = cost;
-        updTrade = { price: String(nav), fee: String(fee), net_amount: String(net), trade_date: item.navDate, source: "manual" };
+        updTrade = { price: String(nav), fee: String(fee), net_amount: String(net), trade_date: item.navDate, source: src };
       }
       const upd = await supabase.from("trades").update(updTrade)
         .eq("id", trade.id).eq("user_id", userId);
@@ -378,6 +430,10 @@ export async function resolvePendingNavTrades(supabase, userId, today) {
         .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 8)), updated_at: new Date().toISOString() })
         .eq("id", trade.position_id).eq("user_id", userId);
       if (r.error) throw new Error("db_positions_update");
+      // M10：定投档折算完成 → 写 dca:{planId}:{occ} 幂等键，billDcaPlans 不再重复补记该扣款日
+      if (item.origin === "dca" && item.planId && item.occ) {
+        await setRunState(supabase, `dca:${item.planId}:${item.occ}`, item.navDate);
+      }
       filled++;
     } catch { remaining.push(item); } // 单条失败不阻断，下轮重试
   }
@@ -991,7 +1047,8 @@ async function route(action, method, request, supabase, url) {
       return json({ ok: true, trades: data.map((t) => ({
         ...t, position_name: names[t.position_id] ?? t.position_id,
         ...(isNavwait(t) ? { nav_date: qByTrade[t.id]?.navDate ?? null,
-          publish_date: qByTrade[t.id]?.publishDate ?? null } : {}),
+          publish_date: qByTrade[t.id]?.publishDate ?? null,
+          dca: qByTrade[t.id]?.origin === "dca" } : {}),
       })) });
     }
     if (action === "dcas") {
@@ -1461,8 +1518,14 @@ async function route(action, method, request, supabase, url) {
     if (!t.data) return json({ error: "not_found", ok: false }, 404);
     if (t.data.source === "navwait") {
       // 待补净值单：同步出队（普通单走下面的重放重算）
-      const list = (await getNavwait(supabase, uid)).filter((x) => x.tradeId !== tid);
-      await setNavwait(supabase, uid, list);
+      const list = await getNavwait(supabase, uid);
+      const me = list.find((x) => x.tradeId === tid);
+      const rest = list.filter((x) => x.tradeId !== tid);
+      // M10：删掉定投待确认行 = 视为手工更正该扣款日，写 dca: 幂等键后不再自动重记
+      if (me?.origin === "dca" && me.planId && me.occ) {
+        await setRunState(supabase, `dca:${me.planId}:${me.occ}`, me.navDate ?? "deleted");
+      }
+      await setNavwait(supabase, uid, rest);
     }
     const rebuilt = await rebuildPositionFromTrades(supabase, uid, t.data.position_id);
     return json({ ok: true, ...rebuilt });

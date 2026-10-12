@@ -592,6 +592,70 @@ snapshots（按 code 全局共享，跨用户）
 
 **不在本节范围**：定投（`dca_plans`）自动补记的确认日口径不动（支付宝扣款时点由用户侧决定，M4 起按当日净值补记）；
 赎回到账时间、QDII 汇率影响、C 类费率校正（见 §11）均不改。
+（注：定投这一条在次日被 §6.13/M10 推翻——用户 2026-10-12 选定了「统一成手动单口径」，见下节。）
+
+### 6.13 定投扣款即时进流水 + 待确认自动折算（M10，2026-10-12 用户提出「帮我把定投的也加入交易流水中」）
+
+**实测根因**（线上昊 4 笔每日定投 `last_billed_date` 全为 `null`、`trades` 里 `source="dca"` **0 条**；
+本地 :8011 复现 `refresh` 返回 `dca_billed: 0`，快照里明明已有 10-12 的净值）：
+`billDcaPlans` 有三个问题——
+①**必须等净值落库才写流水**：`if (!nav) break;` / `if (billDate > today) break;`，扣完当天流水里什么都看不到
+（QDII 净值滞后 2 天，要等更久），与 §6.12 手动手「先记待确认单、净值出来自动折算」的体验割裂；
+②**日期与净值错开一天**：`billDate = nextTradingDay(occ)` 对"扣款日本身就是交易日"的情况也 +1，
+而净值取的是 `snapshot_date >= occ` 的第一条（= T 日净值）→ 流水日期记 T+1、钱按 T 的净值折，两者不一致；
+③用 `break` 而不是跳过：一个计划里碰到"净值还没出"就停止追赶该计划后续所有扣款日。
+
+**口径（用户 2026-10-12 AskUserQuestion 选定 A：统一成手动单口径）**
+- 扣款日 T 是交易日 → 确认净值日 = **T**、流水日期 = **T**（等价于手动的「3 点前」档，不引入扣款时点概念）；
+  扣款日是非交易日 → 顺延**下一交易日**，净值与流水日期都用那一天。即 `navDate = isTradingDayOf(occ) ? occ : nextTradingDay(occ)`，
+  **不再用 `nextTradingDay(occ)`**。
+- 份额/费用算法不动：毛额扣款、净申购 = 金额 /(1+申购费率)、份额 = 净申购 /确认日净值、成本按投入总额摊入（与 §10.4 金额式同源）。
+- 取数改走**精确日期**：定投补记按 code 一次性取回净值窗口（`navHistoryOf` → `fetchFundNavHistory(code, 60)`）建 `date→nav` 映射，
+  每个 code 每次触发只打一次上游；`fetchNavOnDate` 也改为共用这条 60 日窗口（原 15 条只够回溯两周，见下方「实测发现的回归」）。
+- 历史行不回填（当前 `source="dca"` 实际 0 条，无对账风险）；今后行的 `trade_date` 比旧口径少一天，
+  会让 FIFO 持有天数差一档（<7 天惩罚费判定），属预期内。
+
+**数据侧改动（无 DDL，复用 M6.2/M9 的 navwait 机器）**
+1. `billDcaPlans` 每个到期 occurrence（`navDate <= today`）：
+   - 净值已到 → 照旧立即写 `source="dca"` 行（但 `trade_date = navDate`），写 `run_state dca:{planId}:{occ}`；
+   - 净值未到 → **写一条 `source="navwait"` 占位行**（`side=buy, price="0", quantity="0", net_amount=扣款额, trade_date=occ`）并入队
+     `{tradeId, positionId, side:"buy", kind:"amount", amount, navDate, publishDate: publishDateFor(navDate, qdii), pureCode,
+     origin:"dca", planId, occ}`；不再 `break`，继续下一个扣款日。
+   - 两种情况都把 `last_billed_date` 推进到 `occ`（钱确实扣了，游标必须走）；
+     待确认期间的重复建行靠 **队列项自带的 `(planId, occ)`** 去重（读队列时建 `queuedKeys` 集合），**不新增 run_state 键**；
+     窗口覆盖不到的更早扣款日（比最近 60 个交易日还早）既不建行也不推进游标，留给手工补录。
+2. `resolvePendingNavTrades`：队列项带 `origin:"dca"` 时，折算成功后该行 `source` 写回 **"dca"**（手工单仍写 "manual"，行为不变），
+   并写 `dca:{planId}:{occ}`；`trade_date` 用队列项的 `navDate`（=确认日，与口径一致）。
+3. `delete_trade` 删 origin=dca 的待确认行 = 出队 + **写 `dca:{planId}:{occ}`**（视为手工更正，下次不再自动重记，沿用现有幂等语义）。
+4. 待确认行照旧**不计入**今日盈亏/成本/建议/FIFO（`isNavwait` 全面生效），折算完成时一次性计入。
+
+**露出（前端）**
+- `trades` 对 navwait 行返回 `dca: true`（来自队列项 `origin`）+ 已有的 `nav_date/publish_date`；
+  流水行文案「**定投** ¥50 · 份额待折算」+ 徽标「预计 10-14 自动入账」（沿用 §6.12 的 `describeTrade`，只是前缀换定投）。
+- 定投管理行加一句状态：「今日扣款已记入流水，待 10-12 净值公布后自动折算」。
+- 弹窗与今日页不新增东西：待确认定投行不进「今日」页（今日页只渲染持仓净值态），避免与手动单混淆。
+
+**验收**
+新 `scripts/m10-dca-e2e.mjs`（:8011 memory 库跑法：`PORT=8011 DB_DEV=memory DB_DEV_FILE=/tmp/guanjia-m10.sqlite node server.mjs`，
+脚本用 `node:sqlite` 直连同一个库文件改 `run_state` 队列，等价于「等到净值公布再刷新」，因此断言与钟点无关）：
+①QDII 当日扣款（净值 T+2 才出）→ 当场 1 条 navwait 定投行、`last_billed_date` 推进、份额/成本不变；
+②重复 dashboard/refresh 不产生第二条（队列 `(planId,occ)` 去重）；
+③队列 `navDate` 前移模拟净值公布 → 该行 `source="dca"`、`trade_date=确认日`、回填净值=上游该日净值、份额费用摊入持仓、再刷新不重复建行；
+④删除待确认定投行 → 不再自动重记、游标不回退、历史行保留；⑤周六扣款 → 确认日=下一交易日（不再多顺延一天）；⑥QDII → `publish_date`=确认日+2。
+另加：逐行校验「定投行价格 = 该行自身日期的净值」（专打旧口径的 T/ T+1 错配）、同基金同日「手工金额式申购 vs 定投」价格·份额·费用三项完全相同、
+手工待确认行 `dca:false` 且普通行不掺 `dca` 字段、今日页行数仍等于持仓数。**58/58 通过**。
+复跑 m5 22 / m6-trade 74 / m6-今日 83 全绿（合计 237 条，:8011 memory 库，不写真实数据）。
+
+**实测发现的回归（m5 抓到，已修）**：M10 把取数换成 `fetchNavOnDate` 后沿用其 **15 条窗口**（实测只够回溯到两周前，
+`fetchFundNavHistory("000001",15)` 最新页首 = 2026-09-14），于是「自 9 月初补记」的定投扣款日落在窗口外 →
+被误判成「净值尚未公布」→ 写出两条永远折算不了的待确认行（旧实现读 `snapshots` 60 日回填，反而没这个问题）。
+修法：净值窗口统一为 `NAV_WINDOW_DAYS=60`（`navHistoryOf` 建 `date→nav` 映射，`fetchNavOnDate` 与 `billDcaPlans` 共用），
+并给 `billDcaPlans` 加「早于窗口起就不建行也不推进游标」的覆盖度保护；手工补录历史单同样受益（同一处共用）。
+教训：**把「读库快照」换成「读上游精确日期」时必须同时核对回溯深度**，窗口宽度是新旧数据源最容易差出来的那一项。
+线上：push 前先问；上线后只做只读验收（刷新概览看是否生成待确认行），agent 不写生产库。
+
+**不在本节范围**：定投「扣款时点/15:00 分档」自定义（用户选 A，若日后要需 `dca_plans` 加列，先 DDL 再 push）；
+赎回类定投行不存在（定投只买）；月投入统计口径、暂停计划的历史行清理、周/月频的节假日顺延表不动。
 
 ---
 

@@ -3,7 +3,15 @@
 //   M6.2 自动净值（price 留空 → 确认日净值；未公布则 source=navwait 待补）
 //   M6.1 场内佣金（add_position/add_trade 的 body.fee，买入入成本、卖出扣到手）
 // 时间无关断言：待补路径用「下一个周六」下单 → 确认日=未来交易日，净值必然尚未公布。
-import { isTradingDayOf, nextTradingDay } from "../functions/handler.mjs";
+// 同一份脚本要能在 workspace/scripts（../functions）和部署仓库 frontend/scripts（../../functions）两处跑，
+// 相对深度做成候选，两处副本保持逐字节相同。
+const req = async (rel) => {
+  for (const c of [`../${rel}`, `../../${rel}`]) {
+    try { return await import(c); } catch { /* 试下一个深度 */ }
+  }
+  throw new Error(`cannot_resolve:${rel}`);
+};
+const { isTradingDayOf, nextTradingDay } = await req("functions/handler.mjs");
 
 const B = "http://127.0.0.1:8011/functions/v1/app";
 let pass = 0, fail = 0;

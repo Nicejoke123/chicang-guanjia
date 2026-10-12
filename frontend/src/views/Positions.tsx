@@ -11,7 +11,7 @@ import {
 
 const ASSET_TYPES = ["stock", "etf", "fund", "gold"] as const;
 
-// 流水行文案。待补净值单（source=navwait，后端 M6.2 自动净值 / M6.4 金额式申购）
+// 流水行文案。待补净值单（source=navwait，后端 M6.2 自动净值 / M6.4 金额式申购 / M10 定投自动补记）
 // 在净值公布前份额或价格未知：后端按「金额式」记账时 quantity=0 且 net_amount=投入金额，
 // 按「份额式」记账时 quantity 已知而 price=0。两种都要渲染成待确认文案，不能显示 0 @ 0。
 function describeTrade(t: TradeRow): { main: string; pending: boolean; note: string | null } {
@@ -20,7 +20,9 @@ function describeTrade(t: TradeRow): { main: string; pending: boolean; note: str
   const note = t.publish_date ? `预计 ${fmtMD(t.publish_date)} 自动入账` : null; // M9
   if (t.source === "navwait") {
     if (qty === 0 && t.net_amount != null) {
-      return { main: `${buy ? "申购" : "赎回"} ¥${fmtNum(Number(t.net_amount))} · 份额待折算`, pending: true, note };
+      // M10：定投扣款的待确认行说「定投」，手工金额式申购说「申购」
+      const verb = t.dca ? "定投" : buy ? "申购" : "赎回";
+      return { main: `${verb} ¥${fmtNum(Number(t.net_amount))} · 份额待折算`, pending: true, note };
     }
     return { main: `${buy ? "买入" : "卖出"} ${fmtNum(qty, 4)} 份 · 净值待确认`, pending: true, note };
   }
@@ -70,6 +72,24 @@ export default function Positions({
   useEffect(() => {
     if (addSignal > 0) setShowAdd(true);
   }, [addSignal]);
+
+  // M10：定投扣款到期即进流水（先记待确认行），份额要等净值公布才折算。
+  // 持仓卡上给一句状态，避免用户看到「扣了钱但份额没变」以为没生效。
+  const pendingDcaByPos = new Map<string, { count: number; amount: number; publish: string | null }>();
+  for (const t of trades) {
+    if (t.source !== "navwait" || !t.dca) continue;
+    const e = pendingDcaByPos.get(t.position_id) ?? { count: 0, amount: 0, publish: null };
+    e.count += 1;
+    e.amount += Number(t.net_amount ?? 0);
+    if (t.publish_date && (!e.publish || t.publish_date < e.publish)) e.publish = t.publish_date;
+    pendingDcaByPos.set(t.position_id, e);
+  }
+  const dcaPendingNote = (posId: string): string | null => {
+    const e = pendingDcaByPos.get(posId);
+    if (!e) return null;
+    return `定投 ${e.count} 笔 ¥${fmtNum(e.amount)} 已扣款 · 份额待折算`
+      + (e.publish ? ` · 预计 ${fmtMD(e.publish)} 自动入账` : "");
+  };
 
   const grandTotal = positions.reduce((s, p) => s + p.market_value, 0);
   const typeTabs = TYPE_ORDER
@@ -135,7 +155,9 @@ export default function Positions({
               </p>
             </div>
             <div className="space-y-2">
-            {(cur ? cur.items : positions.slice().sort((a, b) => b.market_value - a.market_value)).map((p) => (
+            {(cur ? cur.items : positions.slice().sort((a, b) => b.market_value - a.market_value)).map((p) => {
+              const dcaNote = dcaPendingNote(p.id);
+              return (
               <div key={p.id} className="rounded-lg border border-border bg-card p-3.5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -157,6 +179,9 @@ export default function Positions({
                         <span className={pnlCls(p.est.pct)}> · {p.est.label} {fmtNum(p.est.est_nav, 4)} ({fmtNum(p.est.pct, 2)}%)</span>
                       )}
                     </p>
+                    {dcaNote && (
+                      <p className="num mt-1 text-[11px] text-primary/80">{dcaNote}</p>
+                    )}
                   </div>
                   <div className="shrink-0 text-right">
                     <p className="num text-sm font-medium">{fmtMoney(p.market_value)}</p>
@@ -180,7 +205,8 @@ export default function Positions({
                   <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => setConfirmDel(p)}>删除</Button>
                 </div>
               </div>
-            ))}
+              );
+            })}
             </div>
           </>
         )}
@@ -198,7 +224,7 @@ export default function Positions({
               <div key={t.id} className="num flex items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs last:border-b-0 odd:bg-card even:bg-secondary/40">
                 <span className="min-w-0 truncate">
                   {t.trade_date} · {t.position_name}
-                  {t.source === "dca" && (
+                  {(t.source === "dca" || t.dca) && (
                     <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] text-primary">定投</span>
                   )}
                   {desc.pending && (
@@ -250,6 +276,7 @@ export default function Positions({
       {dcaFor && (
         <DcaForm
           position={dcaFor} plan={dcaFor.dca ?? null} userId={userId}
+          pendingNote={dcaPendingNote(dcaFor.id)}
           onClose={() => setDcaFor(null)}
           onDone={(msg) => { setDcaFor(null); notify(msg, "ok"); onChanged({ refresh: true }); }}
           notify={notify}
@@ -306,7 +333,7 @@ export default function Positions({
             。删除后持仓份额与成本将按剩余流水自动重算。
             {confirmTrade.source === "dca" ? "若这是定投生成的记录，该期不会再次自动生成。" : ""}
             {confirmTrade.source === "navwait"
-              ? `这是待确认净值的记录（${describeTrade(confirmTrade).note ?? "净值公布后自动入账"}），删除后该期不再自动补齐入账。`
+              ? `${confirmTrade.dca ? "这是定投扣款生成的待确认记录" : "这是待确认净值的记录"}（${describeTrade(confirmTrade).note ?? "净值公布后自动入账"}），删除后该期不再自动补齐入账${confirmTrade.dca ? "，等同于手工更正这笔扣款" : ""}。`
               : ""}
           </p>
           <div className="mt-4 flex justify-end gap-2">
@@ -333,8 +360,8 @@ export default function Positions({
 // ---------------- DCA plan form ----------------
 const WDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-function DcaForm({ position, plan, userId, onClose, onDone, notify }: {
-  position: PositionView; plan: DcaPlan | null; userId: string;
+function DcaForm({ position, plan, pendingNote, userId, onClose, onDone, notify }: {
+  position: PositionView; plan: DcaPlan | null; pendingNote?: string | null; userId: string;
   onClose: () => void; onDone: (msg: string) => void;
   notify: (m: string, k?: "ok" | "err") => void;
 }) {
@@ -391,6 +418,11 @@ function DcaForm({ position, plan, userId, onClose, onDone, notify }: {
   return (
     <Modal title={`${position.name} · 定投计划`} onClose={onClose}>
       <div className="space-y-4">
+        {plan && pendingNote && (
+          <p className="num rounded-lg border border-dashed border-primary/40 px-3 py-2 text-xs text-primary/90">
+            {pendingNote}
+          </p>
+        )}
         <Field label="每次扣款金额（元）">
           <Input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="500" />
         </Field>
