@@ -334,12 +334,26 @@ export async function resolvePendingNavTrades(supabase, userId, today) {
       ]);
       const cfg = feeConfig(settingsRows[0]?.data ?? {}, pos.overrides ?? {});
       const q = Number(trade.quantity);
-      let qty = Number(pos.quantity), cost = Number(pos.cost_price), fee, net, newQty, newCost;
-      if (trade.side === "buy") {
+      let qty = Number(pos.quantity), cost = Number(pos.cost_price), fee, net, newQty, newCost, updTrade;
+      if (trade.side === "buy" && item.kind === "amount") {
+        // 金额式待补：份额 = (金额/(1+申购费率))/净值，成本按投入总金额摊入（与定投一致）
+        const gross = round2(Number(item.amount));
+        const netAmt = gross / (1 + cfg.subscribePct / 100);
+        const addQty = Math.round((netAmt / nav) * 100) / 100;
+        fee = round2(gross - netAmt);
+        net = round2(addQty * nav);
+        newQty = qty + addQty;
+        newCost = addQty > 0 ? (qty * cost + gross) / newQty : cost;
+        updTrade = {
+          price: String(nav), quantity: String(addQty), fee: String(fee), net_amount: String(net),
+          trade_date: item.navDate, source: "manual",
+        };
+      } else if (trade.side === "buy") {
         net = round2(q * nav);
         fee = round2(net * cfg.subscribePct / 100);
         newCost = (qty * cost + net + fee) / (qty + q);
         newQty = qty + q;
+        updTrade = { price: String(nav), fee: String(fee), net_amount: String(net), trade_date: item.navDate, source: "manual" };
       } else {
         const rows = (await selectWhere(supabase, "trades", "side,quantity,trade_date,source",
           { user_id: userId, position_id: trade.position_id }, ["trade_date", true]))
@@ -347,11 +361,10 @@ export async function resolvePendingNavTrades(supabase, userId, today) {
         const est = sellFeeEstimate(buildBuyLots(rows), q, nav, cfg, item.navDate);
         fee = est.fee; net = est.net;
         newQty = Math.max(0, qty - q); newCost = cost;
+        updTrade = { price: String(nav), fee: String(fee), net_amount: String(net), trade_date: item.navDate, source: "manual" };
       }
-      const upd = await supabase.from("trades").update({
-        price: String(nav), fee: String(fee), net_amount: String(net),
-        trade_date: item.navDate, source: "manual",
-      }).eq("id", trade.id).eq("user_id", userId);
+      const upd = await supabase.from("trades").update(updTrade)
+        .eq("id", trade.id).eq("user_id", userId);
       if (upd.error) throw new Error("db_trades_update");
       const r = await supabase.from("positions")
         .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 8)), updated_at: new Date().toISOString() })
@@ -1132,18 +1145,31 @@ async function route(action, method, request, supabase, url) {
       return json({ error: "invalid_trade", ok: false }, 400);
     }
     const price = amountStr(body.price);
-    const quantity = amountStr(body.quantity);
     const tradeDate = String(body.trade_date ?? "");
-    if (!quantity || !DATE_RE.test(tradeDate)) {
+    if (!DATE_RE.test(tradeDate)) {
       return json({ error: "invalid_trade", ok: false }, 400);
     }
     if (side === "sell" && tradeDate > parts.today) return json({ error: "invalid_date", ok: false }, 400);
     const pos = await selectWhere(supabase, "positions",
       "id,asset_type,code,quantity,cost_price,overrides", { id: pid, user_id: uid });
     if (!pos.length) return json({ error: "not_found", ok: false }, 404);
-    // 基金交易价格留空/填 0 = 自动取净值（design 10.4）；场内仍必须填价
+    // 金额式基金买入（design 10.4）：申购时只知道投入金额，份额由确认净值折算。
+    // 录入约定：份额栏填「1000元」/「¥1000」（前端原样透传），或 API 直传 amount 且份额留空。
+    const rawQty = String(body.quantity ?? "").trim();
+    const amtMatch = side === "buy"
+      ? (/^(?:￥|¥)?\s*([\d,]+(?:\.\d+)?)\s*元$/.exec(rawQty) || /^(?:￥|¥)\s*([\d,]+(?:\.\d+)?)$/.exec(rawQty))
+      : null;
+    const buyAmount = amtMatch ? Number(amtMatch[1].replace(/,/g, ""))
+      : side === "buy" && rawQty === "" && body.amount != null ? Number(body.amount) : null;
+    const amountMode = pos[0].asset_type === "fund"
+      && Number.isFinite(buyAmount) && buyAmount > 0 && buyAmount < 1e9;
+    const quantity = amountMode ? "0" : amountStr(body.quantity);
+    if (!quantity) {
+      return json({ error: "invalid_trade", ok: false }, 400);
+    }
+    // 基金交易价格填 0 = 自动取净值（design 10.4；前端留空会代填当前净值，必须显式填 0）；场内仍必须填价
     const autoNav = pos[0].asset_type === "fund" && !price;
-    if (!price && !autoNav) return json({ error: "invalid_trade", ok: false }, 400);
+    if (!price && !autoNav && !amountMode) return json({ error: "invalid_trade", ok: false }, 400);
     const qty = Number(pos[0].quantity), cost = Number(pos[0].cost_price);
     const qtyN = Number(quantity), priceN = Number(price);
     if (side === "sell" && quantity > qty + 1e-9) {
@@ -1163,6 +1189,49 @@ async function route(action, method, request, supabase, url) {
       const tradeRows = tradeRowsAll.filter((t) => !isNavwait(t));
       const cfg = feeConfig(settingsRows[0]?.data ?? {}, pos[0].overrides ?? {});
       const lots = buildBuyLots(tradeRows);
+      if (amountMode) {
+        // 金额式买入：份额 = (金额/(1+申购费率))/确认净值，与定投计费同口径（billDcaPlans）
+        const navDate = navDateFor(tradeDate, body.after_close === true, parts.minutes, parts.today);
+        const nav = await fetchNavOnDate(pos[0].code.slice(1), navDate);
+        const gross = round2(buyAmount);
+        if (nav != null) {
+          // 净值已公布（事后按确认日补录）：立即折算份额入账
+          const netAmt = gross / (1 + cfg.subscribePct / 100);
+          const addQty = Math.round((netAmt / nav) * 100) / 100;
+          fee = round2(gross - netAmt);
+          net = round2(addQty * nav);
+          newQty = qty + addQty;
+          newCost = addQty > 0 ? (qty * cost + gross) / newQty : cost;
+          await insertRow(supabase, "trades", {
+            id: crypto.randomUUID(), user_id: uid, position_id: pid, side: "buy", price: String(nav),
+            quantity: String(addQty), trade_date: navDate, source: "manual",
+            fee: String(fee), net_amount: String(net), created_at: new Date().toISOString(),
+          });
+          const r = await supabase.from("positions")
+            .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 8)), updated_at: new Date().toISOString() })
+            .eq("id", pid).eq("user_id", uid);
+          if (r.error) throw new Error("db_positions_update");
+          return json({
+            ok: true, quantity: String(round(newQty)), cost_price: String(round(newCost, 8)),
+            fee: String(fee), net_amount: String(net), shares_added: String(addQty),
+            nav_date: navDate, pending: false,
+          });
+        }
+        // 净值未公布：先记待补单（份额未知记 0，净额=已知投入金额），公布后自动折算份额
+        const tradeId = crypto.randomUUID();
+        await insertRow(supabase, "trades", {
+          id: tradeId, user_id: uid, position_id: pid, side: "buy", price: "0",
+          quantity: "0", trade_date: tradeDate, source: "navwait",
+          fee: null, net_amount: String(gross), created_at: new Date().toISOString(),
+        });
+        const list = await getNavwait(supabase, uid);
+        list.push({ tradeId, positionId: pid, side: "buy", kind: "amount", amount: gross, navDate, pureCode: pos[0].code.slice(1) });
+        await setNavwait(supabase, uid, list);
+        return json({
+          ok: true, pending: true, nav_date: navDate,
+          quantity: String(round(qty)), cost_price: String(round(cost, 8)),
+        });
+      }
       if (autoNav) {
         // 确认净值日：3 点前=当日；3 点后顺延下一交易日（design 10.4）
         const navDate = navDateFor(tradeDate, body.after_close === true, parts.minutes, parts.today);
