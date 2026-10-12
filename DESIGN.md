@@ -475,6 +475,7 @@ snapshots（按 code 全局共享，跨用户）
 2. **场内佣金**：`add_position`/`add_trade` 接受可选 `fee`（非基金资产）；买入佣金摊入成本（与券商一致），卖出佣金只扣到账额。基金费率仍自动计算、忽略手工输入。前端无源码暂无输入框，佣金走 DB 补录或后续前端版本。
 3. **成本精度 4→8 位**（add_position/add_trade/账本重放/定投扣费 4 处）：消除两位用户加仓后成本被 toFixed(4) 截断的分位差。
 4. **场内代码误录为 fund**（如 sz161217 国投资源 LOF）：today Tab 按 `isExchangeCode` 判定 → 归入场内组、走实时/收盘状态机，不再永远「待更新」。
+   注：实际用户案例中该 LOF 为**场外申购**（923.27 份带小数），最终按数据层修正——持仓代码改录为 `f161217` 走净值口径（弃场内价快照、回填 90 天净值历史、fundmeta3 绑定 sh000961 中证资源指数实时估算）；本条代码路径保留给真正持有场内份额的场景。
 5. **联接基金估算**：东财持仓 API 顶层 `ETFCODE/ETFSHORTNAME` 给出目标 ETF（quotes.mjs `fetchFundTargetEtf`）；估算基准优先级 = 指数 → 目标 ETF → 前十大粗估。run_state 缓存 key 升级 `fundmeta2:` → `fundmeta3:`（多 etfCode 字段；useful 判定含 etfCode）。
 6. **hkHSTECH 入海外指数白名单**（已实测）；东财 INDEXCODE=HSTECH 的基金可估。
 7. **粗估覆盖门槛 20% → 15%**（`EST_MIN_COVERAGE`）：f002834（19.2%）纳入；债基/低仓位仍不估。
