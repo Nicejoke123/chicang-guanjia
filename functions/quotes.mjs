@@ -168,8 +168,9 @@ export async function fetchFundIndexBinding(fundCode) {
 
 // ---- Overseas index quotes (Tencent; verified 2026-10-12) — QDII overnight estimate ----
 // Only codes whose layout we parsed & cross-checked are whitelisted (usSPX doesn't exist,
-// HKCEI/HSTECH field order differs from A-share layout → excluded until verified).
-export const OVERSEAS_INDEX_MAP = { NDX100: "usNDX", HSI: "hkHSI" };
+// HKCEI field order differs from A-share layout → excluded until verified).
+// hkHSTECH verified 2026-10-12: price/prevClose at f[3]/f[4] parse correctly.
+export const OVERSEAS_INDEX_MAP = { NDX100: "usNDX", HSI: "hkHSI", HSTECH: "hkHSTECH" };
 export const OVERSEAS_CODE_RE = /^(us|hk)[A-Z][A-Z0-9]{1,9}$/;
 
 export async function fetchOverseasIndex(code) {
@@ -288,6 +289,21 @@ export async function fetchFundTopHoldings(fundCode) {
     }
   }
   return out;
+}
+
+// ---- ETF feeder fund -> target ETF (design: fundmeta3) ----
+// Eastmoney's position API carries top-level ETFCODE/ETFSHORTNAME: the on-exchange ETF
+// a feeder fund tracks. Feeder funds otherwise have no estimate basis (no INDEXCODE and
+// their top-10 "stock" list holds only 0~2% of stray stocks). Verified 2026-10-12:
+// 007467→sh512890, 013309(QDII)→sh513010, 025766→sz159170. 5xxxxx=SH, 15xxxx=SZ.
+export async function fetchFundTargetEtf(fundCode) {
+  const res = await get(
+    `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNInverstPosition?FCODE=${fundCode}&${FUND_QS}`,
+  );
+  const json = await res.json();
+  const code = String(json?.Datas?.ETFCODE ?? "").trim();
+  if (!/^\d{6}$/.test(code)) return null;
+  return { code: (code.startsWith("5") ? "sh" : "sz") + code, name: json?.Datas?.ETFSHORTNAME ?? null };
 }
 
 // ---- Code lookup for the position form ----

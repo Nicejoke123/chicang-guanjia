@@ -3,8 +3,8 @@
 // server-side validation. Numbers are stored as validated numeric strings.
 import {
   fetchRealtimeByCodes, fetchKlineHistory, fetchFundNavHistory, fetchFundName,
-  fetchFundIndexBinding, fetchFundTopHoldings, fetchBankGoldRealtime, fetchFundHoldingsDetail,
-  fetchFundProfile,
+  fetchFundIndexBinding, fetchFundTopHoldings, fetchFundTargetEtf, fetchBankGoldRealtime,
+  fetchFundHoldingsDetail, fetchFundProfile,
   lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_BANKS,
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
@@ -234,7 +234,7 @@ async function billDcaPlans(supabase, userId, today) {
           created_at: new Date().toISOString(),
         });
         const r = await supabase.from("positions")
-          .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 4)), updated_at: new Date().toISOString() })
+          .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 8)), updated_at: new Date().toISOString() })
           .eq("id", pos[0].id).eq("user_id", userId);
         if (r.error) throw new Error("db_positions_update");
         qty = newQty; cost = newCost;
@@ -265,54 +265,87 @@ async function rebuildPositionFromTrades(supabase, userId, positionId) {
     } else qty = Math.max(0, qty - q);
   }
   const r = await supabase.from("positions")
-    .update({ quantity: String(round(qty)), cost_price: String(round(cost, 4)), updated_at: new Date().toISOString() })
+    .update({ quantity: String(round(qty)), cost_price: String(round(cost, 8)), updated_at: new Date().toISOString() })
     .eq("id", positionId).eq("user_id", userId);
   if (r.error) throw new Error("db_positions_update");
-  return { quantity: String(round(qty)), cost_price: String(round(cost, 4)) };
+  return { quantity: String(round(qty)), cost_price: String(round(cost, 8)) };
 }
 
 // ---------- intraday fund estimates (design 9.3): display-only ----------
 const SESSION = { start: 9 * 60 + 30, end: 15 * 60 };
 const META_TTL_MS = 7 * 86400000, META_RETRY_MS = 86400000;
+const EST_MIN_COVERAGE = 15; // min A-share coverage for a holdings rough-estimate (was 20; bond/low-equity still skip)
+// Name-keyword -> index fallback for QDII index feeders whose target ETF is NOT in the
+// A-share realtime feed (feeder to an HK-listed ETF). Applied only when ftype is 指数型,
+// ETFCODE gave nothing and no index binding — never for active funds.
+const NAME_INDEX_HINTS = [
+  { re: /恒生科技/, indexCode: "hkHSTECH" },
+  { re: /纳斯达克100|纳指100/, indexCode: "usNDX" },
+  { re: /恒生指数/, indexCode: "hkHSI" },
+];
 
-async function fundMeta(supabase, code) {
-  const key = `fundmeta2:${code}`; // v2: adds qdii flag (binding contract changed)
+const covOf = (m) => (m?.holdings ?? []).reduce((s, h) => s + (Number(h.weightPct) || 0), 0);
+
+// exported for the prewarm/ops script (same logic, no divergence)
+export async function fundMeta(supabase, code, name = null) {
+  const key = `fundmeta3:${code}`; // v3: adds etfCode (feeder target ETF from eastmoney ETFCODE)
   const cached = await getRunState(supabase, key);
   const age = cached?.cached_at ? Date.now() - Date.parse(cached.cached_at) : Infinity;
-  const useful = cached && (cached.indexCode || (cached.holdings ?? []).length || cached.qdii);
+  const useful = cached && (cached.indexCode || cached.etfCode || cached.qdii || covOf(cached) >= EST_MIN_COVERAGE);
   if (cached && age < (useful ? META_TTL_MS : META_RETRY_MS)) return cached;
-  let indexCode = null, holdings = [], qdii = false;
+  const pure = code.slice(1);
+  let indexCode = null, holdings = [], qdii = false, etfCode = null, ftype = null;
   try {
-    const b = await fetchFundIndexBinding(code.slice(1));
+    const b = await fetchFundIndexBinding(pure);
     if (b) {
       indexCode = b.indexCode ?? null;
       qdii = /QDII|海外/.test(String(b.ftype ?? "")) || !!b.overseas;
+      ftype = b.ftype ?? null;
     }
   } catch { /* upstream failure */ }
-  if (!indexCode) {
-    try { holdings = await fetchFundTopHoldings(code.slice(1)); } catch { /* ignore */ }
+  try { holdings = await fetchFundTopHoldings(pure); } catch { /* ignore */ }
+  if (covOf({ holdings }) < EST_MIN_COVERAGE) {
+    // thin coverage: index/feeder funds estimate off their target ETF instead; QDII
+    // feeders whose ETF is not in the A-share feed fall back to the name whitelist.
+    try { const etf = await fetchFundTargetEtf(pure); if (etf) etfCode = etf.code; } catch { /* ignore */ }
+    if (!etfCode && !indexCode && /^指数型/.test(String(ftype ?? "")) && name) {
+      const hint = NAME_INDEX_HINTS.find((h) => h.re.test(String(name)));
+      if (hint) indexCode = hint.indexCode;
+    }
   }
-  const meta = { indexCode, holdings, qdii, cached_at: new Date().toISOString() };
+  const meta = { indexCode, holdings, qdii, etfCode, cached_at: new Date().toISOString() };
   await setRunState(supabase, key, meta);
   return meta;
 }
 
-async function buildEstimates(supabase, fundCodes, latestNav) {
+// exported for the prewarm/verify scripts (same logic, no divergence)
+export async function buildEstimates(supabase, fundCodes, latestNav, names = {}) {
   const metas = {};
-  for (const code of fundCodes) metas[code] = await fundMeta(supabase, code);
-  const need = [...new Set(Object.values(metas)
-    .flatMap((m) => (m.indexCode ? [m.indexCode] : m.holdings.map((h) => h.code))))];
+  for (const code of fundCodes) metas[code] = await fundMeta(supabase, code, names[code] ?? null);
+  const need = [...new Set(Object.values(metas).flatMap((m) => [
+    ...(m.indexCode ? [m.indexCode] : []),
+    ...(m.etfCode ? [m.etfCode] : []),
+    ...m.holdings.map((h) => h.code),
+  ]))];
   let rt = {};
   try { rt = await fetchRealtimeByCodes(need); } catch { return {}; }
   const out = {};
   for (const [code, m] of Object.entries(metas)) {
     const base = latestNav[code]?.price;
     if (!base) continue;
-    if (m.indexCode && rt[m.indexCode]?.pct != null) {
-      const pct = rt[m.indexCode].pct;
+    const pctOf = (basis) => rt[basis]?.pct;
+    if (m.indexCode && pctOf(m.indexCode) != null) {
+      const pct = pctOf(m.indexCode);
       out[code] = {
         pct: round2(pct), est_nav: round2(base * (1 + pct / 100) * 1e2) / 1e2,
         basis: m.qdii ? "overseas" : "index", qdii: !!m.qdii, label: "估",
+      };
+    } else if (m.etfCode && pctOf(m.etfCode) != null) {
+      // feeder fund: NAV tracks the on-exchange ETF — its live change is the most direct basis
+      const pct = pctOf(m.etfCode);
+      out[code] = {
+        pct: round2(pct), est_nav: round2(base * (1 + pct / 100) * 1e2) / 1e2,
+        basis: "index", qdii: !!m.qdii, label: "估", etf: m.etfCode,
       };
     } else if (m.holdings.length) {
       let acc = 0, cov = 0;
@@ -320,7 +353,7 @@ async function buildEstimates(supabase, fundCodes, latestNav) {
         const q = rt[h.code];
         if (q?.pct != null) { acc += (h.weightPct / 100) * q.pct; cov += h.weightPct; }
       }
-      if (cov >= 20) { // too little A-share coverage -> no meaningful estimate
+      if (cov >= EST_MIN_COVERAGE) { // too little A-share coverage -> no meaningful estimate
         out[code] = {
           pct: Math.round(acc * 100) / 100,
           est_nav: Math.round(base * (1 + acc / 100) * 1e4) / 1e4,
@@ -411,6 +444,32 @@ async function regenerateAdvices(supabase, userId, realtime, { today, minutes })
 const lastSnapshotPrice = (history) => (history.length ? history[history.length - 1].close : null);
 
 // ---------- dashboard payload ----------
+// 今日盈亏（券商口径，design 11 修订）：昨日持有份额按昨收，今日买入份额按买入价并扣
+// 买入佣金，今日卖出份额按卖出价计实现盈亏。与主流券商 App 的「今日盈亏」一致。
+function dayPnlOf(row, trades) {
+  const price = row.price, prev = row.prev_close, qty = Number(row.quantity);
+  if (price == null || prev == null || !Number.isFinite(qty)) return null;
+  let bQty = 0, bAmt = 0, bFee = 0, sQty = 0, sAmt = 0;
+  for (const t of trades) {
+    const q = Number(t.quantity), p = Number(t.price);
+    if (!(q > 0) || !Number.isFinite(p)) continue;
+    if (t.side === "buy") { bQty += q; bAmt += q * p; bFee += Number(t.fee) || 0; }
+    else { sQty += q; sAmt += q * p; }
+  }
+  const heldBefore = Math.max(0, qty + sQty - bQty); // 昨日持有（当前量 + 今日卖出 − 今日买入）
+  let pnl = (price - prev) * heldBefore;
+  if (bQty > 0) pnl += (price - bAmt / bQty) * bQty - bFee; // 今日买入
+  if (sQty > 0) pnl += (sAmt / sQty - prev) * sQty; // 今日卖出（已实现）
+  return round2(pnl);
+}
+
+// 可选佣金输入：null=未提供；数字(≥0,<1e6)=有效；NaN=格式非法（调用方返回 invalid_fee）
+function parseFee(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 && n < 1e6 ? round2(n) : NaN;
+}
+
 function buildPositionsView(positions, realtime, snapshotsLatest, today) {
   return positions.map((p) => {
     const rt = realtime[p.code];
@@ -515,7 +574,7 @@ async function route(action, method, request, supabase, url) {
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);    if (action === "dashboard") {
       const parts0 = cnParts();
       try { await billDcaPlans(supabase, uid, parts0.today); } catch { /* billing must never break viewing */ }
-      const [positions, advToday, dcaRows, settingsRows] = await Promise.all([
+      const [positions, advToday, dcaRows, settingsRows, todayTrades] = await Promise.all([
         selectWhere(supabase, "positions",
           "id,code,name,asset_type,quantity,cost_price,opened_date,overrides", { user_id: uid }),
         selectWhere(supabase, "advices",
@@ -523,6 +582,9 @@ async function route(action, method, request, supabase, url) {
           { user_id: uid }, ["advice_date", false]),
         selectWhere(supabase, "dca_plans", PLAN_COLS, { user_id: uid }),
         selectWhere(supabase, "settings", "data", { user_id: uid }),
+        // 今日盈亏分段计算用（当日买入按买入价、扣佣金）
+        selectWhere(supabase, "trades", "position_id,side,price,quantity,fee",
+          { user_id: uid, trade_date: parts0.today }).catch(() => []),
       ]);
       const codes = [...new Set(positions.map((p) => p.code))];
       const snaps = await selectWhere(supabase, "snapshots", "code,snapshot_date,price", { code: codes.length ? codes : "__none__" });
@@ -548,16 +610,16 @@ async function route(action, method, request, supabase, url) {
       const view = buildPositionsView(positions, realtime,
         Object.fromEntries(Object.entries(latest).map(([k, v]) => [k, v.price])), parts0.today);
       const total = view.reduce((s, v) => s + (v.market_value || 0), 0);
-      const dayPnl = view.reduce((s, v) => {
-        if (v.price == null || v.prev_close == null) return s;
-        return s + (v.price - v.prev_close) * Number(v.quantity);
-      }, 0);
+      const tradesByPos = {};
+      for (const t of todayTrades) (tradesByPos[t.position_id] ??= []).push(t);
+      const dayPnl = view.reduce((s, v) => s + (dayPnlOf(v, tradesByPos[v.id] ?? []) ?? 0), 0);
       // intraday estimates for OTC funds, trading session only (design 9.3)
       let estimates = {};
       const fundCodes = codes.filter(isFundCode);
       if (fundCodes.length && isTradingDay(parts0)
         && parts0.minutes >= SESSION.start && parts0.minutes < SESSION.end) {
-        try { estimates = await buildEstimates(supabase, fundCodes, latest); } catch { /* optional */ }
+        const nameByCode = Object.fromEntries(positions.map((p) => [p.code, p.name]));
+        try { estimates = await buildEstimates(supabase, fundCodes, latest, nameByCode); } catch { /* optional */ }
       }
       const latestAdviceDate = advToday[0]?.advice_date ?? null;
       const advices = advToday.filter((a) => a.advice_date === latestAdviceDate);
@@ -587,7 +649,13 @@ async function route(action, method, request, supabase, url) {
       const exchSession = tradingToday && parts.minutes >= SESSION.start && parts.minutes < SESSION.end;
       const goldSession = tradingToday && parts.minutes >= 9 * 60 && parts.minutes < CUTOFF.gold;
       const positions = await selectWhere(supabase, "positions",
-        "code,name,asset_type,quantity,cost_price,opened_date,overrides", { user_id: uid });
+        "id,code,name,asset_type,quantity,cost_price,opened_date,overrides", { user_id: uid });
+      const nameByCode = Object.fromEntries(positions.map((p) => [p.code, p.name]));
+      // 今日盈亏分段计算用（当日买入按买入价、扣佣金）
+      const todayTrades = await selectWhere(supabase, "trades", "position_id,side,price,quantity,fee",
+        { user_id: uid, trade_date: parts.today }).catch(() => []);
+      const tradesByPos = {};
+      for (const t of todayTrades) (tradesByPos[t.position_id] ??= []).push(t);
       // 每只持仓的最近一条建议（详情抽屉展示用；advices 按日期倒序，首次出现即最新）
       const adviceRows = await selectWhere(supabase, "advices",
         "code,action,rule_id,severity,reason,advice_date", { user_id: uid }, ["advice_date", false])
@@ -634,13 +702,13 @@ async function route(action, method, request, supabase, url) {
           const r = realtime[c] ?? snapFallback[c];
           if (r?.price != null) base[c] = { date: r.quoteTime, price: Number(r.price) };
         }
-        try { estimates = await buildEstimates(supabase, estTargets, base); } catch { /* optional */ }
+        try { estimates = await buildEstimates(supabase, estTargets, base, nameByCode); } catch { /* optional */ }
       }
       // QDII 标记（pending/estimate 文案用）；fundMeta 有 7 天缓存，命中时零上游调用
       const qdiiByCode = {};
       await Promise.all(
         codes.filter((c) => isFundCode(c) && navDateOf(c) !== anchor).map(async (c) => {
-          try { qdiiByCode[c] = !!(await fundMeta(supabase, c)).qdii; } catch { /* optional */ }
+          try { qdiiByCode[c] = !!(await fundMeta(supabase, c, nameByCode[c])).qdii; } catch { /* optional */ }
         }),
       );
       const byType = { fund: [], etf: [], gold: [], stock: [] };
@@ -649,12 +717,14 @@ async function route(action, method, request, supabase, url) {
         const bk = goldBankOf(p);
         const bankRt = bk ? realtime[`GOLD_${bk}`] : null;
         const r = bankRt ?? realtime[p.code] ?? snapFallback[p.code];
+        // 场内代码（LOF 等）录成 fund 的情况：状态与分组按场内资产走，净值/估算分支不适用
+        const onExch = isExchangeCode(p.code);
         const row = { code: p.code, name: p.name, status: "none", price: null, prev_close: null,
           day_pct: null, day_amount: null, market_value: null, ref_date: null, basis: null,
           cost_price: Number(p.cost_price) || null, quantity: qty || null,
           pnl_pct: null, pnl_amount: null, days_held: null, advice: adviceByCode[p.code] ?? null,
           bank: bk ? (bankRt ? bankRt.bankLabel : "SGE基准(渠道暂不可用)") : null,
-          is_qdii: p.asset_type === "fund" ? !!qdiiByCode[p.code] : undefined };
+          is_qdii: p.asset_type === "fund" && !onExch ? !!qdiiByCode[p.code] : undefined };
         if (p.opened_date) {
           row.days_held = Math.max(0, Math.round(
             (Date.parse(`${parts.today}T00:00:00Z`) - Date.parse(`${p.opened_date}T00:00:00Z`)) / 86400000));
@@ -664,7 +734,7 @@ async function route(action, method, request, supabase, url) {
           const prev = r.prevClose != null ? Number(r.prevClose) : null;
           const pctv = r.pct != null ? round2(Number(r.pct))
             : prev && prev ? round2((nav / prev - 1) * 100) : null;
-          if (p.asset_type === "fund") {
+          if (p.asset_type === "fund" && !onExch) {
             const navDate = DATE_RE.test(String(r.quoteTime ?? "")) ? r.quoteTime : null;
             if (navDate === anchor) {
               row.status = "confirmed"; row.day_pct = pctv;
@@ -694,7 +764,7 @@ async function route(action, method, request, supabase, url) {
             row.price = nav;
             row.prev_close = prev;
             row.day_pct = pctv;
-            row.day_amount = prev != null ? round2((nav - prev) * qty) : null;
+            row.day_amount = dayPnlOf({ price: nav, prev_close: prev, quantity: qty }, tradesByPos[p.id] ?? []);
             row.market_value = round2(nav * qty);
           }
         }
@@ -703,7 +773,8 @@ async function route(action, method, request, supabase, url) {
           row.pnl_amount = round2(row.market_value - costTotal);
           row.pnl_pct = costTotal ? round2((row.market_value / costTotal - 1) * 100) : null;
         }
-        (byType[p.asset_type] ?? byType.stock).push(row);
+        const groupKey = onExch && p.asset_type === "fund" ? "etf" : p.asset_type;
+        (byType[groupKey] ?? byType.stock).push(row);
       }
       const TODAY_LABELS = { fund: "场外基金", etf: "场内ETF", gold: "积存金", stock: "股票" };
       const groups = [];
@@ -838,13 +909,22 @@ async function route(action, method, request, supabase, url) {
     const dup = await selectWhere(supabase, "positions", "id", { user_id: uid, code });
     if (dup.length) return json({ error: "duplicate_code", ok: false }, 409);
     // first fund purchase lot also pays subscription fee; cost basis becomes fee-inclusive (design 10.2)
+    // 场内资产可选录入佣金（body.fee）：同样计入成本，口径与券商一致
     let costStored = cost, feeInit = null, netInit = null;
     if (assetType === "fund") {
       const settingsRows = await selectWhere(supabase, "settings", "data", { user_id: uid });
       const r = (settingsRows[0]?.data?.fee?.subscribePct ?? 0.15) / 100;
       netInit = round2(Number(quantity) * Number(cost));
       feeInit = round2(netInit * r);
-      costStored = String(round(Number(cost) * (1 + r), 4));
+      costStored = String(round(Number(cost) * (1 + r), 8));
+    } else {
+      const feeIn = parseFee(body.fee);
+      if (Number.isNaN(feeIn)) return json({ error: "invalid_fee", ok: false }, 400);
+      if (feeIn != null && feeIn > 0) {
+        feeInit = feeIn;
+        netInit = round2(Number(quantity) * Number(cost));
+        costStored = String(round((netInit + feeIn) / Number(quantity), 8));
+      }
     }
     const position = {
       id: crypto.randomUUID(), user_id: uid, code, name, asset_type: assetType,
@@ -920,6 +1000,8 @@ async function route(action, method, request, supabase, url) {
     if (r.error) throw new Error("db_positions_delete");
     if (!r.data) return json({ error: "not_found", ok: false }, 404);
     await deleteWhere(supabase, "trades", { user_id: uid, position_id: pid });
+    // 级联清理定投计划（残留计划会被扣费循环跳过，但会一直出现在计划列表里）
+    await deleteWhere(supabase, "dca_plans", { user_id: uid, position_id: pid });
     return json({ ok: true });
   }
 
@@ -945,6 +1027,8 @@ async function route(action, method, request, supabase, url) {
       return json({ error: "sell_exceeds_position", ok: false }, 400);
     }
     let fee = null, net = null, newQty, newCost;
+    const feeIn = parseFee(body.fee); // 场内佣金（可选）；基金费率仍自动计算，忽略手工输入
+    if (Number.isNaN(feeIn)) return json({ error: "invalid_fee", ok: false }, 400);
     if (pos[0].asset_type === "fund") {
       // OTC fund subscription/redemption fees (design 10.2); FIFO lots from trade history
       const [settingsRows, tradeRows] = await Promise.all([
@@ -966,9 +1050,15 @@ async function route(action, method, request, supabase, url) {
         newCost = cost;
       }
     } else if (side === "buy") {
-      newCost = (qty * cost + qtyN * priceN) / (qty + qtyN);
+      // 佣金计入成本（与券商摊薄成本口径一致）
+      fee = feeIn;
+      net = round2(qtyN * priceN);
+      newCost = (qty * cost + qtyN * priceN + (fee ?? 0)) / (qty + qtyN);
       newQty = qty + qtyN;
     } else {
+      // 卖出佣金不进成本（成本不变），到账 = 成交额 − 佣金
+      fee = feeIn;
+      net = round2(qtyN * priceN - (fee ?? 0));
       newQty = Math.max(0, qty - qtyN);
       newCost = cost;
     }
@@ -979,11 +1069,11 @@ async function route(action, method, request, supabase, url) {
       created_at: new Date().toISOString(),
     });
     const r = await supabase.from("positions")
-      .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 4)), updated_at: new Date().toISOString() })
+      .update({ quantity: String(round(newQty)), cost_price: String(round(newCost, 8)), updated_at: new Date().toISOString() })
       .eq("id", pid).eq("user_id", uid);
     if (r.error) throw new Error("db_positions_update");
     return json({
-      ok: true, quantity: String(round(newQty)), cost_price: String(round(newCost, 4)),
+      ok: true, quantity: String(round(newQty)), cost_price: String(round(newCost, 8)),
       fee: fee == null ? null : String(fee), net_amount: net == null ? null : String(net),
     });
   }

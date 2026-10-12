@@ -1,0 +1,653 @@
+# 持仓管家 · 系统设计文档（Design Doc）
+
+> 本文档基于仓库当前代码（M6 版本，2026-10 从 shuaishuaiBook 剥离后的独立仓库）逆向整理，
+> 目标是作为**后续开发的唯一事实参考**：架构、数据模型、API 契约、业务规则、部署与已知风险。
+> 代码中引用的旧设计编号（design 9.1 / 9.3 / 10.2 / 10.3 / 11）在本文中的对应章节已标注。
+>
+> 阅读顺序建议：§1 概览 → §2 架构 → §3 数据模型 → §5 API → §6 业务逻辑 → §11 风险 → §12 演进建议。
+
+---
+
+## 1. 项目概览
+
+### 1.1 定位
+
+面向个人/双人私用的**持仓跟踪 + 规则化建议**工具。用户录入持仓（股票 / 场内 ETF / 场外基金 / 积存金）与交易流水，系统：
+
+1. 拉取行情与净值，维护快照历史；
+2. 按一组可调阈值的**规则引擎**生成买卖/观察建议（仅供参考，非投资建议）；
+3. 管理场外基金**定投计划**（自动模拟扣费入账）；
+4. 记录场外基金**申购费/赎回费（FIFO）**，成本价含费；
+5. 提供盘中**基金估值**（仅展示）与「今日收益」分组视图。
+
+### 1.2 功能里程碑
+
+| 里程碑 | 内容 | 数据库变更 |
+| --- | --- | --- |
+| M1–M3（隐含） | 用户/持仓/交易/快照/建议/设置、规则引擎 v1 | `schema.sql` 基础 7 表 |
+| M4 | 定投（dca_plans）/ 分组 / 盘中估算 | `migrate-m4.sql`：trades.source、dca_plans 表 |
+| M5 | 场外基金手续费（申购/赎回 FIFO、实付/到账净额） | `migrate-m5.sql`：trades.fee、trades.net_amount |
+| M6 | 「今日收益」Tab（design 11，只读，无 DDL） | 无 |
+| M6.1（2026-10-12） | 今日盈亏对齐券商口径、场内佣金录入、成本 8 位精度、联接基金目标 ETF 估算（§6.9） | 无 DDL（复用 trades.fee/net_amount）；run_state 换 `fundmeta3:` key |
+
+### 1.3 技术栈
+
+| 层 | 选型 |
+| --- | --- |
+| 前端 | React + Tailwind CSS + recharts（已构建产物 `dist/`，**源码不在本仓库**，见 §8.4） |
+| 运行时 | Node.js ≥ 22（ESM，原生 fetch/Request/Response/crypto.randomUUID/node:sqlite） |
+| 后端 | 自写 `node:http` 单容器服务 `server.mjs`（静态文件 + API 桥接） |
+| 业务 | `functions/handler.mjs`（路由+业务）、`functions/quotes.mjs`（行情）、`functions/rules.mjs`（规则，纯函数） |
+| 存储 | MySQL（mysql2 连接池），通过 `mysql-supabase.mjs` 的 **supabase-js 兼容查询层**访问 |
+| 部署 | 微信云托管（CloudRun），单容器，端口 80 |
+| 外部数据 | 腾讯行情、新浪黄金、东方财富基金 API、京东金行情聚合（详见 §4） |
+
+---
+
+## 2. 总体架构
+
+### 2.1 部署拓扑
+
+```
+微信云托管（单容器, node:22-alpine, 端口 80）
+┌──────────────────────────────────────────────────┐
+│ server.mjs (node:http)                            │
+│  ├─ /healthz                  健康检查            │
+│  ├─ /functions/v1/app?action= 业务 API            │
+│  │    └─ handleApp()  [functions/handler.mjs]     │
+│  │         ├─ quotes.mjs  → 5 个外部行情源        │
+│  │         ├─ rules.mjs   → 纯函数规则引擎        │
+│  │         └─ supabase 查询层 → MySQL 连接池      │
+│  └─ /*                    静态前端 dist/（SPA）   │
+└──────────────────────────────────────────────────┘
+```
+
+- **同一容器**同时服务静态前端与 API，前端与 API 同域（`/functions/v1/app`），无 CORS。
+- 实例数可缩到 0：全部状态在 MySQL，冷启动不丢数据。
+- 唯一第三方依赖：`mysql2`（`DB_DEV=memory` 本地冒烟模式用 `node:sqlite`，无额外依赖）。
+
+### 2.2 请求流程
+
+1. 浏览器 → `GET/POST /functions/v1/app?action=<name>`（GET 读、POST 写）；
+2. `server.mjs` 把 `node:http` 请求桥接成 Web `Request`（POST body 上限 1MB，handler 内再限 20KB）；
+3. `handler.route()` 按 `action` 分发，所有写操作先做参数校验（正则/白名单/数值范围）；
+4. 数据访问统一走 `selectWhere / insertRow / deleteWhere` 小工具 → `mysql-supabase.mjs` 链式查询；
+5. 行情在**服务端**拉取（浏览器永不直连上游），失败按「快照兜底 / 跳过 / 降级」策略处理（§4.5）；
+6. 响应统一 `Response.json`，`cache-control: no-store`。
+
+### 2.3 模块职责
+
+| 文件 | 职责 | 关键点 |
+| --- | --- | --- |
+| `server.mjs` | 进程入口、静态服务、HTTP↔Web 桥接、DB 初始化 | 路径穿越防护、SPA fallback、assets 长缓存 |
+| `functions/handler.mjs` | 全部路由与业务编排 | 校验、时间模型、快照、定投扣费、建议重算、看板/今日视图组装 |
+| `functions/quotes.mjs` | 外部行情抓取与代码归一化 | 只导出纯抓取函数；GBK 解码；8s 超时 |
+| `functions/rules.mjs` | 规则引擎 + 费用模型 | **纯函数**，handler 供数；每条建议携带 rule_id 与数字明细 |
+| `mysql-supabase.mjs` | supabase-js 兼容层（仅实现用到的子集） | 标识符消毒、JSON 列编解码、重复键幂等 |
+| `memory-pool.mjs` | 本地冒烟（node:sqlite 同 schema） | 仅开发，禁止上线 |
+
+### 2.4 关键设计决策（为什么这么做）
+
+1. **数字以文本存储、日期为 `YYYY-MM-DD` 字符串**：沿用 Supabase 版约定，避免浮点/时区问题，展示侧全链路可控。
+2. **`run_state` 键值表做幂等与缓存**：快照「每日每码一次」、定投「每计划每期一次」、建议「每用户每日一次」、基金元数据 7 天缓存，全部落库而非进程内，天然支持多实例/缩 0 冷启动。
+3. **建议是「每日重建」而非增量**：`refresh` 时删除当日全部建议后整体重插，保证与当前数据一致（代价见 §11-3）。
+4. **定投采用惰性扣费（design 9.1）**：无定时器；任何一次 dashboard/refresh 触发时补齐到期且净值已公布的期次，单次最多补 40 期。
+5. **盘中估算只读展示（design 9.3）**：官方基金估值接口被监管下线后自研估算；**永不**用于建议或扣费。
+6. **查询层兼容 supabase-js**：业务代码从 Supabase 版原样迁移 MySQL 版时改动最小。
+
+---
+
+## 3. 数据模型
+
+### 3.1 通用约定
+
+- 主键：应用侧生成 `crypto.randomUUID()`，`CHAR(36)`。
+- 数值字段（价格/数量/金额/百分比）：`VARCHAR`，写入前经 `amountStr()`（有限、>0、<1e12）或显式 `String()` 校验；百分比等允许 0/负数的字段直接存字符串。
+- 日期：`YYYY-MM-DD` 字符串（中国时区口径，§6.9）；时间戳：`toISOString()` UTC 字符串（仅展示用，不参与业务判断）。
+- JSON 列：`positions.overrides`、`advices.detail`、`settings.data`、`run_state.value`（写入序列化、读取反序列化，见 §7）。
+- 字符集 utf8mb4，InnoDB。
+- **无外键、无事务**：一致性靠唯一键 + `run_state` 幂等 + 业务编排（风险见 §11-2）。
+
+### 3.2 表结构（8 张）
+
+```
+users 1─N positions 1─N trades
+positions 1─1 dca_plans（场外基金，唯一）
+users 1─1 settings
+users 1─N advices
+users 1─N run_state（按 key 前缀复用）
+snapshots（按 code 全局共享，跨用户）
+```
+
+#### users
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id | CHAR(36) PK | UUID |
+| name | VARCHAR(64) UNIQUE NOT NULL | 1–20 字符；**仅数据分隔，非鉴权**（§10） |
+| created_at | VARCHAR(40) | ISO |
+
+#### positions
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id / user_id | | 用户隔离主键 |
+| code | VARCHAR(20) | 归一化代码：`sh600519` / `f000001` / `SGE_AU9999`（§4.1） |
+| name | VARCHAR(64) | 创建时必填或由上游解析，≤40 字符 |
+| asset_type | VARCHAR(10) | `stock` / `etf` / `fund` / `gold` |
+| quantity / cost_price | VARCHAR(32) | 数量；**成本价对基金含申购费**（§6.3） |
+| opened_date | VARCHAR(10) | 开仓日，用于「持有期高点」与持有天数 |
+| overrides | JSON NULL | 规则阈值覆盖 + `FEE` 费率覆盖 + `gold_bank`（§6.6.4、§5.3） |
+| UNIQUE (user_id, code) | | 同用户同代码唯一持仓 |
+
+#### trades
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id / user_id / position_id | | |
+| side | VARCHAR(6) | `buy` / `sell` |
+| price / quantity | VARCHAR(32) | |
+| trade_date | VARCHAR(10) | 卖出不可填未来日期 |
+| source | VARCHAR(12) DEFAULT 'manual' | `manual` / `dca`（M4） |
+| fee | VARCHAR(32) NULL | 申购费/赎回费（M5）；非基金、旧数据为 NULL |
+| net_amount | VARCHAR(32) NULL | 买入=实付净额（qty×price），卖出=到账净额（毛额−赎回费）（M5） |
+| KEY (user_id, trade_date), (position_id) | | |
+
+> 流水是**事实来源**：删除任意流水后 `rebuildPositionFromTrades()` 会按剩余流水重放重算 quantity/cost（§6.2.4）。
+
+#### dca_plans（M4）
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id / user_id / position_id | | `UNIQUE (position_id)`：一个持仓至多一个计划 |
+| amount | VARCHAR(32) | 每期扣费额（**毛额**，含费） |
+| freq | VARCHAR(8) | `daily` / `weekly` / `monthly`；仅场外基金 |
+| wday / mday | | weekly: 0(日)–6(六)；monthly: 1–28；互斥 |
+| status | VARCHAR(8) | `active` / `paused` |
+| start_date / last_billed_date | | 起始日；最近已扣期次（扣费游标） |
+
+#### snapshots
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| code / snapshot_date / price | | `UNIQUE (code, snapshot_date)` → 写入天然幂等 |
+| source | VARCHAR(32) | `close`（refresh 收盘快照）/ `backfill`（历史回填）/ `proxy:sh518880`（积存金代理历史） |
+
+> 全用户共享、按 code 维度：既是行情缓存，也是规则引擎的历史序列来源（§6.1）。
+
+#### advices
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| user_id / code / name / asset_type | | 组合级建议 code=`PORTFOLIO` |
+| action | `sell` / `buy` / `watch` | |
+| rule_id | VARCHAR(8) | G1…GD5（§6.6） |
+| severity | `high` / `mid` / `info` | 前端显示 紧急/建议/知悉 |
+| reason | VARCHAR(512) | 人读文案（含数字） |
+| detail | JSON NULL | 机器读明细：阈值、金额、回撤、赎回费估算、趋势等 |
+| advice_date | VARCHAR(10) | 当日建议按 (user, date) 重建 |
+
+#### settings
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| user_id UNIQUE | | 每用户一行 |
+| data | JSON | `{ targetAllocation:{stock,fund,etf,gold}, targetGoldPct, global:{规则覆盖}, fee:{订阅率,赎回分档} }`（§5.3 sanitize 白名单） |
+
+#### run_state（幂等/缓存中枢）
+| key 模式 | value | 用途 |
+| --- | --- | --- |
+| `snap:{code}:{date}` | `"done"` | 每日收盘快照只写一次（多实例安全） |
+| `dca:{planId}:{occDate}` | 扣款日 | 定投每期只扣一次（多实例安全） |
+| `backfill:{code}` | 当日 | 该代码历史回填只做一次 |
+| `advices:{userId}` | 当日 | 当日建议已生成标记 |
+| `fundmeta2:{code}` | `{indexCode, holdings, qdii, cached_at}` | 基金指数挂钩/前十大重仓/QDII 标记，TTL 7 天（无有效内容 1 天） |
+
+> ⚠️ `run_state` 目前**无清理任务**，随时间线性增长（§11-8）。
+
+---
+
+## 4. 行情层（quotes.mjs）
+
+### 4.1 代码体系与归一化
+
+| 资产 | 存储码 | 识别 | 备注 |
+| --- | --- | --- | --- |
+| 股票/ETF | `sh600519` / `sz000001` / `bj…` | `/^(sh|sz|bj)\d{6}$/` | 用户输 6 位数字自动按资产类型补前缀 |
+| 场外基金 | `f000001` | `f` + 6 位 | 6 位数字无交易所命中时探测东财 |
+| 积存金 | `SGE_AU9999`（GOLD_CODE） | 常量 | 用户输入 `gold` 归一化为此 |
+| 海外指数 | `usNDX` / `hkHSI` | `/^(us|hk)[A-Z][A-Z0-9]{1,9}$/` | 仅白名单映射（NDX100→usNDX、HSI→hkHSI），QDII 估算用 |
+
+`normalizeCode()`：去空格小写 → gold 特判 → 交易所码 → 基金码 → `sh/sz/bj+6位` 补前缀；失败返回 null（拒绝录入）。
+
+### 4.2 数据源清单（全部服务端调用，8s 超时）
+
+| 用途 | 源 | 关键点 |
+| --- | --- | --- |
+| A股/ETF 实时 | `qt.gtimg.cn/q=…` | **GBK** 编码；`~` 分隔取位：f[1]名 f[3]价 f[4]昨收 f[5]开 f[32]涨跌幅 f[30]时间 f[33/34]高低 |
+| 日 K 历史（前复权） | `web.ifzq.gtimg.cn/…fqkline` | 回填 60 日历史、F5 基准（sh000300） |
+| 积存金基准 | `hq.sinajs.cn/list=gds_AUTD` | 需 Referer 头；f[0]价 f[7]昨收；SGE Au99.99 |
+| 银行积存金 | `api.jdjygold.com`（京东聚合） | 白名单：浙商/工商/民生/中信/广发/兴业；**招行无公开源**留 SGE；浙商约 24h 报价 |
+| 基金净值历史 | `fundmobapi.eastmoney.com/FundMNHisNetList` | 实时「基金价」=最近 1–3 条净值（quoteTime=净值日期） |
+| 基金名称/档案 | `fund.eastmoney.com/pingzhongdata`、`FundMNNBasicInformation` | 档案含风险指标、申赎状态、费率、QDII 判定 |
+| 基金指数挂钩 | `FundMNNBasicInformation` | INDEXCODE + 交易所前缀；海外走 OVERSEAS_INDEX_MAP |
+| 前十大重仓 | `FundMNInverstPosition` | 市场码 1/0=A、116=港、105-107=美；**估算只用 A 股**，展示用全市场 |
+| 阶段涨幅 | `FundMNPeriodIncrease` | 近1周…成立来，含同类均值/沪深300 对照 |
+| 代码搜索 | `smartbox.gtimg.cn/s3` | 只取 sh/sz/bj、排除指数；6 位数字未命中再探测东财 OTC |
+
+### 4.3 fetchRealtimeByCodes 路由
+
+一次调用内并行分发：海外指数（逐个，失败容忍）→ 交易所码（单请求批量）→ 基金（逐只取 3 日净值，失败容忍）→ 黄金（SGE，如含）。返回 `{[code]: {name, price, prevClose, pct, quoteTime}}`。
+
+### 4.4 银行金渠道
+
+持仓 `overrides.gold_bank` 白名单银行 key；dashboard/today 用银行实时价**替换展示价**，接口失败自动回退 SGE；**快照与规则仍按 SGE 基准**，不受渠道影响（规则一致性优先于展示）。
+
+### 4.5 失败策略总览
+
+- 单上游失败：该码返回空 → 展示层按「实时价 → 最近快照 → 无数据」降级（§6.8 状态机）；
+- 回填失败：不写 run_state，下次 refresh 重试；
+- 建议重算中上游失败：对应规则静默跳过（如 F5 无基准数据）；
+- 定投扣费中净值未发布：当期停等，下次触发再补（§6.4）。
+
+---
+
+## 5. API 设计
+
+### 5.1 通用约定
+
+- 路由：`/functions/v1/app?action=<name>`；GET=读，POST=写；其他方法 405。
+- POST body：`application/json`，≤20,000 字节（服务端 1MB 兜底 413）。
+- 用户身份：查询参数/请求体 `user_id`（UUID 正则校验）；**无鉴权**（§10）。
+- 统一响应：`{ok:true,…}` 或 `{ok:false,error:<code>}`；DB 错误 → 503 + 错误码；未知异常 → 500 `internal_error`。
+- 写操作返回落库结果的关键字段（如新 quantity/cost_price/fee/net_amount），便于前端展示与重试判断。
+
+### 5.2 GET 接口
+
+| action | 参数 | 返回要点 | 说明 |
+| --- | --- | --- | --- |
+| `users` | – | `users[]`（id,name,created_at） | 首页选人/建人 |
+| `lookup` | `q`（1–10 位字母数字） | `results[]`（code,pureCode,name,kind） | 代码搜索，≤10 条 |
+| `holdings` | `code=f…` | 前十大重仓（A/港/美）+披露日 | 公开数据，免 user_id；只读不落库 |
+| `fundinfo` | `code=f…` | 档案+阶段涨幅+重仓 | 两路上游 allSettled，重仓失败不阻塞 |
+| `history` | `code`,`days`≤120（默认 60） | 快照序列升序 | 公开历史，免 user_id |
+| `dashboard` | `user_id` | 持仓视图+总额+当日盈亏+最新建议+估算+定投+费率 | **先惰性扣定投（try/catch 不阻塞展示）**，再组装（§6.7） |
+| `today` | `user_id` | 今日收益分组（M6，§6.8） | **纯只读**：不落库、不重算建议、不扣定投 |
+| `trades` | `user_id` | 流水（倒序）+持仓名 | |
+| `dcas` | `user_id` | 定投计划+freq_label+持仓名/码 | |
+| `settings` | `user_id` | `settings.data` | |
+| `advice_history` | `user_id` | 建议历史 ≤200 条（倒序） | |
+
+### 5.3 POST 接口
+
+| action | 必填 | 关键校验与行为 |
+| --- | --- | --- |
+| `create_user` | `name`（1–20） | 同名幂等返回 `existed:true` |
+| `refresh` | – | 全码实时 → 收盘后写快照（幂等）→ 扣定投 → **重算当日建议** |
+| `add_position` | `asset_type, code, quantity, cost_price, opened_date` | 代码归一化；名称缺省解析上游；重复 409；**基金首笔成本含申购费**（默认 0.15%，可被 settings 覆盖），并写首条 buy 流水（含 fee/net） |
+| `update_position` | `id` + 任意 patch | 仅允许 stock↔etf 改类型；`gold_bank` 白名单（`""`=回 SGE）；`overrides` 走 sanitize；空 patch 400 |
+| `delete_position` | `id` | 级联删流水；**注意：不处理其 dca_plans**（孤儿计划被扣费循环跳过，§11-6） |
+| `add_trade` | `position_id, side, price, quantity, trade_date` | 卖出不可超持仓/不可未来；基金按 FIFO 估赎回费（§6.3）；更新 quantity/cost |
+| `add_dca` | `position_id, amount, freq, start_date≤今日` | 仅基金；一持仓一计划（409）；weekly 需 wday 0–6，monthly 需 mday 1–28；创建后立即试扣 |
+| `update_dca` | `id` | 可改 amount/freq 字段/status/start_date（允许未来 30 天）；恢复 active 立即试扣 |
+| `delete_dca` | `id` | 计划删除后**已生成流水保留**（改历史请删流水） |
+| `delete_trade` | `id` | 删流水 → **重放剩余流水重算** quantity/cost 并返回 |
+| `set_settings` | `data` | 白名单 sanitize 后整存（§5.4） |
+
+### 5.4 输入净化（sanitize）
+
+- `sanitizeSettings(data)`：只保留 `targetAllocation`（四资产类型，有限数）、`targetGoldPct`、`global`（规则 map）、`fee`（费率）。
+- `sanitizeRuleMap`：键白名单 `^(G|S|F|E|GD)\d$|^G\d+$`，≤10 条；值只保留有限数字与 `ladder`（≤6 个数）；`FEE` 键单独走费率净化。
+- `sanitizeFeeCfg`：`subscribePct` ∈ [0,2]；`tiers` ≤6 档，每档 `{maxDays: int>0|null, pct ∈ [0,5]}`。
+- 前端另校验目标配置占比合计 = 100%（未设置类别须全部留空）。
+
+### 5.5 错误码速查（节选）
+
+`invalid_name / invalid_code / invalid_amount / invalid_date / invalid_user_id / invalid_asset_type / invalid_id / invalid_trade / invalid_freq / invalid_wday / invalid_mday / invalid_start_date / invalid_status / invalid_gold_bank / invalid_content_type / invalid_body`、
+`not_found`(404/400)、`duplicate_code`(409)、`duplicate_plan`(409)、`sell_exceeds_position`、`asset_type_locked`、`fund_only`、`name_unresolved`、`empty_patch`、`method_not_allowed`(405)、`db_*`(503)、`internal_error`(500)、`holdings_unavailable / fundinfo_unavailable`（上游失败，非错误态，前端降级展示）。
+
+完整中文文案映射见前端 bundle（如 `duplicate_plan`→「该基金已有定投计划请直接修改现有计划」）。
+
+---
+
+## 6. 核心业务逻辑
+
+### 6.1 快照与历史回填
+
+**收盘快照**（`refresh` 中）：仅交易日、到达截止时刻后（§6.9），对每只取得实时价的码写 `snapshots`（source=`close`），以 `run_state snap:{code}:{date}` 保证每码每日一次。**基金快照日期取净值日期**（quoteTime，可能滞后于自然日），其余取当日。
+
+**回填**（规则需要 ≥60 日历史时）：某码快照 <40 条且无 `backfill:{code}` 标记时：
+- 股票/ETF：拉 60 日前复权 K 线；
+- 基金：拉 60 日净值；
+- 积存金：无免费日线 → 用黄金 ETF `sh518880` K 线**按当前价/末值比例缩放**（source=`proxy:sh518880`，近似）。
+
+回填后重读历史供规则使用；上游失败不标记，下次重试。
+
+### 6.2 交易与成本模型
+
+#### 6.2.1 成本价（加权平均，含费口径）
+- 非基金买入：`newCost = (qty·cost + n·p)/(qty+n)`；
+- 基金买入：`newCost = (qty·cost + 净额 + 申购费)/(qty+n)`；
+- 基金建仓（add_position）：`costStored = 录入价 × (1 + 申购费率)`，首笔流水 fee/net 同步记录；
+- 卖出：数量减、成本不变。
+
+> 口径说明：**申购费进成本**（买入侧真实成本），赎回费不摊入成本（卖出侧现金流出，体现在到账净额）。历史持仓成本不追溯补费，重算需删流水重录（README 已注明）。
+
+#### 6.2.2 FIFO 批次
+`buildBuyLots()`：按日期升序重放 buy/sell，维护剩余买入批次队列（卖出按先进先出消耗批次）。
+
+#### 6.2.3 赎回费（design 10.2/10.3）
+`sellFeeEstimate(lots, qty, nav, cfg, sellDate)`：对 FIFO 消耗的每批 `fee += 数量 × nav × 持有期档费率%`；
+费率档 `redeemRatePct`：首个满足 `days < maxDays` 的档（`maxDays:null` 表无上限）。
+默认档：`<7天 1.5%（惩罚）/ <365天 0.5% / <730天 0.25% / 之后 0%`；申购率默认 0.15%。
+生效优先级：`DEFAULT_FEE ← settings.fee ← position.overrides.FEE`（subscribePct 逐字段、tiers 整体取第一个非空）。
+
+#### 6.2.4 重放重算
+`rebuildPositionFromTrades()`：删流水后按剩余流水升序重放，`paid = q·p + (fee||0)` 加权平均得 cost，卖出只减数量。删除操作因此是**可逆校正**手段。
+
+### 6.3 定投（M4，design 9.1 惰性扣费）
+
+**触发点**：`dashboard`（GET，try/catch 不阻塞）、`refresh`、`add_dca`、`update_dca(恢复/修改后)`。无定时器。
+
+`billDcaPlans(userId, today)` 对每个 active 计划：
+1. 游标 = `last_billed_date+1` 或 `start_date`；
+2. 循环（单次触发 ≤40 期）：取下一发生日 `occ`（daily=仅工作日，weekly=指定星期，monthly=指定日）；
+3. `occ > today` 停止；
+4. 幂等：`run_state dca:{plan}:{occ}` 已存在则跳过（**人工校正通道**：删除该 key 可重扣）；
+5. 扣款日 = `nextWeekday(occ)`（周末顺延周一）；未到期停止；
+6. 净值 = `[occ, occ+12]` 内首个有效快照；**未发布则停等**（假期/晚间发布场景，下次触发补齐）；
+7. 入账：扣费额为**毛额** `A`：`净额 = A/(1+r)`，`份额 = round2(净额/净值)`，`费 = round2(A−净额)`；
+   写流水（`source:"dca"`, fee, net_amount=份额×净值），更新持仓（成本含毛额 A），写幂等键与 `last_billed_date`。
+
+**计划约束**：仅场外基金；一持仓一计划；`amount`>0；start_date：创建时 ≤今日，更新时 ≤今日+30 天。
+
+### 6.4 盘中估算（design 9.3，仅展示）
+
+`buildEstimates(fundCodes, latestNav)`：
+1. `fundMeta(code)`：指数挂钩（东财 INDEXCODE）→ 有则按**指数当日涨跌幅**估算（QDII/海外指数标记 basis=`overseas`）；无挂钩 → 季报**前十大 A 股重仓**加权（覆盖 <20% 不估，basis=`holdings` 显示「粗估」+覆盖率）。元数据缓存 7 天（`fundmeta2:`，无有效内容 1 天重试）。
+2. `估值 = 最新净值 × (1 + 加权涨跌幅/100)`。
+
+**使用限制**：
+- `dashboard`：仅交易日 9:30–15:00 计算；
+- `today`：开盘起、且当日净值未发布（navDate ≠ anchor）的基金；
+- **永不**参与建议、扣费、快照。
+- 官方估值接口被监管下线是自建此机制的原因（quotes.mjs 注释）。
+
+### 6.5 时间模型（全部中国时区）
+
+| 常量 | 值 | 用途 |
+| --- | --- | --- |
+| `cnParts()` | UTC+8 推导 today/minutes/weekday | 全系统日期口径 |
+| `isTradingDay` | 周一~周五 | ⚠️ **不含节假日表**（§11-4） |
+| `CUTOFF` | 交易所 15:05 / 黄金 20:30 / 基金 20:30 | 收盘快照写入门槛 |
+| `SESSION` | 9:30–15:00 | 基金估算窗口 |
+| goldSession | 9:00–20:30 | 今日页黄金实时判定 |
+
+### 6.6 规则引擎（rules.mjs，纯函数）
+
+#### 6.6.1 结构
+
+- 五组规则：`G` 组合级 / `S` 股票 / `F` 场外基金 / `E` 场内ETF / `GD` 黄金；
+- 输入 `evaluatePosition(ctx)`：持仓、实时/快照价、升序历史（≤65 日）、组合总市值、settings、基准指数（sh000300 60 日，仅当有基金持仓时拉取）、定投信息、FIFO 批次（基金）；
+- 组合级 `evaluateAllocation(rows, settings)`：G1 再平衡（需用户设置 `targetAllocation`）；
+- 每条建议携带 `rule_id + severity + reason（含数字）+ detail（机器读明细）`，前端按 rule_id 显示中文规则名。
+
+#### 6.6.2 阈值三级覆盖
+
+`thresholdsFor(rule) = DEFAULT_THRESHOLDS[rule] ← settings.global[rule] ← position.overrides[rule]`（浅合并）。
+
+#### 6.6.3 规则全表（默认阈值）
+
+| 规则 | 名称 | 触发条件 | 动作/级别 | 参考金额 |
+| --- | --- | --- | --- | --- |
+| G1 | 再平衡 | 某资产实际占比偏离 `targetAllocation` ≥ 5pp | buy/sell · mid | 差额（基金侧附「可提高定投金额」） |
+| G2 | 集中度 | 单持仓占比 ≥ 25% | sell · mid | 超出上限部分（按 95% 上限留缓冲） |
+| S1 | 止损 | 浮亏 ≤ −10% | sell · **high** | 50% 仓位 |
+| S2 | 止盈 | 浮盈 ≥ +20%（<40% 档） | sell · mid | 1/3 |
+| S3 | 阶梯止盈 | 浮盈 ≥ 40%（ladder [20,40,60] 第 2 档起） | sell · mid | 1/3 |
+| S4 | 回撤卖出 | 有正收益且自**开仓以来高点**回撤 ≥ 8% | sell · mid | 1/3 |
+| F1 | 阶梯补仓 | 净值较 60 日高点回撤达 −10/−20/−30% 档 | buy · mid | 单笔默认 ¥1000（`F1.trancheAmount` 可覆盖）；有定投则提示并入 |
+| F2 | 基金止盈 | 浮盈 ≥ +15% | sell · mid | 1/3（**附 FIFO 赎回费估算**） |
+| F3 | 回撤兑现 | 有正收益且收益率自高点回撤 ≥ 8% | sell · mid | 1/3（附赎回费估算） |
+| F5 | 跑输基准 | 近 60 日跑输沪深300 ≥ 5pp | watch · info | –（提示考虑转换，不硬止损） |
+| E1 | 网格 | 60 日区间分 5 档，处最低档/最高档 | buy/sell · mid | 1 档 = 市值/5 |
+| E2 | ETF止盈 | 浮盈 ≥ +20% | sell · mid | 1/3 |
+| E3 | ETF回撤 | 自开仓高点回撤 ≥ 10% | sell · mid | 1/3 |
+| GD1 | 黄金配置 | 黄金占比偏离目标（`overrides.GD1.targetPct ← settings.targetGoldPct ← 12%`）≥ 5pp | buy/sell · mid | 差额 |
+| GD2 | 超买观察 | 价 ≥ MA20 × 1.05 | watch · info | 不追高、可持有 |
+| GD3 | 配置区间 | 价 ≤ MA20 × 0.95 | buy · mid | 分 3 批，单笔 1/3 |
+| GD4 | 单日急变 | \|日涨跌\| ≥ 3% | watch · **high** | 次日再决策 |
+| GD5 | 定投节奏 | 处 GD3 区间且 ≥20 日未买入（`lastBuyDate`） | buy · info | 提示临时提高定投 |
+
+辅助：`S5 均线趋势`（MA20 位置+斜率）不单独立条，**附加**到当日股票类建议的 `detail.trend`。
+基金卖出类建议自动追加：`按持有期 FIFO 预计赎回费 ¥x（约 y%），到手约 ¥z`（`detail.redeemFee/redeemNet`）。
+
+「开仓以来高点/回撤」以 `opened_date` 为窗口起点；历史不足时退化为 max(成本,现价)。
+
+### 6.7 建议重算（regenerateAdvices）
+
+仅由 `refresh`（POST）触发：
+1. 并行载入 positions/settings/trades/dca_plans；
+2. 每码 `loadHistory` + `backfillIfNeeded`；有基金持仓时拉 sh000300 基准；
+3. 每持仓：`realtime ?? 最近快照` 定市值，市值 ≤0 剔除；`evaluatePosition`（基金附 feeCfg + buyLots + 定投信息）；
+4. `evaluateAllocation` 追加组合级 G1；
+5. **删除当日全部建议 → 逐条插入** → 写 `advices:{userId}=today`。
+
+`dashboard` 只读展示 `advice_date` 最新一天的建议；从未 refresh 过则 `advices:[]`、`advice_date:null`。
+⚠️ 删-插非事务（§11-3）。
+
+### 6.8 今日收益 Tab（M6，design 11）
+
+**定位**：只读聚合视图。不落库、不重算建议、不扣定投（与 dashboard 的关键区别之一）。
+
+**anchor**：交易日=今日；非交易日=最近一个周五（只回退周末，不处理节假日）。
+
+**每行状态机**（决定计入与否、展示样式）：
+
+| status | 条件 | 计入合计 |
+| --- | --- | --- |
+| `realtime` | 场内：盘中 9:30–15:00；黄金：9:00–20:30 或银行当日报价 | ✅ 按实时价 |
+| `closed` | 同上但非盘中（已收盘） | ✅ 按最新价 |
+| `confirmed` | 基金当日净值已发布（navDate = anchor） | ✅ 按净值日涨跌 |
+| `estimate` | 基金净值未发布且有盘中估值 | ✅ 按估值（basis 显示 估/粗估+覆盖率） |
+| `pending` | 基金净值未发布且无估值（含 QDII 次日报送） | ❌ 灰显，显示**最近已发布日**涨跌 |
+| `none` | 无任何价格 | ❌ |
+
+**价格降级链**：银行金实时价（若 overrides.gold_bank）→ `fetchRealtimeByCodes`（含基金 3 日净值）→ 最近两条快照（price/prevClose 推算 pct，`fromSnapshot` 标记）。
+
+**输出结构**：
+```
+{ anchor_date, anchor_is_today, in_session,
+  total: {amount, pct},                       // 各组合计（排除 pending/none）
+  groups: [{ type, label,                     // 顺序: fund/etf/gold/stock → 场外基金/场内ETF/积存金/股票
+             subtotal: {amount, pct, live_amt, confirmed_amt, estimate_amt},
+             pending_count, none_count,
+             rows: [{code,name,status,price,prev_close,day_pct,day_amount,
+                     market_value,ref_date,basis,cost_price,quantity,
+                     pnl_pct,pnl_amount,days_held,advice, bank, is_qdii}]}] }
+```
+- `advice`：该代码**最近一条**建议（任意日期），供详情抽屉展示；
+- `bank`：银行渠道展示名；渠道失败显示「SGE基准(渠道暂不可用)」；
+- `is_qdii`：基金 QDII 标记（净值多为次日发布，「待更新」属正常，前端文案提示）。
+
+**口径提示**（前端固定文案）：当日收益为**毛额**，未计赎回费；估算仅供参考非买卖依据。
+
+### 6.9 M6.1 口径修订（2026-10-12）
+
+对账差异修复，全部向后兼容（响应字段无增删）：
+
+1. **今日盈亏对齐券商口径**（dashboard `day_pnl` + today 行 `day_amount`，仅场内资产）：
+   `(现价−昨收)×昨日持有 + (现价−今日买入均价)×今日买入 − 今日买入佣金 + (今日卖出均价−昨收)×今日卖出`。
+   昨日持有 = 当前量 + 今日卖出 − 今日买入。之前对不上账的根因：整仓都按昨收算，当日加仓份额的（加仓价−昨收）差额被放大到全天持仓（昊 sz159971 差 ~80 元即此）。
+2. **场内佣金**：`add_position`/`add_trade` 接受可选 `fee`（非基金资产）；买入佣金摊入成本（与券商一致），卖出佣金只扣到账额。基金费率仍自动计算、忽略手工输入。前端无源码暂无输入框，佣金走 DB 补录或后续前端版本。
+3. **成本精度 4→8 位**（add_position/add_trade/账本重放/定投扣费 4 处）：消除两位用户加仓后成本被 toFixed(4) 截断的分位差。
+4. **场内代码误录为 fund**（如 sz161217 国投资源 LOF）：today Tab 按 `isExchangeCode` 判定 → 归入场内组、走实时/收盘状态机，不再永远「待更新」。
+5. **联接基金估算**：东财持仓 API 顶层 `ETFCODE/ETFSHORTNAME` 给出目标 ETF（quotes.mjs `fetchFundTargetEtf`）；估算基准优先级 = 指数 → 目标 ETF → 前十大粗估。run_state 缓存 key 升级 `fundmeta2:` → `fundmeta3:`（多 etfCode 字段；useful 判定含 etfCode）。
+6. **hkHSTECH 入海外指数白名单**（已实测）；东财 INDEXCODE=HSTECH 的基金可估。
+7. **粗估覆盖门槛 20% → 15%**（`EST_MIN_COVERAGE`）：f002834（19.2%）纳入；债基/低仓位仍不估。
+8. **QDII 指数联接兜底**：目标 ETF 不在 A 股行情源时，按名称关键词（恒生科技/纳指100/恒生指数）映射已验证的海外指数；仅对 ftype 为「指数型」的基金生效，主动基金不受影响。
+9. **delete_position 级联清理 dca_plans**（残留计划会一直挂在列表里）。
+
+---
+
+## 7. 存储层（mysql-supabase.mjs）
+
+- 仅实现 handler 用到的链式子集：`from().select/insert/update/delete + eq/in/order/limit/single/maybeSingle`，thenable 返回 `{data, error}`（supabase-js 语义）。
+- **标识符消毒**：表名/列名只允许 `[A-Za-z0-9_]` 后加反引号，值全部 `?` 参数化 → 无注入面。
+- **JSON 列**：`positions.overrides / advices.detail / settings.data / run_state.value` 写入 `JSON.stringify`（纯字符串也序列化）、读取 `JSON.parse`（失败保留原文）。
+- **幂等**：insert 遇 `ER_DUP_ENTRY` 视为成功（快照/幂等键多实例安全）。
+- **防护**：update/delete 无过滤条件 → `unscoped_write` 错误（防误清空表）。
+- `maybeSingle` 用「先查后写」模拟 supabase 的 `select().maybeSingle()`（`LIMIT 2` 判断空）。
+- **无事务支持**：多语句业务靠 run_state 幂等键兜底（§11-2）。
+- 连接池：`connectionLimit` 默认 10（`DB_POOL_SIZE` 可调）。
+
+---
+
+## 8. 前端（dist/ 构建产物）
+
+### 8.1 技术形态
+
+React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB / CSS ~160KB，内容哈希文件名）；`/` 与无扩展名路由回退 index.html（SPA）。
+
+### 8.2 页面结构（Tab）
+
+| Tab | id | 内容 |
+| --- | --- | --- |
+| 今日 | `today` | M6 今日收益：总览（金额/百分比）→ 四资产分组小计（实时/确认/估算分列）→ 行卡片（状态徽章 估算/待更新/无数据、当日金额、累计盈亏、持有天数、关联建议抽屉、QDII 提示、银行金渠道） |
+| 持仓 | `positions` | 持仓列表（现价来源 realtime/snapshot、当日涨跌、市值、累计盈亏、持有天数、**持有<7 天基金红色 fee_warning**）、总额/当日盈亏（当日盈亏=Σ(价−昨收)×量，仅交易所+黄金实时贡献）、建议卡片（紧急/建议/知悉 三级）、添加持仓（代码搜索、资产类型、成本/日期）、交易录入（含申购/赎回费展示：「赎回费 ¥x 到账约 ¥y」「申购费约 ¥z」） |
+| 建议记录 | `history` | 建议历史（倒序，≤200）+ 规则名映射 |
+| 设置 | `settings` | 目标配置（四资产占比，合计须=100%）、目标黄金占比、全局规则阈值覆盖（按规则 ID 表单，含 ladder 编辑）、**费率覆盖 FEE**（申购费率 % + 赎回分档）、持仓级覆盖与积存金报价渠道选择（保存即重算，「设置已保存并重算报价渠道即时生效」） |
+
+### 8.3 规则名映射（前端展示）
+
+`G1再平衡 G2集中度 S1止损 S2止盈 S3阶梯止盈 S4回撤卖出 S5均线趋势 F1阶梯补仓 F2基金止盈 F3回撤兑现 F5跑输基准 E1网格 E2 ETF止盈 E3 ETF回撤 GD1黄金配置 GD2超买观察 GD3配置区间 GD4单日急变 GD5定投节奏`。
+严重度徽章：`high→紧急(红) mid→建议(琥珀) info→知悉(天蓝)`。
+
+### 8.4 ⚠️ 源码缺口
+
+本仓库只含**构建产物** `dist/`，前端源码在剥离前的 shuaishuaiBook 仓库（README-git 亦仅说「自带前端（dist/）」）。后续改前端必须找回/重建源码工程（React+Vite 推测，`npm run build` 产物名 `index-*.js`），否则每次改动只能逆向改 bundle——不可持续。
+
+---
+
+## 9. 部署与运维
+
+### 9.1 部署方式（二选一）
+
+1. **代码包（推荐）**：微信云托管「代码模式」上传 `chicang-cloudrun.zip`（= 本目录平铺：server.mjs、functions/、dist/、schema.sql、迁移脚本、Dockerfile、package.json）；
+2. **Git 部署**：关联本仓库，Dockerfile 路径 `Dockerfile`（构建上下文=仓库根）。仓库须私有。
+
+- 镜像：`node:22-alpine`，仅 `npm install --omit=dev`（唯一依赖 mysql2）；
+- 端口 **80**；健康检查 `/healthz` → `{ok:true, mode:"mysql"|"memory"}`；
+- 实例数可 0（缩 0 不丢数据）；在意首响应设常驻 1。
+
+### 9.2 环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `DB_HOST/PORT/USER/PASSWORD/NAME` | 显式数据库配置（**优先级最高**；密码只填控制台） |
+| `WX_MYSQL_ADDRESS/USER/PWD/DATABASE`（或 `MYSQL_ADDRESS/USERNAME/PASSWORD`） | 云托管自带 MySQL 自动注入，可免填 |
+| `DB_POOL_SIZE` | 连接池上限，默认 10 |
+| `PORT`（默认 80）/ `STATIC_DIR`（默认 /app/dist）/ `HANDLER_PATH` | 容器布局适配 |
+| `DB_DEV=memory` | **仅本地冒烟**（node:sqlite），禁止上线 |
+
+### 9.3 迁移顺序（重要）
+
+**先执行 SQL，再发布新代码**（代码先行会报表/列不存在）：
+
+| 版本 | 新库 | 旧库（guanjia） |
+| --- | --- | --- |
+| M4 | `schema.sql` 已含 | `migrate-m4.sql`（trades.source + dca_plans 表） |
+| M5 | 已含 | `migrate-m5.sql`（trades.fee + net_amount，均 NULL 可空） |
+| M6 | 仅代码 | 仅代码（无 DDL） |
+
+前端更新流程：前端工程 `npm run build` → 更新 `dist/` → 重新打包/推送发布。
+
+### 9.4 本地开发
+
+`DB_DEV=memory node server.mjs`（自动建表、内存库）→ `http://localhost:80` 冒烟；API 直接 `curl '/functions/v1/app?action=users'` 等。
+
+---
+
+## 10. 安全与信任模型
+
+1. **姓名即身份，仅数据分隔，非访问控制**：开启公网访问后，拿到链接者输入姓名即可读写对应数据。当前设计面向「两人私用」；更强隔离需加口令或微信登录（README 已声明）。
+2. 输入面收敛：body ≤20KB；user_id/ID 全 UUID 正则；代码/日期/数值正则+白名单；JSON 列整树 sanitize（§5.4）；SQL 参数化 + 标识符消毒。
+3. 静态文件服务防路径穿越（normalize + startsWith 校验、`\0` 拦截）。
+4. 上游依赖白名单化：海外指数只认已解析验证过的代码（usNDX/hkHSI），银行金只认 6 家白名单。
+5. 所有输出 `cache-control: no-store`（API 层）；前端 assets 一年 immutable。
+6. 建议内容附「仅供参考，不构成投资建议」免责文案（前端固定展示）。
+
+---
+
+## 11. 已知约束与风险（按影响排序）
+
+| # | 风险 | 说明 | 现有缓解 / 建议 |
+| --- | --- | --- | --- |
+| 1 | **无鉴权** | 公网+姓名即可访问（§10-1） | 设计取舍（私用）；加口令/微信登录前勿共享链接 |
+| 2 | **无事务** | 扣费=写流水+改持仓+写幂等键+改游标 4 步；建议=删-插 N 条。中途失败会留下不一致（如流水在、持仓未改） | 幂等键可人工修复（删 key 重扣、删流水重算）；建议升级为 MySQL 事务或 outbox |
+| 3 | **并发竞态** | 两个实例/两次 refresh 同时跑：run_state 是 check-then-act，存在双扣窗口；建议删-插可能互相覆盖 | 数据量小、用户少，概率低；建议加 `INSERT ... ON DUPLICATE` 原子占位（run_state 行锁） |
+| 4 | **无节假日表** | `isTradingDay` 仅周一~五：节假日也会写快照/算盘中态；daily 定投不跳过节假日（但净值未发布会停等，实际影响小） | 引入交易日历 API 或静态节假日表 |
+| 5 | **上游脆弱性** | 5 个免费源按「字段位」解析（GBK/`~`/JSON 路径），任一改版即断；基金实时=逐只 3 日净值 HTTP，持仓多时 dashboard 延迟上升（估算元数据循环也是串行） | 失败降级链已较完整；建议加抓取监控/告警、基金净值批量接口、并行化 fundMeta |
+| 6 | ~~**delete_position 不处理定投**~~ **已修复（M6.1）** | ~~孤儿 dca_plans 留在表里~~ 删除持仓时已级联删除计划 | M6.1 落地（§6.9-9） |
+| 7 | **积存金历史为代理** | sh518880 缩放近似，与 Au99.99 实际走势有基差 → GD 规则的回撤/均线判断在回填初期有偏差 | 标注 source=`proxy:*`；可换用有免费历史的金源 |
+| 8 | **run_state 只增不清** | `snap:*` 每码每日一条、`dca:*` 每期一条，长期膨胀 | 加定期清理（>2 年 snap、>1 年 dca 已完成期次、过期 fundmeta） |
+| 9 | **成本口径历史断层** | M5 前流水无 fee，旧持仓成本不含费（README 已声明不追溯） | 产品侧已告知；如需精确须删流水重录 |
+| 10 | **前端源码缺失** | 仅 dist 产物（§8.4） | 找回源码工程入仓（含 CI 构建） |
+| 11 | **无测试/CI** | 只有 memory 模式手工冒烟；规则引擎是纯函数，很适合单测 | 对 rules.mjs/费用模型/FIFO/日期工具补 vitest 单测 |
+| 12 | **建议同日重建** | 当日多次 refresh 会删插覆盖（预期行为，但失败半途会短暂空窗） | 可改为 upsert by (user, code, rule_id, date) |
+
+---
+
+## 12. 后续开发建议
+
+### 12.1 短期（低成本高收益）
+1. **补前端源码工程入仓** + `npm run build` CI，消除 §8.4 缺口（含场内佣金输入框，M6.1 后端已支持 `fee` 参数）；
+2. ~~**delete_position 级联处理 dca_plans**（§11-6）~~ 已完成；
+3. **rules.mjs 单测**：FIFO/赎回费阶梯/成本重放/日期工具（纯函数，零成本高保障）；
+4. **run_state 清理任务**（启动时或每周触发一次轻量清理）；
+5. **抓取健康探针**：对 5 个上游源各打一个「金丝雀」码，失败写 run_state 并在设置页显示数据源状态。
+
+### 12.2 中期（一致性/可用性）
+6. **关键写路径事务化**：扣费、删流水重算、建议重建包进 `BEGIN/COMMIT`（mysql-supabase 层加 `withTransaction`）；
+7. **原子幂等**：run_state 占位改 `INSERT … ON DUPLICATE KEY UPDATE`，根除双扣窗口（§11-3）；
+8. **交易日历**：静态 JSON（沪深历年休市）或上游接口，替换周一~五判定；
+9. **基金净值批量化**：dashboard 的基金实时改批量/缓存（分钟级内存缓存 + run_state 兜底），压低 P95；
+10. **简单口令**：每用户可选口令（HMAC 校验 + Cookie），满足「半公开」场景的最小隔离。
+
+### 12.3 长期（产品方向）
+11. **微信登录**（云托管天然支持）替代姓名制，顺带获得推送能力（建议/净值发布/扣费提醒）；
+12. **规则引擎扩展点**：目前规则硬编码在 rules.mjs；若要做「用户自定义规则」，建议抽象为 `{id, cond(ctx)→bool, make(ctx)→advice}` 注册表 + 阈值 schema（sanitize 已预留 JSON 承载）；
+13. **回测**：snapshots + trades 已具备数据基础，可对 S2/S3/E1 等规则做「假设执行」回测，增强建议可信度；
+14. **多币种/港股美股持仓**：代码体系（`hk`/`us` 前缀）上游已部分支持（海外指数、重仓含港美股），存储与规则层预留扩展位。
+
+---
+
+## 附录 A：接口-模块调用关系
+
+```
+GET dashboard  ─→ billDcaPlans ─→ positions/trades/snapshots/settings/dca_plans/run_state
+               ─→ fetchRealtimeByCodes(交易所+黄金) / fetchBankGoldRealtime
+               ─→ buildEstimates → fundMeta(run_state缓存) → fetchFundIndexBinding/fetchFundTopHoldings
+GET today      ─→ fetchRealtimeByCodes(全码) + 银行金 + 快照兜底 + buildEstimates + fundMeta(QDII)
+POST refresh   ─→ fetchRealtimeByCodes(全码) → 快照写入(run_state幂等) → billDcaPlans → regenerateAdvices
+                 ─→ loadHistory+backfillIfNeeded → fetchKlineHistory/fetchFundNavHistory(sh000300)
+                 ─→ evaluatePosition/evaluateAllocation (rules.mjs) → advices 删插
+add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
+```
+
+## 附录 B：关键代码索引
+
+| 主题 | 位置 |
+| --- | --- |
+| 路由与全部 action | `functions/handler.mjs` `route()` |
+| 定投扣费 | `functions/handler.mjs` `billDcaPlans()`（design 9.1） |
+| 成本重放 | `functions/handler.mjs` `rebuildPositionFromTrades()` |
+| 盘中估算 | `functions/handler.mjs` `buildEstimates()/fundMeta()`（design 9.3） |
+| 建议重算 | `functions/handler.mjs` `regenerateAdvices()` |
+| 规则/阈值/费用模型 | `functions/rules.mjs`（DEFAULT_THRESHOLDS / feeConfig / buildBuyLots / sellFeeEstimate） |
+| 行情源 | `functions/quotes.mjs`（各 fetch* + normalizeCode/lookupSymbol） |
+| 查询兼容层 | `mysql-supabase.mjs` |
+| 建表/迁移 | `schema.sql` / `migrate-m4.sql` / `migrate-m5.sql` |
+
+## 附录 C：版本与变更记录
+
+| 版本 | 说明 |
+| --- | --- |
+| M6（当前） | 新增「今日收益」Tab；无 DDL |
+| M5 | 场外基金手续费：trades.fee/net_amount；成本含申购费；FIFO 赎回费 |
+| M4 | 定投 dca_plans；trades.source；盘中估算 |
+| M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
+| 2026-10 | 从 shuaishuaiBook 剥离为独立仓库；Supabase → MySQL 存储层 |
