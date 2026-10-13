@@ -72,8 +72,9 @@ export function groupAdvicesByType(list: Advice[]) {
     .filter((g) => g.items.length > 0);
 }
 
+// 金额统一精确到分（2026-10-13 用户要求）：总资产/市值/盈亏/费用一律两位小数
 export const fmtMoney = (n: number | null | undefined) =>
-  n == null ? "--" : `¥${n.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}`;
+  n == null ? "--" : `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 // M9 日期回显：一律显示具体日期（避免"第二天/第三天"与交易日混淆）
 export const fmtMD = (s?: string | null) => (s ? s.slice(5).replace("-", "-") : "--");
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];

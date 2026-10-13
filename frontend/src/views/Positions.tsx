@@ -22,7 +22,7 @@ function describeTrade(t: TradeRow): { main: string; pending: boolean; note: str
     if (qty === 0 && t.net_amount != null) {
       // M10：定投扣款的待确认行说「定投」，手工金额式申购说「申购」
       const verb = t.dca ? "定投" : buy ? "申购" : "赎回";
-      return { main: `${verb} ¥${fmtNum(Number(t.net_amount))} · 份额待折算`, pending: true, note };
+      return { main: `${verb} ¥${fmtNum(Number(t.net_amount), 2)} · 份额待折算`, pending: true, note };
     }
     return { main: `${buy ? "买入" : "卖出"} ${fmtNum(qty, 4)} 份 · 净值待确认`, pending: true, note };
   }
@@ -87,7 +87,7 @@ export default function Positions({
   const dcaPendingNote = (posId: string): string | null => {
     const e = pendingDcaByPos.get(posId);
     if (!e) return null;
-    return `定投 ${e.count} 笔 ¥${fmtNum(e.amount)} 已扣款 · 份额待折算`
+    return `定投 ${e.count} 笔 ¥${fmtNum(e.amount, 2)} 已扣款 · 份额待折算`
       + (e.publish ? ` · 预计 ${fmtMD(e.publish)} 自动入账` : "");
   };
 
@@ -239,8 +239,8 @@ export default function Positions({
                   </span>
                   {t.fee != null && (
                     <span className="text-muted-foreground">
-                      费 {fmtNum(Number(t.fee))}
-                      {t.side === "sell" && t.net_amount != null ? ` · 到手 ${fmtNum(Number(t.net_amount))}` : ""}
+                      费 {fmtNum(Number(t.fee), 2)}
+                      {t.side === "sell" && t.net_amount != null ? ` · 到手 ${fmtNum(Number(t.net_amount), 2)}` : ""}
                     </span>
                   )}
                   <button className="text-muted-foreground underline-offset-2 hover:underline"
@@ -738,8 +738,8 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
       }
       const feeNote = res.fee != null
         ? side === "sell" && res.net_amount != null
-          ? `，预计赎回费 ¥${fmtNum(Number(res.fee))}，到账约 ¥${fmtNum(Number(res.net_amount))}`
-          : `，申购费约 ¥${fmtNum(Number(res.fee))}`
+          ? `，预计赎回费 ¥${fmtNum(Number(res.fee), 2)}，到账约 ¥${fmtNum(Number(res.net_amount), 2)}`
+          : `，申购费约 ¥${fmtNum(Number(res.fee), 2)}`
         : "";
       const navNote = amountBuy && res.shares_added != null
         ? `，按 ${res.nav_date ?? "确认日"} 净值折算 ${fmtNum(Number(res.shares_added), 2)} 份`
@@ -760,7 +760,7 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
       // 与后端同口径：净申购 = 金额 /(1+申购费率)，份额 = 净申购 /确认净值
       const netAmt = r2(amtN / (1 + feeCfg.subscribePct / 100));
       const feeAmt = r2(amtN - netAmt);
-      feePreview = `申购费 ¥${fmtNum(feeAmt)}（${fmtNum(feeCfg.subscribePct, 2)}%），净申购 ¥${fmtNum(netAmt)}`
+      feePreview = `申购费 ¥${fmtNum(feeAmt, 2)}（${fmtNum(feeCfg.subscribePct, 2)}%），净申购 ¥${fmtNum(netAmt, 2)}`
         + (navRef > 0
           ? `；按净值 ${fmtNum(navRef)} 约可折 ${fmtNum(r2(netAmt / navRef), 2)} 份`
           : "；份额待确认日净值折算");
@@ -769,18 +769,18 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
       if (side === "buy") {
         const net = r2(qtyN * navRef);
         const feeAmt = r2(net * feeCfg.subscribePct / 100);
-        feePreview = `申购费约 ¥${fmtNum(feeAmt)}（${fmtNum(feeCfg.subscribePct, 2)}%），实付约 ¥${fmtNum(net + feeAmt)}；净申购 ¥${fmtNum(net)}，成本按含费摊入`;
+        feePreview = `申购费约 ¥${fmtNum(feeAmt, 2)}（${fmtNum(feeCfg.subscribePct, 2)}%），实付约 ¥${fmtNum(net + feeAmt, 2)}；净申购 ¥${fmtNum(net, 2)}，成本按含费摊入`;
       } else if (qtyN <= Number(position.quantity) + 1e-9) {
         const est = sellFeeEstimate(buildBuyLots(positionTrades), qtyN, navRef, feeCfg, date);
         feePreview = est.fee > 0
-          ? `按持有期 FIFO 预计赎回费 ¥${fmtNum(est.fee)}（约 ${fmtNum(est.pct, 2)}%），到手约 ¥${fmtNum(est.net)}`
-          : `按持有期 FIFO 免赎回费，预计到手 ¥${fmtNum(est.net)}`;
+          ? `按持有期 FIFO 预计赎回费 ¥${fmtNum(est.fee, 2)}（约 ${fmtNum(est.pct, 2)}%），到手约 ¥${fmtNum(est.net, 2)}`
+          : `按持有期 FIFO 免赎回费，预计到手 ¥${fmtNum(est.net, 2)}`;
       }
     }
   } else if (!isFund && feeN > 0 && qtyN > 0 && priceEff > 0) {
     feePreview = side === "buy"
-      ? `佣金 ¥${fmtNum(feeN)} 计入成本，含费成本约 ¥${fmtNum((qtyN * priceEff + feeN) / qtyN, 4)}`
-      : `佣金 ¥${fmtNum(feeN)} 从成交额扣除，到账约 ¥${fmtNum(r2(qtyN * priceEff - feeN))}`;
+      ? `佣金 ¥${fmtNum(feeN, 2)} 计入成本，含费成本约 ¥${fmtNum((qtyN * priceEff + feeN) / qtyN, 4)}`
+      : `佣金 ¥${fmtNum(feeN, 2)} 从成交额扣除，到账约 ¥${fmtNum(r2(qtyN * priceEff - feeN), 2)}`;
     feeSuffix = "";
   }
 

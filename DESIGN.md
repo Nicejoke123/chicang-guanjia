@@ -831,4 +831,5 @@ add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
 | M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
 | 2026-10-12 · 前端源码入仓 | `frontend/` 收录 React+Vite 源码（修复 §8.4 缺口）；部署产物仍是仓库根 `dist/`；新增根 `.dockerignore` 排除 frontend |
 | 2026-10-12 · M6.1/M6.2/M6.4 前端接线 | §6.11：金额式申购切换、价格留空走自动净值（含 15:00 顺延勾选）、场内佣金输入框、`navwait` 待补单文案与徽标、删除流水后重取列表；纯前端 + `scripts/m6-trade-e2e.mjs`，无 DDL |
+| 2026-10-13 · 金额显示精确到分 | `fmtMoney`/`fmtY2`（原 `fmtY0` 取整到元）统一两位小数；流水/费用预估文案金额显式两位；净值/价格/份额精度不变（行业口径 4 位/3 位）；纯前端，无 DDL |
 | 2026-10 | 从 shuaishuaiBook 剥离为独立仓库；Supabase → MySQL 存储层 |

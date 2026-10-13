@@ -8,7 +8,8 @@ const COUNTED = ["realtime", "closed", "confirmed", "estimate"];
 const isCounted = (r: TodayRow) => COUNTED.includes(r.status);
 // avoid "-0" artifacts from rounding tiny negatives
 const r0 = (n: number) => Math.round(n) || 0;
-const fmtY0 = (n: number) => `${n > 0 ? "+" : ""}${r0(n).toLocaleString("zh-CN")}`;
+// 当日收益精确到分（2026-10-13 用户要求）：两位小数显示，正负号按原始值
+const fmtY2 = (n: number) => `${n > 0 ? "+" : ""}${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 function sortRows(rows: TodayRow[]) {
   // 已计入（实时/估算/已更新）行在前，其余按当日（预估）涨跌幅从高到低
@@ -46,7 +47,7 @@ function RowItem({ row, onOpen }: { row: TodayRow; onOpen: (r: TodayRow) => void
             {row.day_pct == null ? "--" : fmtPct(row.day_pct)}
           </div>
           <div className={`num text-[10px] ${pnlCls(isCounted(row) ? r0(row.day_amount ?? 0) : null)}`}>
-            {row.day_amount == null ? "--" : fmtY0(row.day_amount)}
+            {row.day_amount == null ? "--" : fmtY2(row.day_amount)}
           </div>
         </div>
         <span aria-hidden className="text-[10px] text-muted-foreground">›</span>
@@ -63,7 +64,7 @@ function GroupPanel({ g, onOpen }: { g: TodayGroup; onOpen: (r: TodayRow) => voi
         <div className="flex items-baseline justify-between">
           <span className="text-xs text-muted-foreground">{g.label} 今日收益</span>
           <span className={`num text-lg font-semibold ${pnlCls(r0(s.amount))}`}>
-            {fmtY0(s.amount)}
+            {fmtY2(s.amount)}
             {s.pct != null && <span className="ml-1.5 text-xs">{fmtPct(s.pct)}</span>}
           </span>
         </div>
@@ -134,7 +135,7 @@ export default function Today({ userId }: { userId: string }) {
           <div>
             <p className="text-xs text-muted-foreground">{title} · {data.anchor_date}</p>
             <p className={`num mt-1 text-2xl font-semibold ${pnlCls(r0(data.total.amount))}`}>
-              {fmtY0(data.total.amount)}
+              {fmtY2(data.total.amount)}
               {data.total.pct != null && <span className="ml-2 text-sm">{fmtPct(data.total.pct)}</span>}
             </p>
           </div>
@@ -158,7 +159,7 @@ export default function Today({ userId }: { userId: string }) {
             onClick={() => setActiveType(g.type)}>
             {g.label}
             <span className={`num ml-1.5 ${pnlCls(r0(g.subtotal.amount))}`}>
-              {fmtY0(g.subtotal.amount)}
+              {fmtY2(g.subtotal.amount)}
             </span>
           </button>
         ))}

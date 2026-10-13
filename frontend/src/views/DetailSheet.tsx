@@ -29,7 +29,8 @@ export function statusMetaOf(row: TodayRow) {
 }
 
 const r0 = (n: number) => Math.round(n) || 0;
-const fmtY0 = (n: number) => `${n > 0 ? "+" : ""}${r0(n).toLocaleString("zh-CN")}`;
+// 盈亏精确到分（2026-10-13 用户要求）：两位小数显示，正负号按原始值
+const fmtY2 = (n: number) => `${n > 0 ? "+" : ""}${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fmtScale = (yuan: number | null) => {
   if (yuan == null || !Number.isFinite(yuan)) return "--";
   if (yuan >= 1e8) return `${(yuan / 1e8).toFixed(2)} 亿元`;
@@ -140,7 +141,7 @@ export default function DetailSheet({ row, groupType, onClose }: {
             <div className="grid grid-cols-3 gap-2 text-center">
               <Cell label={`${isFund ? "当日（预估）涨跌" : "当日涨跌"}`}
                 value={fmtPct(row.day_pct)} cls={pnlCls(isCountedStatus(row.status) ? row.day_pct : null)} />
-              <Cell label="当日收益" value={row.day_amount == null ? "--" : fmtY0(row.day_amount)}
+              <Cell label="当日收益" value={row.day_amount == null ? "--" : fmtY2(row.day_amount)}
                 cls={pnlCls(row.day_amount == null ? null : (isCountedStatus(row.status) ? r0(row.day_amount) : null))} />
               <Cell label="持仓市值" value={row.market_value == null ? "--" : fmtMoney(row.market_value)} />
             </div>
@@ -149,7 +150,7 @@ export default function DetailSheet({ row, groupType, onClose }: {
               <Cell label="成本价" value={row.cost_price ? fmtNum(row.cost_price, 4) : "--"} />
               <Cell label="累计浮动盈亏"
                 value={row.pnl_pct == null ? "--"
-                  : `${fmtPct(row.pnl_pct)} ${row.pnl_amount == null ? "" : fmtY0(row.pnl_amount)}`}
+                  : `${fmtPct(row.pnl_pct)} ${row.pnl_amount == null ? "" : fmtY2(row.pnl_amount)}`}
                 cls={pnlCls(row.pnl_pct)} />
             </div>
             <p className="text-[11px] leading-relaxed text-muted-foreground">
