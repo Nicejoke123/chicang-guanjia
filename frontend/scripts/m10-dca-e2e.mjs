@@ -214,14 +214,23 @@ ok(near(wNowQty, snapQtyW + (wDca ? Number(wDca.quantity) : 0), 1e-6),
   "⑤ 待确认不加份额、立即入账才加份额", `${wNowQty} vs ${snapQtyW}+${wDca ? wDca.quantity : 0}`);
 
 // ---------------- ③ 净值公布 → 自动折算、来源回写 dca ----------------
+// patch 目标不能写死上一交易日：QDII 净值 T+2，「昨天」的净值常常尚未公布（例：10-13 跑本脚本时
+// f017437 最新只公布到 10-09）。改用该基金实际已公布的最新净值日——折算链路与具体日期无关，依旧
+// 满足「与钟点无关」的脚本约定；上游窗口不可用时跳过 ③/④ 而不是误报。
+const qdiiHist = await fetchFundNavHistory("017437", 15).catch(() => []);
+const qdiiFillDate = qdiiHist.filter((d) => Number(d.nav) > 0).map((d) => String(d.date))
+  .sort().find((d) => d < today) ?? null; // 必须严格早于今天，否则补齐器仍视为「未公布」
+if (!qdiiFillDate) {
+  console.log("SKIP ③/④：上游 QDII 净值窗口不可用（fetchFundNavHistory 为空），折算链路由其余套件覆盖");
+} else {
 const pendId = pend[0].id;
-patchNavwait(uid, (list) => list.map((x) => (x.tradeId === pendId ? { ...x, navDate: lastTd } : x)));
+patchNavwait(uid, (list) => list.map((x) => (x.tradeId === pendId ? { ...x, navDate: qdiiFillDate } : x)));
 const rf = await post("refresh", { user_id: uid });
 ok(rf.body.ok, "净值到位后 refresh 触发折算", JSON.stringify(rf.body).slice(0, 120));
 const filled = (await tr()).find((t) => t.id === pendId);
-const qNav = await navOf("017437", lastTd);
+const qNav = await navOf("017437", qdiiFillDate);
 ok(filled?.source === "dca", "③ 折算完成后来源回写 dca（不是 manual）", filled?.source);
-ok(filled?.trade_date === lastTd, "③ 流水日期改为确认净值日", `${filled?.trade_date} vs ${lastTd}`);
+ok(filled?.trade_date === qdiiFillDate, "③ 流水日期改为确认净值日", `${filled?.trade_date} vs ${qdiiFillDate}`);
 ok(qNav != null && Number(filled?.price) === qNav, "③ 回填的净值就是确认日净值", `${filled?.price} vs ${qNav}`);
 ok(Number(filled?.quantity) > 0, "③ 份额已折算", filled?.quantity);
 ok(near(Number(filled?.quantity), Math.round((50 / 1.0015 / qNav) * 100) / 100, 1e-9),
@@ -267,6 +276,7 @@ ok(near(Number(posOf(await dash(), "f017437").quantity), base.qQty + qFilledQty,
   "④ 删除待确认行不影响已折算持仓", posOf(await dash(), "f017437").quantity);
 const q4nav = (await tr()).filter((t) => t.position_id === qiId).length;
 ok(q4nav === todayRowsBefore, "④ 该持仓流水行数回到删除前", `${q4nav} vs ${todayRowsBefore}`);
+} // end if (qdiiFillDate) — ③/④ 折算与删除链路
 
 // ---------------- 今日页：只渲染持仓态，定投待确认行不额外产生行 ----------------
 const tRes = await get("today", { user_id: uid });
