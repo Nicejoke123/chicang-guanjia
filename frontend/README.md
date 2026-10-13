@@ -28,6 +28,10 @@ rsync -a --delete dist/ ../dist/ # 把产物写进仓库根 dist/，与源码一
 
 仓库根 `dist/` 才是线上用的那份；只提交 `frontend/` 忘了同步 `dist/`，等于前端没改。
 
+> **pnpm 备选**：仓库同时收录 `pnpm-lock.yaml`（由 `pnpm import` 从 package-lock 生成，版本一致）。
+> 若本机 `npm ci` 报 `ECIGLOBAL`（用户级 `~/.npmrc` 误写 `location=global` 所致），改用：
+> `pnpm import && pnpm install --ignore-scripts`，然后 `pnpm exec tsc --noEmit && pnpm exec vite build --mode production`。
+
 ## 本地联调
 
 ```sh
