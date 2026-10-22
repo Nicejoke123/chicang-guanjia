@@ -5,6 +5,7 @@ import {
   fetchRealtimeByCodes, fetchKlineHistory, fetchFundNavHistory, fetchFundName,
   fetchFundIndexBinding, fetchFundTopHoldings, fetchFundTargetEtf, fetchBankGoldRealtime,
   fetchFundHoldingsDetail, fetchFundProfile,
+  fetchSseEtfShareMap, BROAD_ETF_FAMILIES, BROAD_ETF_CODES,
   lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_BANKS,
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
@@ -689,6 +690,207 @@ function buildPositionsView(positions, realtime, snapshotsLatest, today) {
   });
 }
 
+// ---------- 全市场宽基 ETF 资金流（M11，design 6.14） ----------
+// 口径：净申赎 =（当日总份额 − 上一交易日总份额）× 当日净值，按宽基族汇总。
+// 沪市份额来自上交所官方报表（TOT_VOL，万份，可按 STAT_DATE 取任意历史交易日）；
+// 净值来自东财基金净值。份额日更、净值日更 → 汇总结果 20 分钟缓存，历史日份额长期缓存。
+const ETFFLOW_TTL_MS = 20 * 60 * 1000;
+const ETFFLOW_NAV_TTL_MS = 6 * 3600 * 1000;
+const ETFFLOW_HIST_TTL_MS = 30 * 86400000;
+const YI = 1e8; // 亿元
+
+async function sseBroadShares(supabase, date) {
+  const key = `etfflow:shares:${date}`;
+  const cached = await getRunState(supabase, key);
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  // 既往交易日份额不再变化；当日可能未公布（空）或晚间更新，用短 TTL 重试
+  const ttl = date < cnParts().today ? ETFFLOW_HIST_TTL_MS : ETFFLOW_TTL_MS;
+  if (cached && age < ttl) return cached.rows ?? {};
+  // 交易所接口偶发超时/限流：重试两次再放弃（失败不写缓存，下次仍会重取）
+  let map = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { map = await fetchSseEtfShareMap(date); break; }
+    catch (e) {
+      if (attempt === 2) throw e;
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+  }
+  const rows = {};
+  for (const code of BROAD_ETF_CODES) {
+    const r = map.get(code);
+    if (r) rows[code] = { name: r.name, type: r.type, wan: r.wan };
+  }
+  await setRunState(supabase, key, { at: new Date().toISOString(), rows });
+  return rows;
+}
+
+async function etfNavMap(supabase, code) {
+  const key = `etfflow:nav:${code}`;
+  const cached = await getRunState(supabase, key);
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (cached && age < ETFFLOW_NAV_TTL_MS) return cached.nav ?? {};
+  const rows = await fetchFundNavHistory(code, 40);
+  const nav = {};
+  for (const r of rows) nav[r.date] = r.nav;
+  await setRunState(supabase, key, { at: new Date().toISOString(), nav });
+  return nav;
+}
+
+// 最近一个份额已公布的交易日（收盘后当晚或次日公布；节假日/周末自动跳过）
+async function latestSharesDate(supabase) {
+  const today = cnParts().today;
+  for (let i = 0; i <= 15; i++) {
+    const d = addDays(today, -i);
+    if (!isTradingDayOf(d)) continue;
+    const rows = await sseBroadShares(supabase, d);
+    if (Object.keys(rows).length) return d;
+  }
+  return null;
+}
+
+// exported for the ops/prewarm script
+export async function broadEtfFlow(supabase, days = 6) {
+  const cacheKey = `etfflow:v1:${days}`;
+  const cached = await getRunState(supabase, cacheKey);
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (cached?.data && age < ETFFLOW_TTL_MS) return cached.data;
+
+  const asOf = await latestSharesDate(supabase);
+  if (!asOf) throw new Error("etfflow_no_share_data");
+
+  // 需要 days+1 个交易日才能算 days 个日流量
+  const dates = [];
+  for (let i = 0; dates.length < days + 1 && i <= 60; i++) {
+    const d = addDays(asOf, -i);
+    if (isTradingDayOf(d)) dates.push(d);
+  }
+  dates.reverse();
+
+  // 份额：按 3 个日期一批并发（交易所接口对突发并发敏感）；净值：一次并发取回
+  const sharesList = [];
+  for (let i = 0; i < dates.length; i += 3) {
+    const chunk = dates.slice(i, i + 3);
+    sharesList.push(...(await Promise.all(chunk.map((d) => sseBroadShares(supabase, d)))));
+  }
+  const navList = await Promise.all(BROAD_ETF_CODES.map((c) => etfNavMap(supabase, c).catch(() => ({}))));
+  const sharesOfDate = Object.fromEntries(dates.map((d, i) => [d, sharesList[i]]));
+  const navOfCode = Object.fromEntries(BROAD_ETF_CODES.map((c, i) => [c, navList[i]]));
+
+  const flowDates = dates.slice(1); // 有日流量的日期（旧→新）
+  const nameOf = {};
+  for (const fam of BROAD_ETF_FAMILIES) for (const [code, name] of fam.items) nameOf[code] = name;
+
+  // 逐只 ETF 的逐日流量
+  const perCode = {};
+  const totalByDate = Object.fromEntries(flowDates.map((d) => [d, 0]));
+  for (const code of BROAD_ETF_CODES) {
+    const nav = navOfCode[code] ?? {};
+    const byDate = {};
+    for (let i = 1; i < dates.length; i++) {
+      const d = dates[i], prev = dates[i - 1];
+      const wan = sharesOfDate[d]?.[code]?.wan;
+      const wanPrev = sharesOfDate[prev]?.[code]?.wan;
+      const navT = nav[d];
+      if (wan == null || wanPrev == null || navT == null) continue;
+      const deltaWan = wan - wanPrev;
+      byDate[d] = {
+        flow: deltaWan * 1e4 * navT,   // 净申赎金额（元）
+        scale: wan * 1e4 * navT,       // 当日规模（元）
+        delta_wan: deltaWan,
+        nav: navT,
+        day_pct: nav[prev] != null ? (navT / nav[prev] - 1) * 100 : null,
+      };
+      totalByDate[d] += byDate[d].flow;
+    }
+    perCode[code] = byDate;
+  }
+
+  const asOfPrev = dates[dates.length - 2] ?? null;
+  const last5 = flowDates.slice(-5);
+  const sum5 = (code) => last5.reduce((s, d) => s + (perCode[code]?.[d]?.flow ?? 0), 0);
+
+  const families = BROAD_ETF_FAMILIES.map((fam) => {
+    const items = fam.items.map(([code, fallbackName]) => {
+      const cur = perCode[code]?.[asOf] ?? null;
+      return {
+        code,
+        name: sharesOfDate[asOf]?.[code]?.name ?? fallbackName,
+        flow: cur ? Math.round((cur.flow / YI) * 100) / 100 : null,
+        flow5: Math.round((sum5(code) / YI) * 100) / 100,
+        scale: cur ? Math.round((cur.scale / YI) * 100) / 100 : null,
+        day_pct: cur?.day_pct != null ? Math.round(cur.day_pct * 100) / 100 : null,
+        nav: cur?.nav ?? null,
+        delta_wan: cur?.delta_wan != null ? Math.round(cur.delta_wan * 100) / 100 : null,
+        shares_wan: sharesOfDate[asOf]?.[code]?.wan ?? null,
+      };
+    });
+    const withFlow = items.filter((x) => x.flow != null);
+    const flow = withFlow.reduce((s, x) => s + x.flow, 0);
+    const scale = withFlow.reduce((s, x) => s + (x.scale ?? 0), 0);
+    const flow5 = items.reduce((s, x) => s + (x.flow5 ?? 0), 0);
+    const dayPct = scale > 0
+      ? withFlow.reduce((s, x) => s + (x.day_pct ?? 0) * (x.scale ?? 0), 0) / scale
+      : null;
+    return {
+      key: fam.key, label: fam.label,
+      flow: withFlow.length ? Math.round(flow * 100) / 100 : null,
+      flow5: Math.round(flow5 * 100) / 100,
+      scale: Math.round(scale * 100) / 100,
+      day_pct: dayPct == null ? null : Math.round(dayPct * 100) / 100,
+      inflow_rt: scale > 0 && withFlow.length ? Math.round((flow / scale) * 10000) / 100 : null,
+      items,
+    };
+  });
+
+  const totalFlowNow = totalByDate[asOf] ?? 0;
+  const totalScale = families.reduce((s, f) => s + (f.scale ?? 0), 0);
+  const totalFlow5 = families.reduce((s, f) => s + (f.flow5 ?? 0), 0);
+  // 连续净流入/流出天数（截至 asOf）
+  let streak = 0, dir = 0;
+  for (let i = flowDates.length - 1; i >= 0; i--) {
+    const f = totalByDate[flowDates[i]] ?? 0;
+    const s = f > 0 ? 1 : f < 0 ? -1 : 0;
+    if (s === 0) break;
+    if (dir === 0) dir = s;
+    if (s !== dir) break;
+    streak++;
+  }
+  const allItems = families.flatMap((f) => f.items).filter((x) => x.flow != null);
+  const inflowCount = allItems.filter((x) => x.flow > 0).length;
+  const outflowCount = allItems.filter((x) => x.flow < 0).length;
+
+  const history = flowDates.map((d) => ({
+    date: d,
+    flow: Math.round((totalByDate[d] / YI) * 100) / 100,
+  }));
+
+  const data = {
+    as_of: asOf,
+    prev: asOfPrev,
+    days: flowDates.length,
+    total: {
+      flow: Math.round((totalFlowNow / YI) * 100) / 100,
+      flow5: Math.round(totalFlow5 * 100) / 100,
+      scale: Math.round(totalScale * 100) / 100,
+      inflow_rt: totalScale > 0 ? Math.round((totalFlowNow / YI / totalScale) * 10000) / 100 : null,
+      streak, streak_dir: dir > 0 ? "in" : dir < 0 ? "out" : "flat",
+      inflow_count: inflowCount, outflow_count: outflowCount, count: allItems.length,
+    },
+    families,
+    history,
+    meta: {
+      source: "上交所官方 ETF 份额 × 东财净值",
+      unit: "亿元",
+      covered: "沪深300 / 中证500 / 中证1000 / 上证50 / 科创50 / 中证A500 / 双创50",
+      uncovered: "纯深市宽基（创业板 159915、深证100 159901 等）暂未覆盖：深交所无公开历史份额接口",
+      cache_ttl_min: ETFFLOW_TTL_MS / 60000,
+    },
+    updated_at: new Date().toISOString(),
+  };
+  await setRunState(supabase, cacheKey, { at: new Date().toISOString(), data });
+  return data;
+}
+
 // ---------- main handler ----------
 export async function handleApp({ request, supabase }) {
   const url = new URL(request.url);
@@ -788,6 +990,16 @@ async function route(action, method, request, supabase, url) {
         nav_date: navDate, deferred: navDate !== date,
         publish_date: publishDateFor(navDate, qdii), qdii,
       });
+    }
+    if (action === "etfflow") {
+      // 全市场宽基 ETF 资金流（M11，design 6.14）：纯公开行情、不含用户数据，故与
+      // holdings/fundinfo/navdates 同区免 user_id。结果按 20 分钟缓存（份额日更、净值日更）。
+      const days = Math.min(20, Math.max(3, Number(url.searchParams.get("days") ?? 6) || 6));
+      try {
+        return json({ ok: true, ...(await broadEtfFlow(supabase, days)) });
+      } catch {
+        return json({ ok: false, error: "etfflow_unavailable" }, 503);
+      }
     }
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);    if (action === "dashboard") {

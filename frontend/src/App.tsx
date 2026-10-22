@@ -5,6 +5,7 @@ import { annotatePositions } from "./shared";
 import type { DashboardData, UserInfo } from "./types";
 import Entry from "./views/Entry";
 import Dashboard from "./views/Dashboard";
+import Market from "./views/Market";
 import Today from "./views/Today";
 import Positions from "./views/Positions";
 import History from "./views/History";
@@ -13,6 +14,7 @@ import Settings from "./views/Settings";
 const USER_KEY = "cc_user";
 const TABS = [
   { id: "dash", label: "总览" },
+  { id: "market", label: "市场" },
   { id: "today", label: "今日" },
   { id: "positions", label: "持仓" },
   { id: "history", label: "建议记录" },
@@ -158,6 +160,8 @@ export default function App() {
           <Dashboard data={data} refreshing={refreshing}
             onAddPosition={() => { setTab("positions"); setAddSignal((n) => n + 1); }}
             onManualRefresh={() => refreshAll()} />
+        ) : tab === "market" ? (
+          <Market />
         ) : tab === "today" ? (
           <Today userId={user.id} />
         ) : tab === "positions" ? (

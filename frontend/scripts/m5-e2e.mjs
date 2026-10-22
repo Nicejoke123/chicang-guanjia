@@ -123,13 +123,16 @@ const billed = res.body.billed;
 ok(res.body.ok === true && billed >= 4, `dca billed>=4 got ${billed}`, JSON.stringify(res.body));
 tr = await get("trades", { user_id: uid });
 const dcaT = tr.trades.filter((t) => t.source === "dca");
+// 收盘后（15:00 后）当日扣款按 T+1 待确认，落在 navwait 队列（price=0、dca:true），
+// 故计费条数 = dca 行 + 定投待补单行
+const pendingDca = () => tr.trades.filter((t) => t.source === "navwait" && t.dca === true).length;
 const expectFee = round2(1000 - 1000 / 1.005);
-ok(dcaT.length === billed && dcaT.every((t) => near(t.fee, expectFee, 0.02)),
-  "each dca trade fee ~4.98", JSON.stringify(dcaT.map((t) => t.fee)));
+ok(dcaT.length + pendingDca() === billed && dcaT.every((t) => near(t.fee, expectFee, 0.02)),
+  "each dca trade fee ~4.98", `${JSON.stringify(dcaT.map((t) => t.fee))} dca=${dcaT.length} 待确认=${pendingDca()} billed=${billed}`);
 // idempotent: dashboard GET bills nothing new
 const dash2 = await get("dashboard", { user_id: uid });
 tr = await get("trades", { user_id: uid });
-ok(tr.trades.filter((t) => t.source === "dca").length === billed, "dca idempotent on GET");
+ok(tr.trades.filter((t) => t.source === "dca").length + pendingDca() === billed, "dca idempotent on GET");
 ok(dash2.fee_cfg_by_pos && near(dash2.fee_cfg_by_pos[p1.id].subscribePct, 0.5),
   "dashboard fee_cfg exposed", JSON.stringify(dash2.fee_defaults));
 

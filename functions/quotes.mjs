@@ -140,6 +140,55 @@ export async function fetchFundName(fundCode) {
   return m ? m[1] : null;
 }
 
+// ---- 全市场宽基 ETF 资金流（design 6.14, M11）----
+// 数据源：上交所官方「ETF 规模」报表
+//   http://query.sse.com.cn/commonQuery.do?sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L&STAT_DATE=YYYY-MM-DD
+//   → SEC_CODE / SEC_NAME / ETF_TYPE（单市·跨市）/ TOT_VOL（总份额，万份），支持任意历史交易日
+//   金额换算用东财基金净值（fetchFundNavHistory，日期已对齐）。
+// 口径：净申赎(元) =（份额_t − 份额_{t−1}）× 净值_t —— 与集思录／东财「ETF 资金流」的
+// 规模变化口径一致（份额变化折算金额）。覆盖 7 大宽基族、14 只沪市挂牌宽基 ETF（含跨市场 ETF）。
+// 未覆盖：纯深市宽基（创业板 159915、深证100 159901 等）——深交所只提供当日份额快照、
+// 无公开历史，需按日自建快照后补齐（见 design 6.14 的遗留项）。
+export const BROAD_ETF_FAMILIES = [
+  { key: "sz50", label: "上证50", items: [["510050", "50ETF"]] },
+  { key: "hs300", label: "沪深300", items: [["510300", "300ETF"], ["510310", "HS300ETF"], ["510330", "华夏300"]] },
+  { key: "zz500", label: "中证500", items: [["510500", "500ETF"], ["512500", "中证500"], ["510580", "ZZ500ETF"]] },
+  { key: "zz1000", label: "中证1000", items: [["512100", "1000ETF"]] },
+  { key: "kc50", label: "科创50", items: [["588000", "科创50"], ["588080", "科创板50"]] },
+  { key: "a500", label: "中证A500", items: [["563360", "A500基金"], ["512050", "A500E"], ["560610", "A500指数"]] },
+  { key: "sc50", label: "双创50", items: [["588400", "双创50"]] },
+];
+export const BROAD_ETF_CODES = BROAD_ETF_FAMILIES.flatMap((f) => f.items.map(([code]) => code));
+
+const SSE_GM_SQL = "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L";
+const SSE_HEADERS = {
+  Referer: "https://www.sse.com.cn/",
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
+};
+
+// 上交所 ETF 当日总份额。date 省略=最新；空 date（未公布/非交易日）返回空 Map。
+export async function fetchSseEtfShareMap(date) {
+  const qs = [
+    `sqlId=${SSE_GM_SQL}`, "isPagination=true", "pageHelp.pageSize=1200",
+    "pageHelp.pageNo=1", "pageHelp.beginPage=1", "pageHelp.cacheSize=1", "pageHelp.endPage=1",
+  ];
+  if (date) qs.push(`STAT_DATE=${date}`);
+  const res = await get(`http://query.sse.com.cn/commonQuery.do?${qs.join("&")}`, SSE_HEADERS);
+  const json = await res.json();
+  const out = new Map();
+  for (const r of json?.pageHelp?.data ?? []) {
+    const code = String(r.SEC_CODE ?? "").trim();
+    const wan = num(r.TOT_VOL);
+    if (!/^\d{6}$/.test(code) || wan == null) continue;
+    out.set(code, {
+      name: String(r.SEC_NAME ?? "").trim() || null,
+      type: String(r.ETF_TYPE ?? "").trim() || null,
+      wan,
+    });
+  }
+  return out;
+}
+
 // ---- Intraday estimation sources (verified 2026-10-11) ----
 // Official fund intraday valuation feeds were taken offline by regulation; we build
 // our own estimate: index funds via their tracked index, active funds via the latest

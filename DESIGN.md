@@ -32,6 +32,9 @@
 | M6.2（2026-10-12） | 基金买卖自动净值：价格留空/0 → 按 15:00 截止规则取确认日净值，未公布先记待补、公布后自动回填（§6.10） | 无 DDL（trades.source 复用 `navwait` 值）；run_state 增 `navwait:{userId}` |
 | M6.3（2026-10-12） | A股交易日历：内置 2025–2026 法定休市日（指数日线反推核对），isTradingDay/顺延/今日锚点/定投扣款全面接入（§11-4 修复） | 无 DDL |
 | M6.4（2026-10-12） | 金额式基金买入：份额栏填「1000元」/「¥1000」（或 API `amount` 参数）→ 只知金额不知份额的申购场景，份额=净额÷确认净值，未公布先待补、公布后自动折算 | 无 DDL |
+| M9（2026-10-12） | 场外基金「3 点前 / 3 点后」分档 + 「哪天能看到收益」露出（§6.12） | 无 DDL |
+| M10（2026-10-12） | 定投扣款到期即进交易流水，净值未到先记待确认行、公布后自动折算（§6.13） | 无 DDL（trades 复用 `navwait` 源） |
+| M11（2026-10-22） | 全市场宽基资金流指标：新 Tab「市场」，沪市 7 族 14 只宽基 ETF 净申赎（§6.14） | 无 DDL；run_state 增 `etfflow:*`（份额/净值/汇总三级缓存） |
 
 ### 1.3 技术栈
 
@@ -230,6 +233,7 @@ snapshots（按 code 全局共享，跨用户）
 | 前十大重仓 | `FundMNInverstPosition` | 市场码 1/0=A、116=港、105-107=美；**估算只用 A 股**，展示用全市场 |
 | 阶段涨幅 | `FundMNPeriodIncrease` | 近1周…成立来，含同类均值/沪深300 对照 |
 | 代码搜索 | `smartbox.gtimg.cn/s3` | 只取 sh/sz/bj、排除指数；6 位数字未命中再探测东财 OTC |
+| ETF 总份额（宽基资金流） | `query.sse.com.cn/commonQuery.do?sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L` | 上交所官方报表，需 `Referer: https://www.sse.com.cn/`；`STAT_DATE=YYYY-MM-DD` 取任意历史交易日；`TOT_VOL`=总份额（万份），`SEC_CODE/SEC_NAME/ETF_TYPE`；**深交所无等价历史接口**（§6.14） |
 
 ### 4.3 fetchRealtimeByCodes 路由
 
@@ -273,6 +277,7 @@ snapshots（按 code 全局共享，跨用户）
 | `dcas` | `user_id` | 定投计划+freq_label+持仓名/码 | |
 | `settings` | `user_id` | `settings.data` | |
 | `advice_history` | `user_id` | 建议历史 ≤200 条（倒序） | |
+| `etfflow`（M11） | `days`≤20（默认 6） | 宽基族净申赎/规模/流入率/族内 ETF 明细 + 近 N 日逐日序列 + 连续天数 | **公开市场指标，免 user_id**；上交所份额 × 东财净值，三级缓存（§6.14） |
 
 ### 5.3 POST 接口
 
@@ -657,6 +662,98 @@ snapshots（按 code 全局共享，跨用户）
 **不在本节范围**：定投「扣款时点/15:00 分档」自定义（用户选 A，若日后要需 `dca_plans` 加列，先 DDL 再 push）；
 赎回类定投行不存在（定投只买）；月投入统计口径、暂停计划的历史行清理、周/月频的节假日顺延表不动。
 
+### 6.14 全市场宽基资金流指标（M11，2026-10-22 用户提出「增加一个对全市场的指标，监控宽基流入流出」）
+
+**用户要的是什么**：「不看我自己的持仓，看整个市场——宽基指数基金今天是净申购还是净赎回、买了多少」。
+属于**市场情绪/资金面**指标，与个人持仓无关，因此独立成一个 Tab，不进 dashboard（避免拖慢每次刷新）。
+
+**口径（唯一正确的算法）**：ETF 的净申赎不能直接看成交额（二级市场买卖只是换手，钱没进出基金）。
+真正的资金进出 = **基金总份额的变化**，折成金额：
+
+```
+净申赎(元) =（当日总份额 − 上一交易日总份额）× 当日单位净值
+```
+
+这与集思录、东方财富「ETF 资金流」的规模变化口径一致（同一只 ETF 上验证：510300 于 2026-10-21
+份额 2,940,078.77 → 3,019,908.77 万份，Δ=+798.30 亿份 × 净值 4.1856 = **+33.41 亿元**，与接口逐位相同）。
+
+**数据源（关键发现，决定了 v1 的覆盖范围）**：
+
+| 交易所 | 份额历史 | 结论 |
+| --- | --- | --- |
+| 上交所 `query.sse.com.cn/commonQuery.do?sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L` | **支持任意历史交易日**：`STAT_DATE=YYYY-MM-DD` 返回当日全市场 ETF 的 `TOT_VOL`（总份额，万份） | v1 全部走沪市 |
+| 深交所 `www.szse.cn/api/report/ShowReport`（`CATALOGID=1945/1956`、`_fund_child` 系列） | **只有当日快照**：`txtQueryDate`/`STAT_DATE`/`PAGESIZE` 等参数全被忽略（已穷举 1000–2600 CATALOGID 与 `{1700..1900}_fund_child`） | v1 不覆盖，留 §11 |
+
+金额换算用东财净值历史（`FundMNHisNetList`，已有 fetcher），同一交易日对齐；净值缺失的那一天该 ETF 跳过、不猜。
+沪市份额与净值都不含「用户持仓」，所以 `action=etfflow` 与 holdings/fundinfo 一样**免 user_id**（纯公开行情）。
+
+**覆盖的 7 个宽基族 / 14 只 ETF**（`quotes.mjs` 的 `BROAD_ETF_FAMILIES`，含跨市场 ETF）：
+
+上证50 `510050`；沪深300 `510300 510310 510330`；中证500 `510500 512500 510580`；
+中证1000 `512100`；科创50 `588000 588080`；中证A500 `563360 512050 560610`；双创50 `588400`。
+
+**接口 `action=etfflow&days=6`（GET，免 user_id，默认 6 个交易日，上限 20）**：
+
+```jsonc
+{ "ok": true,
+  "as_of": "2026-10-21", "prev": "2026-10-20", "days": 6,
+  "total": { "flow": 64.68, "flow5": 810.58, "scale": 5540.10, "inflow_rt": 1.17,
+             "streak": 5, "streak_dir": "in", "inflow_count": 12, "outflow_count": 1, "count": 14 },
+  "families": [ { "key": "hs300", "label": "沪深300", "flow": 38.22, "flow5": 484.78,
+                  "scale": 2381.30, "day_pct": -0.92, "inflow_rt": 1.61,
+                  "items": [ { "code": "510300", "name": "300ETF", "flow": 33.41, "flow5": 233.21,
+                               "scale": 1264.01, "day_pct": -0.92, "nav": 4.1856,
+                               "delta_wan": 79830, "shares_wan": 3019908.77 } ] } ],
+  "history": [ { "date": "2026-10-21", "flow": 64.68 } ],   // 近 N 日逐日合计，画柱状图
+  "meta": { "source": "上交所官方 ETF 份额 × 东财净值", "unit": "亿元",
+            "covered": "沪深300 / 中证500 / 中证1000 / 上证50 / 科创50 / 中证A500 / 双创50",
+            "uncovered": "纯深市宽基（创业板 159915、深证100 159901 等）暂未覆盖：深交所无公开历史份额接口",
+            "cache_ttl_min": 20 } }
+```
+
+金额一律**亿元、两位小数**（沿用 §6.9 的「钱精确到分」）；`inflow_rt` = 净申赎 / 当日规模（%），
+把「大 ETF 动 1 亿」与「小 ETF 动 1 亿」拉平到可比口径；`streak` = 截至 `as_of` 的连续同向天数
+（`streak_dir` in/out，断档即归零）。
+
+**缓存策略（必须，否则单次请求打 6 次交易所接口）**：
+
+| key | 内容 | TTL |
+| --- | --- | --- |
+| `etfflow:shares:{date}` | 该交易日 14 只宽基的份额（只存用到的码，不存 924 行全表） | 既往日 **30 天**（份额不会再变）；当日 20 分钟（未公布/晚间更新） |
+| `etfflow:nav:{code}` | 单只 ETF 近 40 条净值映射 | 6 小时 |
+| `etfflow:v1:{days}` | 组装好的整个响应 | 20 分钟 |
+
+`as_of` 不写死：从今天往前按 `isTradingDayOf` 找最近一个「份额已公布」的交易日（收盘后当晚或次日公布），
+所以周末/节假日/尚未公布时自动回落到上一交易日，前端标题直接显示 `as_of`。份额按 3 个日期一批并发，
+上游偶发超时**重试 3 次**（失败不写缓存，下次重取）；净值单只失败只影响该 ETF，不整体 503。
+冷启动实测 **1.8 秒**（7 个交易日 × 1.4s 分批 + 14 只净值并发），二次命中缓存 **1ms**。
+
+**前端（`frontend/src/views/Market.tsx`，新 Tab「市场」，排在「总览」之后）**：
+
+- 头部大数字 = 当日合计净申赎（红涨绿跌，沿用 `.up/.down`）+ 「近5日累计 / 宽基总规模 / 当日流入率」三宫格
+  + 状态胶囊「连续 N 个交易日净流入」「流入 12 只 · 流出 1 只」；
+- 近 N 日柱状图（recharts `BarChart` + 按正负给 `Cell` 填色，`isAnimationActive={false}`：无头截图/低端机下动画帧被
+  饿死时柱子会停在高度 0，这是实测踩到的坑）；
+- 分族列表：默认收起显示族净申赎/规模/近5日/流入率/当日涨跌，点开展开该族 ETF 明细（代码/名称/净值/份额变化/规模）；
+- 底部口径脚注：算法、覆盖范围、**深市未覆盖**、更新时间与缓存时长——宁可说清楚缺哪块，也不假装全市场；
+- 首次进入显示骨架屏（「正在拉取上交所份额与净值（首次约 2 秒）」），失败给「重试」而不是空白。
+
+**验证**：`frontend/scripts/m11-etfflow-e2e.mjs` **21 条断言**全绿（对 :8011 memory 服务跑，与 m5/m6/m10 同风格）——
+接口免 user_id 可用；`as_of/prev` 交易日序列；7 族齐全；14 只 ETF；**每只 ETF 自校验 `净申赎 = 份额变化 × 净值`**；
+合计=Σ各族=Σ明细=历史最后一点；流入/流出家数与明细一致；流入率公式；连续天数与历史同向计数一致；
+元信息含「深市未覆盖」；`days` 参数 clamp（3→20）；二次调用命中缓存 <300ms。
+另用 512px 无头 Chrome 实测页面：6 个 Tab 齐全、柱状图 10 根、点开 510300/510310/510330 明细正常。
+既有回归全绿：m5 22 / m6-今日 83 / m6-trade 74 / m10 58 / 4 个 smoke（含日历），合计 237+21 条。
+
+**顺带修掉的测试坑**：`m5-e2e` 的两条定投断言（「each dca trade fee ~4.98」「dca idempotent on GET」）
+在 **15:00 收盘后**跑必红——因为当日扣款按 T+1 变成待确认行（`source=navwait, dca:true`），
+`billed` 计数含它而 `trades` 里不叫 dca。改成「dca 行 + 定投待确认行 = billed」，并在注释写明原因；
+实测该断言在收盘后 22/22 通过（该问题与本功能无关，属既有测试的钟点敏感性）。
+
+**不在本节范围**：深市宽基历史份额（需自建每日快照，从上线次日起才有数据，见 §11-13）；
+把指标接进规则引擎（如「宽基连续大额流出 → 提示加仓」需要先定阈值与回测，留 §12.2）；
+单只行业/主题 ETF 资金流（口径同上，只是扩码表）；ETF 二级市场成交额/换手率（那是另一类指标）。
+
 ---
 
 ## 7. 存储层（mysql-supabase.mjs）
@@ -682,6 +779,8 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 
 | Tab | id | 内容 |
 | --- | --- | --- |
+| 总览 | `dash` | 总资产/今日盈亏/累计浮动盈亏 + 资产配置饼图 + 建议卡片 + 持仓卡片（点击进持仓抽屉：K 线、盘中估算、定投、交易记录） |
+| 市场（M11） | `market` | **全市场指标**（与个人持仓无关）：宽基 ETF 当日净申赎大数字 + 近5日累计/总规模/流入率 + 连续净流入天数 + 近 N 日柱状图 + 7 个宽基族明细（点开逐只 ETF 的净值/份额变化/规模）+ 口径与覆盖范围脚注（§6.14） |
 | 今日 | `today` | M6 今日收益：总览（金额/百分比）→ 四资产分组小计（实时/确认/估算分列）→ 行卡片（状态徽章 估算/待更新/无数据、当日金额、累计盈亏、持有天数、关联建议抽屉、QDII 提示、银行金渠道） |
 | 持仓 | `positions` | 持仓列表（现价来源 realtime/snapshot、当日涨跌、市值、累计盈亏、持有天数、**持有<7 天基金红色 fee_warning**）、总额/当日盈亏（当日盈亏=Σ(价−昨收)×量，仅交易所+黄金实时贡献）、建议卡片（紧急/建议/知悉 三级）、添加持仓（代码搜索、资产类型、成本/日期）、交易录入（含申购/赎回费展示：「赎回费 ¥x 到账约 ¥y」「申购费约 ¥z」） |
 | 建议记录 | `history` | 建议历史（倒序，≤200）+ 规则名映射 |
@@ -767,6 +866,7 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 | 10 | ~~**前端源码缺失**~~ **已解决（2026-10-12）** | 源码已入仓 `frontend/`（§8.4）；M6.1/M6.2/M6.4 前端接线已完成（§6.11） | 剩余项：`npm run build` 自动化（CI） |
 | 11 | **无测试/CI** | 只有 memory 模式手工冒烟；规则引擎是纯函数，很适合单测 | 对 rules.mjs/费用模型/FIFO/日期工具补 vitest 单测 |
 | 12 | **建议同日重建** | 当日多次 refresh 会删插覆盖（预期行为，但失败半途会短暂空窗） | 可改为 upsert by (user, code, rule_id, date) |
+| 13 | **深市宽基资金流未覆盖**（M11 新） | 资金流 v1 只覆盖沪市挂牌的 7 族 14 只 ETF（§6.14）。纯深市宽基（创业板 159915、深证100 159901、深市沪深300 159919 等）无公开历史份额接口，深交所报表只有当日快照 → 这些标的的申赎进不了指标 | 想补齐：每日收盘后把深市当日快照写进 run_state 自建序列（上线次日起才有数据，前端需标注「深市样本积累中」）；或改用付费源 |
 
 ---
 
@@ -805,6 +905,8 @@ POST refresh   ─→ fetchRealtimeByCodes(全码) → 快照写入(run_state幂
                  ─→ loadHistory+backfillIfNeeded → fetchKlineHistory/fetchFundNavHistory(sh000300)
                  ─→ evaluatePosition/evaluateAllocation (rules.mjs) → advices 删插
 add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
+GET etfflow    ─→ fetchSseEtfShareMap(STAT_DATE, run_state 缓存) + fetchFundNavHistory(逐只缓存)
+                 ─→ broadEtfFlow：Δ份额×净值 → 分族汇总/连续天数/逐日序列
 ```
 
 ## 附录 B：关键代码索引
@@ -818,6 +920,7 @@ add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
 | 建议重算 | `functions/handler.mjs` `regenerateAdvices()` |
 | 规则/阈值/费用模型 | `functions/rules.mjs`（DEFAULT_THRESHOLDS / feeConfig / buildBuyLots / sellFeeEstimate） |
 | 行情源 | `functions/quotes.mjs`（各 fetch* + normalizeCode/lookupSymbol） |
+| 宽基资金流（M11） | `functions/quotes.mjs` `BROAD_ETF_FAMILIES`/`fetchSseEtfShareMap()`；`functions/handler.mjs` `broadEtfFlow()`（§6.14） |
 | 查询兼容层 | `mysql-supabase.mjs` |
 | 建表/迁移 | `schema.sql` / `migrate-m4.sql` / `migrate-m5.sql` |
 
@@ -832,4 +935,5 @@ add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
 | 2026-10-12 · 前端源码入仓 | `frontend/` 收录 React+Vite 源码（修复 §8.4 缺口）；部署产物仍是仓库根 `dist/`；新增根 `.dockerignore` 排除 frontend |
 | 2026-10-12 · M6.1/M6.2/M6.4 前端接线 | §6.11：金额式申购切换、价格留空走自动净值（含 15:00 顺延勾选）、场内佣金输入框、`navwait` 待补单文案与徽标、删除流水后重取列表；纯前端 + `scripts/m6-trade-e2e.mjs`，无 DDL |
 | 2026-10-13 · 金额显示精确到分 | `fmtMoney`/`fmtY2`（原 `fmtY0` 取整到元）统一两位小数；流水/费用预估文案金额显式两位；净值/价格/份额精度不变（行业口径 4 位/3 位）；纯前端，无 DDL |
+| 2026-10-22 · M11 宽基资金流 | §6.14：新 Tab「市场」+ `action=etfflow`，口径= ETF 总份额变化 × 净值（上交所官方历史份额，7 族 14 只）；三级 run_state 缓存；`frontend/scripts/m11-etfflow-e2e.mjs` 21 条断言；顺带修 m5-e2e 两条钟点敏感断言（收盘后误红）；无 DDL |
 | 2026-10 | 从 shuaishuaiBook 剥离为独立仓库；Supabase → MySQL 存储层 |

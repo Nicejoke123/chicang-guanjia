@@ -161,6 +161,51 @@ export interface FundInfoResp {
 
 export interface LookupHit { code: string; pureCode: string; name: string; kind: string }
 
+// 全市场宽基 ETF 资金流（M11，design 6.14）：金额单位一律亿元
+export interface EtfFlowItem {
+  code: string;
+  name: string;
+  flow: number | null;
+  flow5: number;
+  scale: number | null;
+  day_pct: number | null;
+  nav: number | null;
+  delta_wan: number | null;
+  shares_wan: number | null;
+}
+export interface EtfFlowFamily {
+  key: string;
+  label: string;
+  flow: number | null;
+  flow5: number;
+  scale: number;
+  day_pct: number | null;
+  inflow_rt: number | null;
+  items: EtfFlowItem[];
+}
+export interface EtfFlowTotal {
+  flow: number;
+  flow5: number;
+  scale: number;
+  inflow_rt: number | null;
+  streak: number;
+  streak_dir: "in" | "out" | "flat";
+  inflow_count: number;
+  outflow_count: number;
+  count: number;
+}
+export interface EtfFlowData {
+  ok: boolean;
+  as_of: string;
+  prev: string | null;
+  days: number;
+  total: EtfFlowTotal;
+  families: EtfFlowFamily[];
+  history: { date: string; flow: number }[];
+  meta: { source: string; unit: string; covered: string; uncovered: string; cache_ttl_min: number };
+  updated_at: string;
+}
+
 export interface SettingsData {
   targetAllocation?: Record<string, number>;
   targetGoldPct?: number;
