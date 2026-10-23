@@ -22,6 +22,34 @@ const { status, body: d } = await flow({ days: "6" });
 ok(status === 200 && d.ok === true, "接口可用（免 user_id）", `status=${status} error=${d.error}`);
 if (!d.ok) { console.log(`\nRESULT: ${pass} passed, ${fail} failed`); process.exit(1); }
 
+// ---- 新鲜度：as_of 必须等于「上游最新已公布」的交易日 ----
+// 直接问上交所报表（非交易日 / 尚未公布 → 0 行），防止「当天没公布被缓存成空、跨日后当成没数据」
+// 把 as_of 永久钉在再前一天（2026-10-23 实测踩过这个坑，见 DESIGN.md §6.14「跨日陷阱」）。
+const shift = (dateStr, n) => {
+  const t = new Date(`${dateStr}T00:00:00Z`).getTime() + n * 86400000;
+  return new Date(t).toISOString().slice(0, 10);
+};
+async function sseRowCount(date) {
+  const u = new URL("http://query.sse.com.cn/commonQuery.do");
+  for (const [k, v] of Object.entries({
+    sqlId: "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L", isPagination: "true",
+    "pageHelp.pageSize": "10", "pageHelp.pageNo": "1", "pageHelp.beginPage": "1",
+    "pageHelp.cacheSize": "1", "pageHelp.endPage": "1", STAT_DATE: date,
+  })) u.searchParams.set(k, v);
+  const r = await fetch(u, { headers: { Referer: "https://www.sse.com.cn/" } });
+  const j = await r.json().catch(() => null);
+  return (j?.result ?? []).length;
+}
+{
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  let newest = null;
+  for (let i = 0; i <= 16 && !newest; i++) {
+    const day = shift(today, -i);
+    if (await sseRowCount(day) > 0) newest = day;
+  }
+  ok(newest != null && d.as_of === newest, "as_of = 上游最新已公布交易日（新鲜度）", `接口=${d.as_of} 上游=${newest}`);
+}
+
 // ---- 结构 ----
 ok(/^\d{4}-\d{2}-\d{2}$/.test(d.as_of ?? ""), "as_of 是日期", d.as_of);
 ok(d.prev && d.prev < d.as_of, "prev 早于 as_of（交易日序列连续）", `${d.prev} → ${d.as_of}`);

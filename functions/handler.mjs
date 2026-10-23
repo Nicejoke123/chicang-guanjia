@@ -703,8 +703,12 @@ async function sseBroadShares(supabase, date) {
   const key = `etfflow:shares:${date}`;
   const cached = await getRunState(supabase, key);
   const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
-  // 既往交易日份额不再变化；当日可能未公布（空）或晚间更新，用短 TTL 重试
-  const ttl = date < cnParts().today ? ETFFLOW_HIST_TTL_MS : ETFFLOW_TTL_MS;
+  // 既往交易日份额不再变化；当日可能未公布（空）或晚间更新，用短 TTL 重试。
+  // 注意：空结果必须只按短 TTL 缓存——「今天还没公布」的日期跨天后会被当成「历史日」，
+  // 若沿用 30 天 TTL 就会把那一天永久当作「没有数据」，as_of 会永远停在再前一天
+  // （2026-10-23 实测：10-22 的份额当晚未公布被缓存为空，次日仍是空，指标显示 10-21）。
+  const empty = !cached?.rows || Object.keys(cached.rows).length === 0;
+  const ttl = empty ? ETFFLOW_TTL_MS : date < cnParts().today ? ETFFLOW_HIST_TTL_MS : ETFFLOW_TTL_MS;
   if (cached && age < ttl) return cached.rows ?? {};
   // 交易所接口偶发超时/限流：重试两次再放弃（失败不写缓存，下次仍会重取）
   let map = null;
@@ -732,7 +736,8 @@ async function etfNavMap(supabase, code) {
   const rows = await fetchFundNavHistory(code, 40);
   const nav = {};
   for (const r of rows) nav[r.date] = r.nav;
-  await setRunState(supabase, key, { at: new Date().toISOString(), nav });
+  // 空结果不缓存：上游偶发失败时不要把它钉住 6 小时，否则该 ETF 当天会整日缺数据
+  if (Object.keys(nav).length) await setRunState(supabase, key, { at: new Date().toISOString(), nav });
   return nav;
 }
 
