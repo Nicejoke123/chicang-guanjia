@@ -35,6 +35,7 @@
 | M9（2026-10-12） | 场外基金「3 点前 / 3 点后」分档 + 「哪天能看到收益」露出（§6.12） | 无 DDL |
 | M10（2026-10-12） | 定投扣款到期即进交易流水，净值未到先记待确认行、公布后自动折算（§6.13） | 无 DDL（trades 复用 `navwait` 源） |
 | M11（2026-10-22） | 全市场宽基资金流指标：新 Tab「市场」，沪市 7 族 14 只宽基 ETF 净申赎（§6.14） | 无 DDL；run_state 增 `etfflow:*`（份额/净值/汇总三级缓存） |
+| M12（2026-10-28） | 交易系统：新 Tab「信号」，持仓股票/场内ETF+自选的多策略买卖点（趋势突破/超跌反弹/量价异动）+ 每策略历史回测胜率 + 页面内 15 秒轮询实时监测（§6.15） | 无 DDL；run_state 增 `sig:kline:{code}` / `sig:bt:{code}` / `sig:v1:{userId}`（触发记录）；signals.mjs 新模块 |
 
 ### 1.3 技术栈
 
@@ -278,6 +279,8 @@ snapshots（按 code 全局共享，跨用户）
 | `settings` | `user_id` | `settings.data` | |
 | `advice_history` | `user_id` | 建议历史 ≤200 条（倒序） | |
 | `etfflow`（M11） | `days`≤20（默认 6） | 宽基族净申赎/规模/流入率/族内 ETF 明细 + 近 N 日逐日序列 + 连续天数 | **公开市场指标，免 user_id**；上交所份额 × 东财净值，三级缓存（§6.14） |
+| `signals`（M12） | `user_id` | `market`（时段）+ `items[]`（现价/涨跌/量比/三策略状态/理由/指标/stance）+ `banner`（未读触发） | 持仓 stock/etf ∪ 自选 ≤30 只；触发按 `code+策略+方向+交易日` 去重落 `sig:v1:{userId}`（§6.15） |
+| `backtest`（M12） | `code`（须带 sh/sz/bj 前缀） | 近 300 根日线上三策略回测：笔数/胜率/均收益/均持有/最大回撤 + 同期买入持有基准 | **免 user_id**；结果缓存半天（`sig:bt:{code}`） |
 
 ### 5.3 POST 接口
 
@@ -293,11 +296,12 @@ snapshots（按 code 全局共享，跨用户）
 | `update_dca` | `id` | 可改 amount/freq 字段/status/start_date（允许未来 30 天）；恢复 active 立即试扣 |
 | `delete_dca` | `id` | 计划删除后**已生成流水保留**（改历史请删流水） |
 | `delete_trade` | `id` | 删流水 → **重放剩余流水重算** quantity/cost 并返回 |
-| `set_settings` | `data` | 白名单 sanitize 后整存（§5.4） |
+| `set_settings` | `data` | 白名单 sanitize 后整存（§5.4，M12 起含 `watchlist` ≤20 只场内代码） |
+| `ack_signal`（M12） | `id`（省略=全部） | 触发记录标记已读，提示条不再展示；返回 `acked` 条数 |
 
 ### 5.4 输入净化（sanitize）
 
-- `sanitizeSettings(data)`：只保留 `targetAllocation`（四资产类型，有限数）、`targetGoldPct`、`global`（规则 map）、`fee`（费率）。
+- `sanitizeSettings(data)`：只保留 `targetAllocation`（四资产类型，有限数）、`targetGoldPct`、`global`（规则 map）、`fee`（费率）、`watchlist`（M12：≤20 条 `{code: /^(sh\|sz\|bj)\d{6}$/，name ≤24 字}`）。
 - `sanitizeRuleMap`：键白名单 `^(G|S|F|E|GD)\d$|^G\d+$`，≤10 条；值只保留有限数字与 `ladder`（≤6 个数）；`FEE` 键单独走费率净化。
 - `sanitizeFeeCfg`：`subscribePct` ∈ [0,2]；`tiers` ≤6 档，每档 `{maxDays: int>0|null, pct ∈ [0,5]}`。
 - 前端另校验目标配置占比合计 = 100%（未设置类别须全部留空）。
@@ -763,6 +767,48 @@ snapshots（按 code 全局共享，跨用户）
 
 ---
 
+### 6.15 交易系统·买卖点与回测（M12，2026-10-28 用户提出「把股票那块做成自己的交易系统，实时监测买卖点」）
+
+**定位**：在既有「持仓 + 规则引擎」之上加一层**多策略买卖点监测**——只做信号、不做自动下单（无券商接口，
+资金自动化风险也高于收益）；监测范围 = 持仓中的股票与场内 ETF ∪ 设置里的自选股（≤30 只）。
+
+**三种策略**（`functions/signals.mjs` 纯函数，实时判定与回测共用同一份 `SIGNAL_CONFIG`，杜绝「回测一套实盘一套」）：
+
+| 策略 | 买入 | 卖出 | 备注 |
+| --- | --- | --- | --- |
+| 趋势突破 | 现价突破近 20 日最高 **且** MA20>MA60（RSI14<78 防追高） | 跌破 MA20 且 MA5 已在其下方 | 「临近」=距 20 日高点 ≤2% |
+| 超跌反弹 | RSI14≤32 **且** 现价在 MA20 下方；或偏离 MA20 ≤−12%（极端超跌） | 近 10 日出现过超卖点 **且回到 MA20 上方**，或 RSI14≥60 | 不用固定跌幅门槛——大盘股 −8% 一年难出现、科创一抓一把，RSI 天然按自身波动归一化（2026-10-27 实测 6 只标的分布后定稿） |
+| 量价异动 | 量比≥1.6 且现价站上近 10 日高点 | 量比≥1.6 且跌破 MA5 | 量比优先用腾讯实时「量比」字段（已按已交易时间加权） |
+
+**盘中口径**：`qt.gtimg.cn` 实时行情给现价/量比/换手/均价(VWAP)/涨跌停；开盘时段（9:30–11:30 / 13:00–15:00，
+节假日由日历排除）用现价**覆盖最后一根日线**并标 `intraday:true`（前端显示「盘中价」），收盘后一律回到收盘价口径，
+避免盘后信号反复横跳。日线 300 根缓存 20 分钟（`sig:kline:{code}`），触发记录按 `code+策略+方向+交易日` 去重落
+`sig:v1:{userId}`（保留 120 条），同一天同一信号只提示一次；`POST ack_signal` 一键已读。
+
+**回测**（`backtestAll`）：同一套条件在近 300 根日线上逐日撮合——触发日收盘买入，出现卖出信号或满 20 个交易日
+收盘离场，计双边 0.08% 成本，同一时间只持一笔。输出笔数/胜率/均收益/均持有/最大回撤/最佳最差 + **同期买入持有基准**
+（策略好不好要跟「拿着不动」比）。结果缓存半天。无未来函数（单测：截掉尾部重算，历史信号逐字节一致）。
+
+**前端**（`frontend/src/views/Signals.tsx`，新 Tab「信号」）：开盘时段每 15 秒轮询（页面切后台暂停、回前台立即刷），
+收盘/休市停轮询并说明；顶部提示条列出未确认触发（时间+方向+策略+标的+价格），可全部已读；信号卡按
+「卖点 > 买点 > 临近 > 观望」排序，展示现价/涨跌/量比/换手/均价 + 三策略徽标 + 触发理由（直接引用判定数值）+
+MA5/MA20/MA60/20日高/RSI14/偏离度指标行；每卡可展开**回测面板**（含基准对照与口径说明）；
+持仓标的可「按信号记买入 / 记卖出」（预填现价与今日，走既有 `add_trade`，佣金按持仓设置自动预估），
+自选股给「去持仓添加」。设置页新增「自选股」多行编辑（每行 `代码 可选名称`，6 开头=沪、0/3=深、4/8=北交，≤20 只）。
+
+**验证**：`frontend/scripts/m12-signals-e2e.mjs` **34 条断言**全绿——自选股设置往返、监测范围（基金/黄金被排除）、
+market 时段结构、三策略元信息、每策略理由可读、关键指标齐备、stance 结构、触发去重（二拉零新增）、
+一键已读闭环、回测结构（胜率∈[0,100]、基准为数字、回撤≤0）、回测缓存 <300ms、无效代码 400、
+按信号 `add_trade` 落库并清理。另有引擎纯函数冒烟 `.diag/smoke-signals.mjs` **24 条**（构造行情验证三策略触发、
+盘中覆盖、边界拒绝、无未来函数）。既有回归全绿：m5 22 / m6-今日 81 / m6-trade 74 / m10 58 / m11 22 /
+5 个 smoke（含日历），合计 **257+34+24 条**。
+另用 512px 无头 Chrome 实测页面：7 个 Tab 齐全、信号卡渲染、回测面板展开正常（截图存档 §6.15 附注）。
+
+**不在本节范围**：自动下单与券商接口；微信/推送提醒（云托管无常驻进程，需外部服务配合，见 §12）；
+分钟级 K 线（mkline 接口被墙，用分时+实时均价替代）；基本面/资金流向因子；期权可转债。
+
+---
+
 ## 7. 存储层（mysql-supabase.mjs）
 
 - 仅实现 handler 用到的链式子集：`from().select/insert/update/delete + eq/in/order/limit/single/maybeSingle`，thenable 返回 `{data, error}`（supabase-js 语义）。
@@ -788,10 +834,11 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 | --- | --- | --- |
 | 总览 | `dash` | 总资产/今日盈亏/累计浮动盈亏 + 资产配置饼图 + 建议卡片 + 持仓卡片（点击进持仓抽屉：K 线、盘中估算、定投、交易记录） |
 | 市场（M11） | `market` | **全市场指标**（与个人持仓无关）：宽基 ETF 当日净申赎大数字 + 近5日累计/总规模/流入率 + 连续净流入天数 + 近 N 日柱状图 + 7 个宽基族明细（点开逐只 ETF 的净值/份额变化/规模）+ 口径与覆盖范围脚注（§6.14） |
+| 信号（M12） | `signals` | **交易系统**：未读触发提示条（可一键已读）+ 监测状态（时段/数量/自动刷新节奏）+ 信号卡列表（卖点>买点>临近>观望，三策略徽标 + 触发理由 + 指标行 + 回测面板 + 按信号记交易）（§6.15） |
 | 今日 | `today` | M6 今日收益：总览（金额/百分比）→ 四资产分组小计（实时/确认/估算分列）→ 行卡片（状态徽章 估算/待更新/无数据、当日金额、累计盈亏、持有天数、关联建议抽屉、QDII 提示、银行金渠道） |
 | 持仓 | `positions` | 持仓列表（现价来源 realtime/snapshot、当日涨跌、市值、累计盈亏、持有天数、**持有<7 天基金红色 fee_warning**）、总额/当日盈亏（当日盈亏=Σ(价−昨收)×量，仅交易所+黄金实时贡献）、建议卡片（紧急/建议/知悉 三级）、添加持仓（代码搜索、资产类型、成本/日期）、交易录入（含申购/赎回费展示：「赎回费 ¥x 到账约 ¥y」「申购费约 ¥z」） |
 | 建议记录 | `history` | 建议历史（倒序，≤200）+ 规则名映射 |
-| 设置 | `settings` | 目标配置（四资产占比，合计须=100%）、目标黄金占比、全局规则阈值覆盖（按规则 ID 表单，含 ladder 编辑）、**费率覆盖 FEE**（申购费率 % + 赎回分档）、持仓级覆盖与积存金报价渠道选择（保存即重算，「设置已保存并重算报价渠道即时生效」） |
+| 设置 | `settings` | 目标配置（四资产占比，合计须=100%）、目标黄金占比、全局规则阈值覆盖（按规则 ID 表单，含 ladder 编辑）、**费率覆盖 FEE**（申购费率 % + 赎回分档）、持仓级覆盖与积存金报价渠道选择、**自选股**（M12，≤20 只，买卖点监测范围）（保存即重算，「设置已保存并重算报价渠道即时生效」） |
 
 ### 8.3 规则名映射（前端展示）
 
@@ -874,6 +921,7 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 | 11 | **无测试/CI** | 只有 memory 模式手工冒烟；规则引擎是纯函数，很适合单测 | 对 rules.mjs/费用模型/FIFO/日期工具补 vitest 单测 |
 | 12 | **建议同日重建** | 当日多次 refresh 会删插覆盖（预期行为，但失败半途会短暂空窗） | 可改为 upsert by (user, code, rule_id, date) |
 | 13 | **深市宽基资金流未覆盖**（M11 新） | 资金流 v1 只覆盖沪市挂牌的 7 族 14 只 ETF（§6.14）。纯深市宽基（创业板 159915、深证100 159901、深市沪深300 159919 等）无公开历史份额接口，深交所报表只有当日快照 → 这些标的的申赎进不了指标 | 想补齐：每日收盘后把深市当日快照写进 run_state 自建序列（上线次日起才有数据，前端需标注「深市样本积累中」）；或改用付费源 |
+| 14 | **买卖点信号为纯技术面且样本有限**（M12 新） | 三策略只用日线 K 线与实时量比，回测窗口约 300 个交易日、单标的成交 0–5 笔，统计意义有限；盘中信号用现价覆盖、未收盘可能反复；不构成投资建议，更不自动下单 | 想增强：接入分钟级数据与资金流向因子、扩大回测窗口（拉 500+ 根）、按策略做参数寻优；推送提醒需外部服务（§12.2-8） |
 
 ---
 
@@ -888,6 +936,7 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 
 ### 12.2 中期（一致性/可用性）
 6. **关键写路径事务化**：扣费、删流水重算、建议重建包进 `BEGIN/COMMIT`（mysql-supabase 层加 `withTransaction`）；
+7. **买卖点信号推送**（M12 后续）：云托管定时触发器在盘中整点/收盘调 `action=signals`，新增触发走企业微信机器人/Server酱 webhook；需要外部 key 配置；
 7. **原子幂等**：run_state 占位改 `INSERT … ON DUPLICATE KEY UPDATE`，根除双扣窗口（§11-3）；
 8. ~~**交易日历**~~ 已完成（M6.3，静态休市日表 + 指数日线反推核对；每年 11 月补次年）；
 9. **基金净值批量化**：dashboard 的基金实时改批量/缓存（分钟级内存缓存 + run_state 兜底），压低 P95；
@@ -914,6 +963,11 @@ POST refresh   ─→ fetchRealtimeByCodes(全码) → 快照写入(run_state幂
 add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
 GET etfflow    ─→ fetchSseEtfShareMap(STAT_DATE, run_state 缓存) + fetchFundNavHistory(逐只缓存)
                  ─→ broadEtfFlow：Δ份额×净值 → 分族汇总/连续天数/逐日序列
+GET signals    ─→ signalTargets(positions ∪ settings.watchlist) → fetchRealtimeByCodes
+                 ─→ cachedKline(300根, run_state 20min) → evaluateCode(signals.mjs 三策略)
+                 ─→ 触发去重落 sig:v1:{userId} → banner
+GET backtest   ─→ fetchKlineHistory(300根) → backtestAll(signals.mjs) → sig:bt:{code} 缓存半天
+POST ack_signal ─→ sig:v1:{userId} 标已读
 ```
 
 ## 附录 B：关键代码索引
@@ -928,6 +982,7 @@ GET etfflow    ─→ fetchSseEtfShareMap(STAT_DATE, run_state 缓存) + fetchFu
 | 规则/阈值/费用模型 | `functions/rules.mjs`（DEFAULT_THRESHOLDS / feeConfig / buildBuyLots / sellFeeEstimate） |
 | 行情源 | `functions/quotes.mjs`（各 fetch* + normalizeCode/lookupSymbol） |
 | 宽基资金流（M11） | `functions/quotes.mjs` `BROAD_ETF_FAMILIES`/`fetchSseEtfShareMap()`；`functions/handler.mjs` `broadEtfFlow()`（§6.14） |
+| 买卖点引擎与回测（M12） | `functions/signals.mjs`（STRATEGIES/SIGNAL_CONFIG/evaluateCode/backtestAll，纯函数）；`functions/handler.mjs` `computeSignals()/codeBacktest()/marketState()`（§6.15） |
 | 查询兼容层 | `mysql-supabase.mjs` |
 | 建表/迁移 | `schema.sql` / `migrate-m4.sql` / `migrate-m5.sql` |
 
@@ -943,4 +998,5 @@ GET etfflow    ─→ fetchSseEtfShareMap(STAT_DATE, run_state 缓存) + fetchFu
 | 2026-10-12 · M6.1/M6.2/M6.4 前端接线 | §6.11：金额式申购切换、价格留空走自动净值（含 15:00 顺延勾选）、场内佣金输入框、`navwait` 待补单文案与徽标、删除流水后重取列表；纯前端 + `scripts/m6-trade-e2e.mjs`，无 DDL |
 | 2026-10-13 · 金额显示精确到分 | `fmtMoney`/`fmtY2`（原 `fmtY0` 取整到元）统一两位小数；流水/费用预估文案金额显式两位；净值/价格/份额精度不变（行业口径 4 位/3 位）；纯前端，无 DDL |
 | 2026-10-22 · M11 宽基资金流 | §6.14：新 Tab「市场」+ `action=etfflow`，口径= ETF 总份额变化 × 净值（上交所官方历史份额，7 族 14 只）；三级 run_state 缓存；`frontend/scripts/m11-etfflow-e2e.mjs` 22 条断言；修「空结果跨日被当历史缓存」导致 as_of 卡在再前一天的缺陷；顺带修 m5-e2e 两条钟点敏感断言（收盘后误红）；无 DDL |
+| 2026-10-28 · M12 交易系统 | §6.15：新 Tab「信号」+ `action=signals/backtest` + `POST ack_signal`；functions/signals.mjs 三策略买卖点（趋势突破/超跌反弹/量价异动，盘中现价覆盖口径）+ 同条件历史回测（含买入持有基准）；触发按交易日去重落 run_state；设置页自选股；`frontend/scripts/m12-signals-e2e.mjs` 34 条断言 + 引擎冒烟 24 条；无 DDL |
 | 2026-10 | 从 shuaishuaiBook 剥离为独立仓库；Supabase → MySQL 存储层 |

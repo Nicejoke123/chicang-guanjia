@@ -24,6 +24,8 @@ const MESSAGES: Readonly<Record<string, string>> = {
   fundinfo_unavailable: "基金档案服务暂时不可用，请稍后重试",
   holdings_unavailable: "持仓明细服务暂时不可用，请稍后重试",
   etfflow_unavailable: "宽基资金流数据暂时取不到（交易所接口偶发超时），请稍后重试",
+  signals_unavailable: "买卖点数据暂时取不到（行情接口偶发超时），请稍后重试",
+  backtest_unavailable: "回测数据暂时取不到（K 线接口偶发超时），请稍后重试",
   sell_exceeds_position: "卖出数量超过当前持仓",
   asset_type_locked: "仅支持股票↔ETF 互相改判（场外基金/黄金数据源不同，不能直接互转，请删除后重建）",
   invalid_name: "姓名需为 1-20 个字符",

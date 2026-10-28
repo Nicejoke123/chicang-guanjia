@@ -9,6 +9,7 @@ import {
   lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_BANKS,
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
+import { evaluateCode, backtestAll, STRATEGIES } from "./signals.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -896,6 +897,157 @@ export async function broadEtfFlow(supabase, days = 6) {
   return data;
 }
 
+// ---------- 交易系统·买卖点（M12，design 6.15） ----------
+const SIG_KLINE_TTL_MS = 20 * 60 * 1000; // 日线缓存：盘中最后一根由实时价覆盖，20 分钟足够
+const SIG_BT_TTL_MS = 12 * 3600 * 1000; // 回测缓存：半天生鲜
+const SIG_HIST_KEEP = 120; // 每用户保留的触发记录条数
+const SIG_MAX_CODES = 30;
+const SIG_CODE_RE = /^(sh|sz|bj)\d{6}$/;
+
+// 交易时段（A 股：9:30-11:30 / 13:00-15:00，节假日由日历排除）
+function marketState(now = new Date()) {
+  const p = cnParts(now);
+  if (!isTradingDayOf(p.today)) return { state: "closed", label: "休市", isOpen: false, date: p.today };
+  const m = p.minutes;
+  if (m < 9 * 60 + 15) return { state: "pre", label: "盘前", isOpen: false, date: p.today };
+  if (m < 9 * 60 + 30) return { state: "auction", label: "集合竞价", isOpen: false, date: p.today };
+  if (m < 11 * 60 + 30) return { state: "am", label: "上午盘", isOpen: true, date: p.today };
+  if (m < 13 * 60) return { state: "lunch", label: "午间休市", isOpen: false, date: p.today };
+  if (m < 15 * 60) return { state: "pm", label: "下午盘", isOpen: true, date: p.today };
+  return { state: "after", label: "已收盘", isOpen: false, date: p.today };
+}
+
+async function cachedKline(supabase, code, days = 300) {
+  const key = `sig:kline:${code}`;
+  const cached = await getRunState(supabase, key);
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (Array.isArray(cached?.bars) && cached.bars.length >= 62 && age < SIG_KLINE_TTL_MS) return cached.bars;
+  const bars = await fetchKlineHistory(code, days);
+  if (bars.length >= 62) await setRunState(supabase, key, { at: new Date().toISOString(), bars });
+  return bars;
+}
+
+// 监测范围 = 持仓里的股票/场内ETF ∪ 设置里的自选股（去重、上限 30）
+async function signalTargets(supabase, uid) {
+  const positions = await selectWhere(supabase, "positions", "id,code,name,asset_type", { user_id: uid });
+  const seen = new Map();
+  for (const p of positions) {
+    if (p.asset_type !== "stock" && p.asset_type !== "etf") continue;
+    if (!seen.has(p.code)) seen.set(p.code, { code: p.code, name: p.name, asset_type: p.asset_type, held: true, position_id: p.id });
+  }
+  const settingsRows = await selectWhere(supabase, "settings", "data", { user_id: uid });
+  const watch = Array.isArray(settingsRows[0]?.data?.watchlist) ? settingsRows[0].data.watchlist : [];
+  for (const w of watch) {
+    const code = String((typeof w === "object" && w ? w.code : w) ?? "").toLowerCase();
+    if (!SIG_CODE_RE.test(code) || seen.has(code)) continue;
+    seen.set(code, { code, name: String((typeof w === "object" && w ? w.name : "") ?? "") || code, asset_type: "watch", held: false });
+  }
+  return [...seen.values()].slice(0, SIG_MAX_CODES);
+}
+
+// 组装单用户的买卖点面板：现价/量比 → 覆盖最后一根日线 → 三策略判定 → 触发记录去重落库
+async function computeSignals(supabase, uid) {
+  const targets = await signalTargets(supabase, uid);
+  const codes = targets.map((t) => t.code);
+  const quotes = codes.length ? await fetchRealtimeByCodes(codes) : {};
+  const mk = marketState();
+  const tradeDate = cnParts().today;
+  const items = [];
+  for (const t of targets) {
+    const q = quotes[t.code] ?? null;
+    let bars = [];
+    try {
+      bars = await cachedKline(supabase, t.code);
+    } catch {
+      bars = [];
+    }
+    // 只有开盘时段才用现价覆盖（收盘后一律以收盘价口径，避免「盘后信号反复横跳」）
+    const quote = q && mk.isOpen && q.price > 0
+      ? { price: q.price, volume: q.volume, volumeRatio: q.volumeRatio, pct: q.pct, intraday: true }
+      : null;
+    const ev = bars.length >= 62
+      ? evaluateCode(bars, quote)
+      : { ok: false, error: "kline_too_short", items: [], stance: { side: null, level: "idle", strategies: [] } };
+    items.push({
+      code: t.code,
+      name: t.name,
+      asset_type: t.asset_type,
+      held: t.held,
+      position_id: t.position_id ?? null,
+      price: q?.price ?? ev.price ?? null,
+      prevClose: q?.prevClose ?? ev.prevClose ?? null,
+      pct: q?.pct ?? ev.pct ?? null,
+      quoteTime: q?.quoteTime ?? null,
+      volumeRatio: q?.volumeRatio ?? null,
+      turnover: q?.turnover ?? null,
+      vwap: q?.avgPrice ?? null,
+      limitUp: q?.limitUp ?? null,
+      limitDown: q?.limitDown ?? null,
+      intraday: Boolean(quote?.intraday),
+      lastDate: ev.lastDate ?? null,
+      ok: ev.ok === true,
+      stance: ev.stance ?? { side: null, level: "idle", strategies: [] },
+      strategies: ev.items ?? [],
+      metrics: ev.metrics ?? {},
+      error: ev.error ?? null,
+    });
+  }
+  // 触发记录：同一 code+策略+方向+交易日 只记一条；acked 后不再进提示条
+  const storeKey = `sig:v1:${uid}`;
+  const store = (await getRunState(supabase, storeKey)) ?? { history: [] };
+  store.history = Array.isArray(store.history) ? store.history : [];
+  const nowIso = new Date().toISOString();
+  const fresh = [];
+  for (const it of items) {
+    for (const st of it.strategies ?? []) {
+      if (st.level !== "triggered" || !st.side) continue;
+      const dup = store.history.some(
+        (h) => h.code === it.code && h.strategy === st.key && h.side === st.side && h.trade_date === tradeDate,
+      );
+      if (dup) continue;
+      const rec = {
+        id: crypto.randomUUID(), code: it.code, name: it.name, strategy: st.key, side: st.side,
+        price: it.price, at: nowIso, trade_date: tradeDate, acked: false, reasons: st.reasons.slice(0, 3),
+      };
+      store.history.unshift(rec);
+      fresh.push(rec);
+    }
+  }
+  if (fresh.length || store.history.length > SIG_HIST_KEEP) store.history = store.history.slice(0, SIG_HIST_KEEP);
+  if (fresh.length) await setRunState(supabase, storeKey, store);
+  const unacked = store.history.filter((h) => !h.acked);
+  return {
+    as_of: nowIso,
+    market: mk,
+    count: items.length,
+    items,
+    banner: { fresh_count: fresh.length, unacked_count: unacked.length, list: unacked.slice(0, 8) },
+    strategies: STRATEGIES.map(({ key, label, desc }) => ({ key, label, desc })),
+  };
+}
+
+// 单只标的回测（同一套策略条件在近 300 根日线上跑）
+async function codeBacktest(supabase, code, days = 300) {
+  const key = `sig:bt:${code}`;
+  const cached = await getRunState(supabase, key);
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (Array.isArray(cached?.strategies) && cached.strategies.length && age < SIG_BT_TTL_MS) {
+    return { ...cached, cached: true };
+  }
+  const bars = await fetchKlineHistory(code, days);
+  const bt = backtestAll(bars);
+  const payload = {
+    at: new Date().toISOString(),
+    bars: bars.length,
+    from: bt[0]?.from ?? null,
+    to: bt[0]?.to ?? null,
+    benchmarkPct: bt.find((b) => b.benchmarkPct != null)?.benchmarkPct ?? null,
+    strategies: bt,
+  };
+  await setRunState(supabase, key, payload);
+  return { ...payload, cached: false };
+}
+
 // ---------- main handler ----------
 export async function handleApp({ request, supabase }) {
   const url = new URL(request.url);
@@ -1006,8 +1158,29 @@ async function route(action, method, request, supabase, url) {
         return json({ ok: false, error: "etfflow_unavailable" }, 503);
       }
     }
+    if (action === "backtest") {
+      // 买卖点回测（M12）：公开行情推导、不含用户数据，免 user_id；结果缓存半天
+      const code = String(url.searchParams.get("code") ?? "").trim().toLowerCase();
+      if (!SIG_CODE_RE.test(code)) return json({ ok: false, error: "invalid_code" }, 400);
+      try {
+        const bt = await codeBacktest(supabase, code);
+        return json({ ok: true, code, ...bt });
+      } catch {
+        return json({ ok: false, error: "backtest_unavailable" }, 503);
+      }
+    }
     const uid = url.searchParams.get("user_id");
-    if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);    if (action === "dashboard") {
+    if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
+    if (action === "signals") {
+      // 买卖点面板（M12）：持仓股票/ETF + 自选股，触发记录按交易日去重落 run_state
+      try {
+        return json({ ok: true, ...(await computeSignals(supabase, uid)) });
+      } catch (e) {
+        console.error("signals_failed", e?.message ?? e);
+        return json({ ok: false, error: "signals_unavailable" }, 503);
+      }
+    }
+    if (action === "dashboard") {
       const parts0 = cnParts();
       try {
         await billDcaPlans(supabase, uid, parts0.today);
@@ -1312,6 +1485,23 @@ async function route(action, method, request, supabase, url) {
   const uid = body.user_id;
   if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
   const parts = cnParts();
+
+  if (action === "ack_signal") {
+    // 确认提示条里的触发记录（id 省略 = 全部已读）
+    const id = String(body.id ?? "").trim();
+    const storeKey = `sig:v1:${uid}`;
+    const store = (await getRunState(supabase, storeKey)) ?? { history: [] };
+    let acked = 0;
+    for (const h of Array.isArray(store.history) ? store.history : []) {
+      if (h.acked) continue;
+      if (!id || h.id === id) {
+        h.acked = true;
+        acked++;
+      }
+    }
+    await setRunState(supabase, storeKey, store);
+    return json({ ok: true, acked });
+  }
 
   if (action === "refresh") {
     const positions = await selectWhere(supabase, "positions", "code", { user_id: uid });
@@ -1843,5 +2033,16 @@ function sanitizeSettings(s) {
   if (typeof s.global === "object" && s.global) out.global = sanitizeRuleMap(s.global);
   const fee = sanitizeFeeCfg(s.fee);
   if (fee) out.fee = fee;
+  // M12 自选股（买卖点监测范围）：最多 20 个场内代码，形如 sh600519
+  if (Array.isArray(s.watchlist)) {
+    const wl = [];
+    for (const w of s.watchlist.slice(0, 20)) {
+      const code = String((typeof w === "object" && w ? w.code : w) ?? "").trim().toLowerCase();
+      if (!/^(sh|sz|bj)\d{6}$/.test(code)) continue;
+      const name = String((typeof w === "object" && w ? w.name : "") ?? "").trim().slice(0, 24);
+      wl.push({ code, name: name || code });
+    }
+    out.watchlist = wl;
+  }
   return out;
 }

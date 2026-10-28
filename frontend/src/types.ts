@@ -211,6 +211,7 @@ export interface SettingsData {
   targetGoldPct?: number;
   global?: Record<string, Record<string, number>>;
   fee?: Partial<FeeCfg>;
+  watchlist?: WatchlistEntry[];
 }
 
 // editable threshold fields per asset type
@@ -245,3 +246,100 @@ export const DEFAULT_THRESHOLDS: Record<string, Record<string, number>> = {
   F2: { takeProfitPct: 15 }, F3: { drawdownPct: 8 }, F1: { trancheAmount: 1000 }, F5: { underperfPP: 5 },
   GD1: { targetPct: 12 }, GD2: { aboveMaPct: 5 }, GD3: { belowMaPct: -5 }, GD4: { dayMovePct: 3 },
 };
+
+// ---------- M12 交易系统·买卖点 ----------
+export interface StrategyMeta { key: string; label: string; desc: string }
+
+export interface StrategyState {
+  key: string;
+  label: string;
+  side: "buy" | "sell" | null;
+  level: "triggered" | "near" | "idle";
+  reasons: string[];
+  metrics: Record<string, number | boolean | null>;
+}
+
+export interface SignalTrigger {
+  id: string;
+  code: string;
+  name: string;
+  strategy: string;
+  side: "buy" | "sell";
+  price: number | null;
+  at: string;
+  trade_date: string;
+  acked: boolean;
+  reasons: string[];
+}
+
+export interface SignalItem {
+  code: string;
+  name: string;
+  asset_type: "stock" | "etf" | "watch";
+  held: boolean;
+  position_id: string | null;
+  price: number | null;
+  prevClose: number | null;
+  pct: number | null;
+  quoteTime: string | null;
+  volumeRatio: number | null;
+  turnover: number | null;
+  vwap: number | null;
+  limitUp: number | null;
+  limitDown: number | null;
+  intraday: boolean;
+  lastDate: string | null;
+  ok: boolean;
+  stance: { side: "buy" | "sell" | null; level: "triggered" | "near" | "idle"; strategies: string[] };
+  strategies: StrategyState[];
+  metrics: Record<string, number | boolean | null>;
+  error: string | null;
+}
+
+export interface SignalsData {
+  ok?: boolean;
+  as_of: string;
+  market: { state: string; label: string; isOpen: boolean; date: string };
+  count: number;
+  items: SignalItem[];
+  banner: { fresh_count: number; unacked_count: number; list: SignalTrigger[] };
+  strategies: StrategyMeta[];
+}
+
+export interface BacktestStat {
+  key: string;
+  label: string;
+  error?: string;
+  bars?: number;
+  from?: string;
+  to?: string;
+  trades: number;
+  wins?: number;
+  losses?: number;
+  winRate: number | null;
+  avgRetPct: number | null;
+  avgWinPct?: number | null;
+  avgLossPct?: number | null;
+  bestPct?: number | null;
+  worstPct?: number | null;
+  avgHoldDays: number | null;
+  maxDrawdownPct: number | null;
+  benchmarkPct?: number | null;
+  open?: { entryDate: string; entry: number; lastDate: string; lastClose: number; retPct: number; holdDays: number } | null;
+  lastTrades?: { entryDate: string; exitDate: string; retPct: number; holdDays: number; reason: string }[];
+  config?: { warmup: number; holdMax: number; feePct: number };
+}
+
+export interface BacktestData {
+  ok?: boolean;
+  code: string;
+  at: string;
+  bars: number;
+  from: string | null;
+  to: string | null;
+  benchmarkPct: number | null;
+  strategies: BacktestStat[];
+  cached?: boolean;
+}
+
+export interface WatchlistEntry { code: string; name: string }

@@ -37,6 +37,15 @@ export async function fetchTencentRealtime(codes) {
       low: num(f[34] ?? f[42]),
       pct: num(f[32]),
       quoteTime: f[30],
+      // M12 买卖点引擎用到的「量价」字段（腾讯行情固定位，2026-10-27 实测核对）
+      volume: num(f[36]), // 成交量（手）
+      amount: num(f[37]), // 成交额（万元）
+      turnover: num(f[38]), // 换手率 %
+      amplitude: num(f[43]), // 振幅 %
+      limitUp: num(f[47]),
+      limitDown: num(f[48]),
+      volumeRatio: num(f[49]), // 量比（已按已交易时间加权）
+      avgPrice: num(f[51]), // 均价（当日 VWAP）
     };
   }
   return out;
@@ -103,6 +112,7 @@ export async function fetchGoldRealtime() {
 }
 
 // ---- Daily kline history for stocks / ETFs / index (Tencent ifzq) ----
+// 返回完整 OHLCV（M12 买卖点引擎需要 high/low/volume；老调用方只用 date/close，仍是兼容的）
 export async function fetchKlineHistory(code, days = 60) {
   const res = await get(
     `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},day,,,${days},qfq`,
@@ -110,11 +120,50 @@ export async function fetchKlineHistory(code, days = 60) {
   const json = await res.json();
   const node = json?.data?.[code];
   const rows = node?.qfqday ?? node?.day ?? [];
-  // row: [date, open, close, high, low, volume]
+  // row: [date, open, close, high, low, volume, ...]
   return rows
     .filter((r) => Array.isArray(r) && r.length >= 3)
-    .map((r) => ({ date: String(r[0]), close: num(r[2]) }))
+    .map((r) => ({
+      date: String(r[0]),
+      open: num(r[1]),
+      close: num(r[2]),
+      high: num(r[3]) ?? num(r[2]),
+      low: num(r[4]) ?? num(r[2]),
+      volume: num(r[5]),
+    }))
     .filter((r) => r.close != null);
+}
+
+// ---- Intraday minute series (Tencent) ----
+// 返回当日分时：{ date, points:[{t, price, cumVol, cumAmount}], last, vwap, open }
+// cumVol 单位=手、cumAmount 单位=元 → 均价线 VWAP = cumAmount / (cumVol*100)
+export async function fetchMinuteSeries(code) {
+  const res = await get(`https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${code}`, {
+    Referer: "https://gu.qq.com/",
+  });
+  const json = await res.json();
+  const node = json?.data?.[code]?.data;
+  const raw = node?.data ?? [];
+  const points = [];
+  for (const line of raw) {
+    const parts = String(line).split(" ");
+    if (parts.length < 3) continue;
+    const t = parts[0];
+    const price = num(parts[1]);
+    const cumVol = num(parts[2]);
+    const cumAmount = num(parts[3]);
+    if (price == null) continue;
+    points.push({ t, price, cumVol, cumAmount });
+  }
+  const last = points[points.length - 1] ?? null;
+  const vwap = last && last.cumVol ? last.cumAmount / (last.cumVol * 100) : null;
+  return {
+    date: String(node?.date ?? ""),
+    points,
+    last,
+    vwap: vwap != null ? Number(vwap.toFixed(4)) : null,
+    open: points[0]?.price ?? null,
+  };
 }
 
 // ---- OTC fund NAV history (Eastmoney mobile API) ----

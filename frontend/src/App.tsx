@@ -6,6 +6,7 @@ import type { DashboardData, UserInfo } from "./types";
 import Entry from "./views/Entry";
 import Dashboard from "./views/Dashboard";
 import Market from "./views/Market";
+import Signals from "./views/Signals";
 import Today from "./views/Today";
 import Positions from "./views/Positions";
 import History from "./views/History";
@@ -15,6 +16,7 @@ const USER_KEY = "cc_user";
 const TABS = [
   { id: "dash", label: "总览" },
   { id: "market", label: "市场" },
+  { id: "signals", label: "信号" },
   { id: "today", label: "今日" },
   { id: "positions", label: "持仓" },
   { id: "history", label: "建议记录" },
@@ -162,6 +164,9 @@ export default function App() {
             onManualRefresh={() => refreshAll()} />
         ) : tab === "market" ? (
           <Market />
+        ) : tab === "signals" ? (
+          <Signals userId={user.id} notify={notify} onChanged={onChanged}
+            onGotoPositions={() => { setTab("positions"); setAddSignal((n) => n + 1); }} />
         ) : tab === "today" ? (
           <Today userId={user.id} />
         ) : tab === "positions" ? (

@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { apiGet, apiPost, ApiError } from "../api";
 import { TYPE_LABELS } from "../shared";
 import { DEFAULT_FEE } from "../fees";
-import { DEFAULT_THRESHOLDS, THRESHOLD_FIELDS, type FeeTier, type SettingsData } from "../types";
+import { DEFAULT_THRESHOLDS, THRESHOLD_FIELDS, type FeeTier, type SettingsData, type WatchlistEntry } from "../types";
 
 const ALLOC_TYPES = ["stock", "etf", "fund", "gold"] as const;
 const TIER_KEYS: { maxDays: number | null; label: string }[] = [
@@ -26,6 +27,7 @@ export default function Settings({ userId, notify, onChanged }: {
   const [globalVals, setGlobalVals] = useState<Record<string, string>>({});
   const [feeSub, setFeeSub] = useState("");
   const [feeTiers, setFeeTiers] = useState<Record<string, string>>({});
+  const [watchText, setWatchText] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -47,6 +49,11 @@ export default function Settings({ userId, notify, onChanged }: {
         }
         setGlobalVals(g);
         setFeeSub(s.fee?.subscribePct != null ? String(s.fee.subscribePct) : "");
+        setWatchText(
+          (Array.isArray(s.watchlist) ? (s.watchlist as WatchlistEntry[]) : [])
+            .map((w) => `${w.code}${w.name && w.name !== w.code ? ` ${w.name}` : ""}`)
+            .join("\n"),
+        );
         const ft: Record<string, string> = {};
         for (const td of TIER_KEYS) {
           const t = s.fee?.tiers?.find((x: FeeTier) => x.maxDays === td.maxDays);
@@ -111,6 +118,19 @@ export default function Settings({ userId, notify, onChanged }: {
         });
       }
       if (fee.subscribePct != null || fee.tiers) data.fee = fee;
+      // M12 自选股：每行「代码 名称」（名称可省略，自动补前缀 sh/sz/bj）
+      const watchlist: WatchlistEntry[] = [];
+      for (const line of watchText.split("\n")) {
+        const t = line.trim();
+        if (!t) continue;
+        const m = /^(?:(sh|sz|bj))?(\d{6})(?:\s+(.*))?$/.exec(t.toLowerCase());
+        if (!m) throw new ApiError(`自选股代码格式不正确：${t}（应为 sh600519 或 600519 贵州茅台）`, "invalid");
+        const [, pre, digits, name] = m;
+        const prefix = pre ?? (digits.startsWith("6") ? "sh" : digits.startsWith("4") || digits.startsWith("8") ? "bj" : "sz");
+        watchlist.push({ code: `${prefix}${digits}`, name: (name ?? "").trim().slice(0, 24) });
+      }
+      if (watchlist.length > 20) throw new ApiError("自选股最多 20 只", "invalid");
+      data.watchlist = watchlist;
       await apiPost("set_settings", { user_id: userId, data });
       notify("设置已保存", "ok");
       onChanged({ refresh: true });
@@ -191,6 +211,17 @@ export default function Settings({ userId, notify, onChanged }: {
             </label>
           ))}
         </div>
+      </section>
+
+      <section>
+        <h2 className="mb-1 text-sm font-medium">自选股（M12 买卖点监测，最多 20 只）</h2>
+        <p className="mb-3 text-xs text-muted-foreground">
+          每行一个：代码（可省略 sh/sz/bj 前缀，6 开头=沪、0/3 开头=深、4/8 开头=北交）+ 可选名称。
+          持仓里的股票和场内 ETF 会自动纳入监测，这里加的是额外想盯的标的。
+        </p>
+        <Textarea rows={4} className="num font-mono text-xs" value={watchText}
+          onChange={(e) => setWatchText(e.target.value)}
+          placeholder={"sh600519 贵州茅台\n000001 平安银行\n510300"} />
       </section>
 
       <Button className="w-full" disabled={busy} onClick={save}>
