@@ -10,6 +10,7 @@ import {
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
 import { evaluateCode, backtestAll, STRATEGIES } from "./signals.mjs";
+import { marketRegime, sectorTrend, trendOf, gateAdvices, INDEX_UNIVERSE, SECTOR_UNIVERSE, GATE_CONFIG } from "./regime.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -591,7 +592,7 @@ async function regenerateAdvices(supabase, userId, realtime, { today, minutes })
   }).filter((e) => e.mv > 0);
   const totalValue = enriched.reduce((s, e) => s + e.mv, 0);
 
-  const out = [];
+  let out = [];
   for (const e of enriched) {
     const posTrades = tradesAll
       .filter((t) => t.position_id === e.p.id && !isNavwait(t)) // 待补净值单不进 FIFO/最后买入日
@@ -622,6 +623,25 @@ async function regenerateAdvices(supabase, userId, realtime, { today, minutes })
     { fundHasDca: dcaRows.length > 0 },
   ));
 
+  // M13 趋势市闸门：空头/偏弱市场里补仓类（F1/E1/G1）买入建议降级为观察 + 7 天冷却，
+  // 卖出建议不动——熊市该做的是控制回撤，而不是越跌越买。
+  let gate = null;
+  try {
+    const mkt = await marketSnapshot(supabase);
+    if (mkt?.regime?.gated) {
+      const recent = await selectWhere(supabase, "advices", "code,rule_id,action,advice_date", { user_id: userId });
+      const res = gateAdvices(out, mkt.regime, { today, recent });
+      out = res.advices;
+      gate = {
+        state: mkt.regime.state, label: mkt.regime.label, score: mkt.regime.score,
+        gated: res.gatedCount, dropped: res.droppedCount,
+      };
+      if (res.gatedCount || res.droppedCount) console.log("advice_gate", JSON.stringify(gate));
+    }
+  } catch (e) {
+    console.warn("advice_gate_skipped", e?.message ?? e);
+  }
+
   await deleteWhere(supabase, "advices", { user_id: userId, advice_date: today });
   for (const a of out) {
     await insertRow(supabase, "advices", {
@@ -632,7 +652,7 @@ async function regenerateAdvices(supabase, userId, realtime, { today, minutes })
     });
   }
   await setRunState(supabase, `advices:${userId}`, today);
-  return { advices: out, totalValue };
+  return { advices: out, totalValue, gate };
 }
 
 const lastSnapshotPrice = (history) => (history.length ? history[history.length - 1].close : null);
@@ -1016,9 +1036,14 @@ async function computeSignals(supabase, uid) {
   if (fresh.length || store.history.length > SIG_HIST_KEEP) store.history = store.history.slice(0, SIG_HIST_KEEP);
   if (fresh.length) await setRunState(supabase, storeKey, store);
   const unacked = store.history.filter((h) => !h.acked);
+  let regime = null;
+  try {
+    regime = (await marketSnapshot(supabase)).regime;
+  } catch { /* 市场状态取不到不影响信号本身 */ }
   return {
     as_of: nowIso,
     market: mk,
+    regime,
     count: items.length,
     items,
     banner: { fresh_count: fresh.length, unacked_count: unacked.length, list: unacked.slice(0, 8) },
@@ -1046,6 +1071,94 @@ async function codeBacktest(supabase, code, days = 300) {
   };
   await setRunState(supabase, key, payload);
   return { ...payload, cached: false };
+}
+
+
+// ---------- M13 市场状态（趋势市闸门）+ 板块趋势/拐点 ----------
+const MKT_TTL_MS = 10 * 60 * 1000; // 市场快照 10 分钟
+const MKT_BAR_TTL_MS = 40 * 60 * 1000; // 指数/板块 K 线 40 分钟
+
+// 并发受限的 map（上游 kline 接口对突发并发不友好）
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+async function cachedBars(supabase, cacheKey, code, days, ttl) {
+  const cached = await getRunState(supabase, cacheKey);
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (Array.isArray(cached?.bars) && cached.bars.length >= 120 && age < ttl) return cached.bars;
+  const bars = await fetchKlineHistory(code, days);
+  if (!bars.length) throw new Error("kline_empty");
+  await setRunState(supabase, cacheKey, { at: new Date().toISOString(), bars });
+  return bars;
+}
+
+// 市场状态 + 板块趋势：21 个码（3 指数 + 18 板块 ETF）各 280 根日线，逐码缓存 40 分钟，
+// 汇总快照缓存 10 分钟。行情失败只影响该码，不拖垮整块（M11「空结果别当历史缓存」同样适用：
+// 有效码不足时不写缓存，避免把一次网络抖动固化 10 分钟）。
+async function marketSnapshot(supabase) {
+  const cached = await getRunState(supabase, "mkt:v1");
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (cached?.regime && Array.isArray(cached.sectors) && cached.sectors.length && age < MKT_TTL_MS) {
+    return { ...cached, cached: true };
+  }
+  const fetchOne = async (m) => {
+    try {
+      return [m.key, await cachedBars(supabase, `mkt:k:${m.code}`, m.code, 280, MKT_BAR_TTL_MS)];
+    } catch {
+      return [m.key, null];
+    }
+  };
+  const idxPairs = await mapLimit(INDEX_UNIVERSE, 3, fetchOne);
+  const secPairs = await mapLimit(SECTOR_UNIVERSE, 3, fetchOne);
+  const barsByKey = Object.fromEntries([...idxPairs, ...secPairs]);
+  const idx = {};
+  for (const m of INDEX_UNIVERSE) {
+    const bars = barsByKey[m.key];
+    if (bars) idx[m.key] = trendOf(bars);
+  }
+  const benchRet20 = idx.hs300?.ok ? idx.hs300.ret20 : null;
+  const sectors = SECTOR_UNIVERSE.map((m) => {
+    const bars = barsByKey[m.key];
+    const t = bars ? sectorTrend(bars, benchRet20) : { ok: false, error: "kline_unavailable" };
+    return { key: m.key, name: m.name, group: m.group, code: m.code, ...t };
+  });
+  const regime = marketRegime(idx, sectors);
+  const payload = {
+    at: new Date().toISOString(),
+    as_of: regime.as_of,
+    regime,
+    indices: INDEX_UNIVERSE.map((m) => ({
+      key: m.key, name: m.name, code: m.code, weight: m.weight, ...(idx[m.key] ?? { ok: false }),
+    })),
+    sectors,
+    benchmark: { code: "sh000300", name: "沪深300", ret20: benchRet20 },
+    universe: { indices: INDEX_UNIVERSE.length, sectors: SECTOR_UNIVERSE.length, gate_below: GATE_CONFIG.gateBelowScore, cooldown_days: GATE_CONFIG.cooldownDays },
+  };
+  const okIdx = Object.values(idx).filter((t) => t?.ok).length;
+  const okSec = sectors.filter((s) => s.ok).length;
+  if (okIdx >= 2 && okSec >= 10) await setRunState(supabase, "mkt:v1", payload);
+  return { ...payload, cached: false };
+}
+
+// 只读缓存版（供 dashboard 用：不触发 21 次上游拉取，避免首屏被拖慢）
+async function cachedMarketBrief(supabase) {
+  try {
+    const cached = await getRunState(supabase, "mkt:v1");
+    if (!cached?.regime) return null;
+    return { regime: cached.regime, as_of: cached.as_of, at: cached.at };
+  } catch {
+    return null;
+  }
 }
 
 // ---------- main handler ----------
@@ -1169,6 +1282,15 @@ async function route(action, method, request, supabase, url) {
         return json({ ok: false, error: "backtest_unavailable" }, 503);
       }
     }
+    if (action === "market") {
+      // 市场状态 + 板块趋势（M13）：公开行情推导、不含用户数据，免 user_id；快照缓存 10 分钟
+      try {
+        return json({ ok: true, ...(await marketSnapshot(supabase)) });
+      } catch (e) {
+        console.error("market_failed", e?.message ?? e);
+        return json({ ok: false, error: "market_unavailable" }, 503);
+      }
+    }
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
     if (action === "signals") {
@@ -1241,9 +1363,11 @@ async function route(action, method, request, supabase, url) {
       for (const p of positions) {
         if (p.asset_type === "fund") feeCfgByPos[p.id] = feeConfig(dashSettings, p.overrides ?? {});
       }
+      const marketBrief = await cachedMarketBrief(supabase);
       return json({
         ok: true, positions: view, total_value: Math.round(total * 100) / 100,
         day_pnl: Math.round(dayPnl * 100) / 100, advices, advice_date: latestAdviceDate,
+        market: marketBrief,
         snapshot_dates: latest, estimates,
         fee_defaults: dashSettings.fee ?? {}, fee_cfg_by_pos: feeCfgByPos,
         dca_plans: dcaRows.map((r) => ({ ...r, freq_label: dcaFreqLabel(r) })),

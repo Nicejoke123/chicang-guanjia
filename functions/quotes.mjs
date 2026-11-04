@@ -114,24 +114,68 @@ export async function fetchGoldRealtime() {
 // ---- Daily kline history for stocks / ETFs / index (Tencent ifzq) ----
 // 返回完整 OHLCV（M12 买卖点引擎需要 high/low/volume；老调用方只用 date/close，仍是兼容的）
 export async function fetchKlineHistory(code, days = 60) {
+  // 主源：腾讯前复权日线（qfq）；失败时重试一次（免费接口偶发 5xx/限流）
+  let primary = [];
+  let primaryErr = null;
+  for (let attempt = 0; attempt < 2 && primary.length === 0; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
+    try {
+      const res = await get(
+        `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},day,,,${days},qfq`,
+      );
+      const json = await res.json();
+      const node = json?.data?.[code];
+      const rows = node?.qfqday ?? node?.day ?? [];
+      // row: [date, open, close, high, low, volume, ...]
+      primary = rows
+        .filter((r) => Array.isArray(r) && r.length >= 3)
+        .map((r) => ({
+          date: String(r[0]),
+          open: num(r[1]),
+          close: num(r[2]),
+          high: num(r[3]) ?? num(r[2]),
+          low: num(r[4]) ?? num(r[2]),
+          volume: num(r[5]),
+        }))
+        .filter((r) => r.close != null);
+    } catch (e) {
+      primaryErr = e;
+    }
+  }
+  if (primary.length >= 30) return primary;
+  // 备源：新浪日线（不复权；成交量单位=股，指标只用比值，故不影响 MA/RSI/量比口径）。
+  // 腾讯 kline 接口被限流时（302/501）仍能出发买卖点，避免整块信号/回测全黑。
+  const alt = await fetchKlineSina(code, days).catch(() => []);
+  if (alt.length > primary.length) return alt;
+  if (primary.length) return primary;
+  throw primaryErr ?? new Error("kline_empty");
+}
+
+// 新浪日线备源：scale=240（日线），datalen 上限约 1023；返回不复权 OHLCV（volume 单位：股）
+export async function fetchKlineSina(code, days = 300) {
+  const n = Math.min(1023, Math.max(30, Number(days) || 300));
   const res = await get(
-    `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},day,,,${days},qfq`,
+    `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${code}&scale=240&ma=no&datalen=${n}`,
+    { Referer: "https://finance.sina.com.cn/" },
   );
-  const json = await res.json();
-  const node = json?.data?.[code];
-  const rows = node?.qfqday ?? node?.day ?? [];
-  // row: [date, open, close, high, low, volume, ...]
+  const text = await res.text();
+  let rows;
+  try {
+    rows = JSON.parse(text);
+  } catch {
+    throw new Error("sina_kline_bad_json");
+  }
+  if (!Array.isArray(rows)) throw new Error("sina_kline_empty");
   return rows
-    .filter((r) => Array.isArray(r) && r.length >= 3)
     .map((r) => ({
-      date: String(r[0]),
-      open: num(r[1]),
-      close: num(r[2]),
-      high: num(r[3]) ?? num(r[2]),
-      low: num(r[4]) ?? num(r[2]),
-      volume: num(r[5]),
+      date: String(r.day ?? "").slice(0, 10),
+      open: num(r.open),
+      close: num(r.close),
+      high: num(r.high) ?? num(r.close),
+      low: num(r.low) ?? num(r.close),
+      volume: num(r.volume),
     }))
-    .filter((r) => r.close != null);
+    .filter((r) => r.date && r.close != null);
 }
 
 // ---- Intraday minute series (Tencent) ----

@@ -65,6 +65,7 @@ export interface DashboardData {
   snapshot_dates: Record<string, { date: string; price: number }>;
   estimates?: Record<string, FundEstimate>;
   dca_plans?: DcaPlan[];
+  market?: { regime: MarketRegime; as_of: string | null; at: string } | null;
   fee_defaults?: Partial<FeeCfg>;
   fee_cfg_by_pos?: Record<string, FeeCfg>;
 }
@@ -300,6 +301,7 @@ export interface SignalsData {
   ok?: boolean;
   as_of: string;
   market: { state: string; label: string; isOpen: boolean; date: string };
+  regime?: MarketRegime | null;
   count: number;
   items: SignalItem[];
   banner: { fresh_count: number; unacked_count: number; list: SignalTrigger[] };
@@ -343,3 +345,76 @@ export interface BacktestData {
 }
 
 export interface WatchlistEntry { code: string; name: string }
+
+// ---- M13 市场状态 / 板块趋势 ----
+export type TrendState = "up" | "recover" | "range" | "down";
+
+export interface TurnPoint {
+  type: "up" | "down";
+  kind: string;
+  daysAgo: number;
+  date: string;
+  why: string;
+  recent?: boolean;
+}
+
+export interface TrendMetric {
+  ok: boolean;
+  error?: string;
+  trend?: TrendState;
+  close?: number | null;
+  date?: string;
+  ma5?: number | null;
+  ma20?: number | null;
+  ma60?: number | null;
+  ma120?: number | null;
+  slope60?: number | null;
+  rsi14?: number | null;
+  ret5?: number | null;
+  ret20?: number | null;
+  ret60?: number | null;
+  dd250?: number | null;
+  score?: number | null;
+}
+
+export interface IndexTrend extends TrendMetric {
+  key: string;
+  name: string;
+  code: string;
+  weight?: number;
+}
+
+export interface SectorTrend extends TrendMetric {
+  key: string;
+  name: string;
+  group: string;
+  code: string;
+  turn?: TurnPoint | null;
+  rel20?: number | null;
+}
+
+export interface MarketRegime {
+  state: string;
+  label: string;
+  score: number;
+  gateBelow: number;
+  cooldownDays: number;
+  gated: boolean;
+  indexScore: number;
+  breadth: number | null;
+  counts: { up: number; recover: number; range: number; down: number; total: number };
+  as_of: string | null;
+  advice: string;
+}
+
+export interface MarketData {
+  ok?: boolean;
+  at?: string;
+  as_of?: string | null;
+  regime: MarketRegime;
+  indices: IndexTrend[];
+  sectors: SectorTrend[];
+  benchmark?: { code: string; name: string; ret20: number | null };
+  universe?: { indices: number; sectors: number; gate_below: number; cooldown_days: number };
+  cached?: boolean;
+}

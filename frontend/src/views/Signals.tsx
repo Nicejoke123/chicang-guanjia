@@ -396,6 +396,16 @@ export default function Signals({ userId, notify, onChanged, onGotoPositions }: 
             {loading ? "刷新中…" : "立即刷新"}
           </Button>
         </div>
+        {data.regime ? (
+          <div className={`mt-2.5 rounded-md px-2.5 py-1.5 text-[11px] leading-relaxed ${data.regime.gated ? "bg-amber-500/10 text-amber-300" : "bg-secondary/60 text-muted-foreground"}`}>
+            趋势市：<span className="font-medium">{data.regime.label}</span>
+            <span className="num"> {data.regime.score}/100</span>
+            {" · "}
+            {data.regime.gated
+              ? `补仓类建议已限流（每 ${data.regime.cooldownDays} 天最多 1 次），逆势优先控制回撤、等拐点确认`
+              : data.regime.advice}
+          </div>
+        ) : null}
         <div className="mt-2.5 flex flex-wrap gap-1.5 text-[11px]">
           {data.strategies.map((s) => (
             <span key={s.key} className="rounded bg-secondary px-1.5 py-0.5 text-muted-foreground" title={s.desc}>

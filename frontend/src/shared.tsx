@@ -95,6 +95,7 @@ export function AdviceCard({ advice: a }: { advice: Advice }) {
   const act = ACTION_META[a.action] ?? ACTION_META.watch;
   const sev = SEV_META[a.severity] ?? SEV_META.info;
   const ref = (a.detail as { refAmount?: number } | null)?.refAmount;
+  const gated = (a.detail as { gated?: { state?: string; label?: string; score?: number } } | null)?.gated;
   return (
     <div className={`rounded-lg border ${a.severity === "high" ? "border-red-500/40" : "border-border"} border-l-4 ${border} bg-card p-3.5`}>
       <div className="mb-1.5 flex flex-wrap items-center gap-2">
@@ -106,6 +107,14 @@ export function AdviceCard({ advice: a }: { advice: Advice }) {
           {RULE_LABELS[a.rule_id] ?? a.rule_id}
         </span>
         <span className={`rounded border px-1.5 py-0.5 text-xs ${act.cls}`}>{act.label}</span>
+        {gated && (
+          <span
+            className="rounded border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300"
+            title={`趋势市闸门：当前市场为「${gated.label ?? gated.state}」${gated.score != null ? `（${gated.score}/100）` : ""}，补仓类买入建议已降级为观察并限频`}
+          >
+            已限流
+          </span>
+        )}
         <span className={`ml-auto rounded px-1.5 py-0.5 text-[10px] ${sev.cls}`}>{sev.label}</span>
       </div>
       <p className="text-sm leading-relaxed text-muted-foreground">{a.reason}</p>

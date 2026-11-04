@@ -154,6 +154,18 @@ export default function Dashboard({
             )}
           </div>
         </div>
+        {data.market?.regime ? (
+          <div className={`mb-2 rounded-lg border px-3 py-2 text-[11px] leading-relaxed ${
+            data.market.regime.gated ? "border-amber-500/40 bg-amber-500/5 text-amber-300" : "border-border bg-card text-muted-foreground"
+          }`}>
+            趋势市：<span className="font-medium">{data.market.regime.label}</span>
+            <span className="num"> {data.market.regime.score}/100</span>
+            {" · "}
+            {data.market.regime.gated
+              ? `补仓类建议已降级为观察并限流（每 ${data.market.regime.cooldownDays} 天最多 1 次），逆势优先控制回撤`
+              : "买卖信号按纪律执行，突破确认后再加仓"}
+          </div>
+        ) : null}
         {data.advices.length === 0 ? (
           <EmptyHint text={annotated.length === 0
             ? "添加持仓后，系统会在每个交易日收盘后计算买卖建议"

@@ -3,7 +3,7 @@ import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis
 import { Button } from "@/components/ui/button";
 import { apiGet } from "../api";
 import { fmtMD, fmtNum, fmtPct, weekdayCN } from "../shared";
-import type { EtfFlowData, EtfFlowFamily } from "../types";
+import type { EtfFlowData, EtfFlowFamily, IndexTrend, MarketData, SectorTrend, TrendState } from "../types";
 
 // 金额一律亿元、两位小数（与 design 6.14 的「金额精确到分」口径一致）
 const fmtYi = (n: number | null | undefined, sign = true) =>
@@ -18,6 +18,107 @@ function Stat({ label, value, cls = "" }: { label: string; value: string; cls?: 
     <div className="rounded-lg bg-secondary/60 px-3 py-2">
       <p className="text-[11px] text-muted-foreground">{label}</p>
       <p className={`num mt-0.5 text-sm font-medium ${cls}`}>{value}</p>
+    </div>
+  );
+}
+
+const TREND_STYLE: Record<TrendState, { label: string; cls: string }> = {
+  up: { label: "向上", cls: "bg-red-500/15 text-up" },
+  recover: { label: "修复中", cls: "bg-amber-500/15 text-amber-300" },
+  range: { label: "震荡", cls: "bg-secondary text-muted-foreground" },
+  down: { label: "向下", cls: "bg-emerald-500/15 text-down" },
+};
+const STATE_CLS: Record<string, string> = {
+  bull: "text-up", range: "text-foreground", weak: "text-amber-300", bear: "text-down",
+};
+
+function TrendChip({ trend }: { trend?: TrendState }) {
+  const s = TREND_STYLE[trend ?? "range"];
+  return <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${s.cls}`}>{s.label}</span>;
+}
+
+function RegimeCard({ mk, onRefresh, loading }: { mk: MarketData; onRefresh: () => void; loading: boolean }) {
+  const r = mk.regime;
+  const updated = mk.at ? new Date(Date.parse(mk.at) + 8 * 3600e3).toISOString().slice(11, 16) : "--";
+  return (
+    <div className={`rounded-xl border bg-card p-4 ${r.gated ? "border-amber-500/40" : "border-border"}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-xs text-muted-foreground">
+            趋势市判定 · {mk.as_of ?? "--"}
+            {mk.cached ? "（缓存）" : ""}
+          </p>
+          <div className="mt-1 flex items-end gap-2">
+            <span className={`num text-3xl font-semibold tracking-tight ${STATE_CLS[r.state] ?? ""}`}>{r.score}</span>
+            <span className={`pb-1 text-sm font-medium ${STATE_CLS[r.state] ?? ""}`}>{r.label}</span>
+            <span className="pb-1 text-[11px] text-muted-foreground">/100</span>
+          </div>
+        </div>
+        <Button size="sm" variant="outline" onClick={onRefresh} disabled={loading}>
+          {loading ? "刷新中…" : "刷新"}
+        </Button>
+      </div>
+
+      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-secondary">
+        <div className={`h-full rounded-full ${r.gated ? "bg-emerald-500/70" : "bg-red-500/70"}`}
+          style={{ width: `${Math.max(2, Math.min(100, r.score))}%` }} />
+      </div>
+
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        <Stat label="指数趋势分" value={`${fmtNum(r.indexScore, 1)}`} />
+        <Stat label="板块广度" value={r.breadth == null ? "--" : `${fmtNum(r.breadth, 0)}%`}
+          cls={r.breadth == null ? "" : r.breadth >= 50 ? "up" : "down"} />
+        <Stat label="补仓闸门" value={r.gated ? "已开启" : "未开启"} cls={r.gated ? "down" : "up"} />
+      </div>
+
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span className={`rounded px-1.5 py-0.5 ${r.gated ? "bg-emerald-500/15 text-down" : "bg-red-500/15 text-up"}`}>
+          {r.gated ? `空头/偏弱：补仓类建议已限流（每 ${r.cooldownDays} 天最多 1 次）` : "未触发闸门：买卖信号按纪律执行"}
+        </span>
+        <span className="rounded bg-secondary px-1.5 py-0.5 text-muted-foreground">
+          向上 {r.counts.up} · 修复 {r.counts.recover} · 震荡 {r.counts.range} · 向下 {r.counts.down}
+        </span>
+      </div>
+      <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{r.advice}</p>
+
+      <div className="mt-2.5 space-y-1">
+        {mk.indices.map((i: IndexTrend) => (
+          <div key={i.key} className="flex items-center gap-2 text-xs">
+            <span className="w-16 shrink-0 text-muted-foreground">{i.name}</span>
+            <TrendChip trend={i.trend} />
+            <span className={`num ${clsOf(i.ret20)}`}>20日 {fmtPct(i.ret20)}</span>
+            <span className={`num ml-auto text-[11px] ${(i.score ?? 0) >= 50 ? "text-up" : "text-down"}`}>{fmtNum(i.score, 1)} 分</span>
+          </div>
+        ))}
+      </div>
+      <p className="mt-2 text-[10px] text-muted-foreground">更新于 {updated} · 指数趋势分 55% + 板块广度 45%</p>
+    </div>
+  );
+}
+
+function SectorRow({ s }: { s: SectorTrend }) {
+  const digits = s.code.startsWith("sh000") || s.code.startsWith("sz399") ? 2 : 3;
+  const turn = s.turn;
+  return (
+    <div className={`rounded-lg border px-3 py-2.5 ${turn?.recent ? "border-amber-500/40 bg-amber-500/5" : "border-border bg-card"}`}>
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium">{s.name}</span>
+        <span className="rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">{s.group}</span>
+        <TrendChip trend={s.trend} />
+        {turn && (
+          <span className={`rounded px-1.5 py-0.5 text-[10px] ${turn.type === "up" ? "bg-red-500/15 text-up" : "bg-emerald-500/15 text-down"}`}>
+            ⚡{turn.type === "up" ? "向上" : "向下"}拐点 {turn.daysAgo === 0 ? "今日" : `${turn.daysAgo}日前`}
+          </span>
+        )}
+        <span className={`num ml-auto text-xs ${clsOf(s.ret20)}`}>{fmtPct(s.ret20)}</span>
+      </div>
+      <p className="num mt-1 text-[11px] text-muted-foreground">
+        现价 {fmtNum(s.close, digits)} · 20日 {fmtPct(s.ret20)} · 60日 {fmtPct(s.ret60)} · 相对300 {fmtPct(s.rel20)} · RSI {fmtNum(s.rsi14, 1)} · 距高 {fmtPct(s.dd250)}
+      </p>
+      <p className="text-[10px] text-muted-foreground">
+        MA20 {fmtNum(s.ma20, digits)} · MA60 {fmtNum(s.ma60, digits)} · MA60斜率 {fmtPct(s.slope60, false)}/10日
+        {turn ? ` · 拐点依据：${turn.why}（${turn.date}）` : ""}
+      </p>
     </div>
   );
 }
@@ -76,21 +177,25 @@ function FamilyRow({ fam, open, onToggle }: { fam: EtfFlowFamily; open: boolean;
 
 export default function Market() {
   const [data, setData] = useState<EtfFlowData | null>(null);
+  const [mk, setMk] = useState<MarketData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [mkLoading, setMkLoading] = useState(true);
+  const [mkError, setMkError] = useState(false);
   const [error, setError] = useState(false);
   const [openKey, setOpenKey] = useState<string | null>(null);
+  const [secFilter, setSecFilter] = useState<"all" | "up" | "recover" | "down" | "turn">("all");
 
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const d = (await apiGet("etfflow", { days: "10" })) as unknown as EtfFlowData;
-      setData(d);
-      setError(false);
-    } catch {
-      setError(true);
-    } finally {
-      setLoading(false);
-    }
+    setMkLoading(true);
+    const [flow, market] = await Promise.allSettled([
+      apiGet("etfflow", { days: "10" }) as unknown as Promise<EtfFlowData>,
+      apiGet("market") as unknown as Promise<MarketData>,
+    ]);
+    if (flow.status === "fulfilled") { setData(flow.value); setError(false); } else setError(true);
+    if (market.status === "fulfilled") { setMk(market.value); setMkError(false); } else setMkError(true);
+    setLoading(false);
+    setMkLoading(false);
   }, []);
   useEffect(() => { void load(); }, [load]);
 
@@ -99,7 +204,7 @@ export default function Market() {
     [data],
   );
 
-  if (!data) {
+  if (!data && !mk) {
     return (
       <div className="space-y-4 pb-4">
         {error ? (
@@ -121,16 +226,74 @@ export default function Market() {
     );
   }
 
-  const t = data.total;
-  const streakText = t.streak > 0 && t.streak_dir !== "flat"
+  const t = data?.total ?? null;
+  const streakText = t && t.streak > 0 && t.streak_dir !== "flat"
     ? `连续 ${t.streak} 个交易日净${t.streak_dir === "in" ? "流入" : "流出"}`
     : "多空拉锯，无连续方向";
-  const updated = data.updated_at
+  const updated = data?.updated_at
     ? new Date(Date.parse(data.updated_at) + 8 * 3600e3).toISOString().slice(11, 16)
     : "--";
 
+  const sectors = (mk?.sectors ?? []).filter((x) => x.ok);
+  const order = { up: 0, recover: 1, range: 2, down: 3 } as Record<string, number>;
+  const sortedSectors = [...sectors].sort(
+    (a, b) => (order[a.trend ?? "range"] - order[b.trend ?? "range"]) || ((b.ret20 ?? 0) - (a.ret20 ?? 0)),
+  );
+  const filteredSectors = sortedSectors.filter((x) =>
+    secFilter === "all" ? true
+      : secFilter === "turn" ? !!x.turn
+        : x.trend === secFilter,
+  );
+  const turnCount = sectors.filter((x) => x.turn).length;
+
   return (
     <div className="space-y-4 pb-4">
+      {mk ? (
+        <RegimeCard mk={mk} onRefresh={() => void load()} loading={mkLoading} />
+      ) : mkError ? (
+        <div className="rounded-lg border border-destructive/40 p-3 text-xs text-destructive">
+          市场状态暂时取不到（K 线接口偶发超时）
+          <button className="ml-1 underline" onClick={() => void load()}>重试</button>
+        </div>
+      ) : (
+        <div className="animate-pulse rounded-xl bg-card" style={{ height: 260 }} />
+      )}
+
+      {sectors.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-end justify-between gap-2 px-1">
+            <h2 className="text-sm font-semibold">
+              板块趋势
+              <span className="ml-2 text-[10px] font-normal text-muted-foreground">
+                18 个行业/主题 ETF 代理 · 红涨绿跌 · ⚡ 为最近 10 个交易日内的拐点
+              </span>
+            </h2>
+            <p className="text-[10px] text-muted-foreground">相对300 = 20 日涨幅 − 沪深300</p>
+          </div>
+          <div className="flex flex-wrap gap-1.5 px-1">
+            {([["all", `全部 ${sectors.length}`], ["up", "向上"], ["recover", "修复中"], ["down", "向下"], ["turn", `拐点 ${turnCount}`]] as const).map(([k, label]) => (
+              <button key={k} onClick={() => setSecFilter(k)}
+                className={`rounded px-2 py-1 text-[11px] transition-colors ${secFilter === k ? "bg-primary/15 font-medium text-primary" : "bg-secondary/60 text-muted-foreground"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {filteredSectors.map((x) => <SectorRow key={x.key} s={x} />)}
+          {filteredSectors.length === 0 && (
+            <p className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
+              当前筛选下没有板块
+            </p>
+          )}
+        </div>
+      )}
+
+      {!data || !t ? (
+        <div className="rounded-lg border border-destructive/40 p-3 text-xs text-destructive">
+          资金流数据暂时取不到（交易所接口偶发超时）
+          <button className="ml-1 underline" onClick={() => void load()}>重试</button>
+        </div>
+      ) : (
+      <>
       <div className="rounded-xl border border-border bg-card p-4">
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -200,7 +363,10 @@ export default function Market() {
         <p>口径：净申赎 =（当日总份额 − 上一交易日总份额）× 当日净值，与集思录/东财「ETF 资金流」一致；上涨日为红、净流出为绿。</p>
         <p className="mt-1">数据：{data.meta.source}；覆盖 {data.meta.covered}。</p>
         <p className="mt-1">{data.meta.uncovered}。份额与净值均为日更，页面缓存 {data.meta.cache_ttl_min} 分钟（更新于 {updated}）。</p>
+        <p className="mt-1">板块趋势口径：MA5/20/60/120 结构 + MA60 十日斜率 + 20/60 日涨幅 + 250 日回撤，代理标的为对应行业/主题 ETF（真实可交易），不构成投资建议。</p>
       </div>
+      </>
+      )}
     </div>
   );
 }
