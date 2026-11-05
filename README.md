@@ -15,7 +15,7 @@
 
 微信云托管控制台 → 你的服务环境 → **新建服务**（服务名例如 `chicang-guanjia`）：
 
-- 部署方式：代码模式 → 上传本地压缩包 → 选 `deploy/cloudrun/chicang-cloudrun.zip`；
+- 部署方式：代码模式 → 上传本地压缩包 → 选仓库根的 `chicang-cloudrun.zip`；
 - 构建：Dockerfile（包内已带，node:22-alpine，仅依赖 mysql2）；
 - 监听端口：**80**；
 - 健康检查路径（如有该项）：`/healthz`；
@@ -94,5 +94,10 @@
 
 - **访问信任模型**：姓名只是数据分隔，不是访问控制。开启公网访问后，拿到链接的人输入姓名即可看到对应数据。当前设计面向「两个人私下使用」；如需更强隔离，后续可加简单口令或微信登录。
 - 所有建议由规则引擎生成，仅供参考，不构成投资建议。
-- 前端更新流程：项目里 `npm run build` → `sh deploy/cloudrun/pack.sh` → 重新上传发布新版本。
+- 前端更新流程（**push 到 GitHub 不会自动上线**，必须重新部署）：
+  1) `cd frontend && pnpm exec tsc --noEmit && pnpm exec vite build --mode production`；
+  2) `rm -rf ../dist && cp -r dist ../dist`（根 `dist/` 是唯一部署产物）；
+  3) `bash deploy/cloudrun/pack.sh` 生成仓库根 `chicang-cloudrun.zip`（脚本会自检 dist 与 functions 是否齐）；
+  4) 云托管控制台 → 该服务 → 版本管理/部署 → 上传 `chicang-cloudrun.zip` 发布；若用 **Git 部署**模式，则在控制台点「重新部署」让它按 `Dockerfile` 从 `main` 构建。
+  5) 部署完成后强刷页面（Ctrl+Shift+R）。
 - `DB_DEV=memory` 只是本地冒烟测试模式（node:sqlite），线上请不要设置。
