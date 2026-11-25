@@ -24,6 +24,69 @@ const TABS = [
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
+const TAB_KEY = "app:tab";
+const SCROLL_PREFIX = "app:scroll:";
+
+// 记住每个主 Tab 的滚动位置：切 Tab 之前、以及页面隐藏/刷新前各存一次快照。
+// 不在 scroll 事件里连续存——切 Tab 时内容变短会把 scrollY 归零，那种「收缩归零」不能当用户的真实位置。
+// 恢复时按 rAF 轮询「内容够不够高」（接口没回来时页面很短），最长等 8 秒；用户一动滚轮/触摸/按键就放弃。
+function useScrollMemory(key: string) {
+  const keyRef = useRef(key);
+  keyRef.current = key;
+
+  const remember = useCallback(() => {
+    try {
+      sessionStorage.setItem(`${SCROLL_PREFIX}${keyRef.current}`, String(Math.round(window.scrollY)));
+    } catch { /* 隐私模式忽略 */ }
+  }, []);
+
+  useEffect(() => {
+    const onHide = () => remember();
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onHide);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onHide);
+    };
+  }, [remember]);
+
+  useEffect(() => {
+    let target = 0;
+    try {
+      target = Number(sessionStorage.getItem(`${SCROLL_PREFIX}${key}`)) || 0;
+    } catch { /* 忽略 */ }
+    if (target <= 0) {
+      window.scrollTo(0, 0);
+      return;
+    }
+    let cancelled = false;
+    const cancel = () => { cancelled = true; };
+    window.addEventListener("wheel", cancel, { passive: true, once: true });
+    window.addEventListener("touchstart", cancel, { passive: true, once: true });
+    window.addEventListener("keydown", cancel, { once: true });
+    const started = Date.now();
+    const tick = () => {
+      if (cancelled) return;
+      const max = document.documentElement.scrollHeight - window.innerHeight;
+      if (max >= target - 8) {
+        window.scrollTo(0, Math.min(target, max));
+        return;
+      }
+      if (Date.now() - started > 8000) return;
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("wheel", cancel);
+      window.removeEventListener("touchstart", cancel);
+      window.removeEventListener("keydown", cancel);
+    };
+  }, [key]);
+
+  return remember;
+}
+
 export default function App() {
   const [user, setUser] = useState<UserInfo | null>(() => {
     try {
@@ -35,12 +98,32 @@ export default function App() {
       return null;
     }
   });
-  const [tab, setTab] = useState<TabId>("dash");
+  const [tab, setTabState] = useState<TabId>(() => {
+    try {
+      const saved = localStorage.getItem(TAB_KEY);
+      return TABS.some((t) => t.id === saved) ? (saved as TabId) : "dash";
+    } catch {
+      return "dash";
+    }
+  });
+  const rememberScroll = useScrollMemory(tab);
+  const setTab = useCallback((id: TabId) => {
+    rememberScroll(); // 先把当前滚动位置存进「旧 Tab」名下，再切内容
+    setTabState(id);
+    try {
+      localStorage.setItem(TAB_KEY, id);
+    } catch { /* 隐私模式忽略 */ }
+  }, [rememberScroll]);
   const [data, setData] = useState<DashboardData | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [addSignal, setAddSignal] = useState(0);
   const sessionRefreshed = useRef(false);
+
+  // 刷新后回到原来那个 Tab 的滚动位置（关闭浏览器自带恢复，避免两边抢滚动条）
+  useEffect(() => {
+    if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  }, []);
 
   const notify = useCallback((msg: string, kind: "ok" | "err" = "ok") => {
     kind === "ok" ? toast.success(msg) : toast.error(msg);

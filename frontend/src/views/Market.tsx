@@ -371,6 +371,7 @@ function FamilyRow({ fam, open, onToggle }: { fam: EtfFlowFamily; open: boolean;
 }
 
 type MarketTab = "regime" | "breadth" | "sector" | "flow";
+const MARKET_TAB_KEY = "market:sub";
 const MARKET_TABS: [MarketTab, string][] = [
   ["regime", "趋势市"],
   ["breadth", "行业宽度"],
@@ -398,7 +399,21 @@ export default function Market() {
   const [flowError, setFlowError] = useState(false);
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [secFilter, setSecFilter] = useState<"all" | "up" | "recover" | "down" | "turn">("all");
-  const [tab, setTab] = useState<MarketTab>("regime");
+  const [tab, setTabState] = useState<MarketTab>(() => {
+    try {
+      const saved = localStorage.getItem(MARKET_TAB_KEY);
+      return MARKET_TABS.some(([k]) => k === saved) ? (saved as MarketTab) : "regime";
+    } catch {
+      return "regime";
+    }
+  });
+  const setTab = useCallback((k: MarketTab) => {
+    setTabState(k);
+    try {
+      localStorage.setItem(MARKET_TAB_KEY, k);
+    } catch { /* 隐私模式忽略 */ }
+    window.scrollTo(0, 0); // 换模块从顶部看起（主 Tab 的滚动记忆不受影响）
+  }, []);
   const flowStarted = useRef(false);
 
   const loadMarket = useCallback(async () => {
