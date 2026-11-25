@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
 import { apiGet } from "../api";
@@ -370,56 +370,73 @@ function FamilyRow({ fam, open, onToggle }: { fam: EtfFlowFamily; open: boolean;
   );
 }
 
+type MarketTab = "regime" | "breadth" | "sector" | "flow";
+const MARKET_TABS: [MarketTab, string][] = [
+  ["regime", "趋势市"],
+  ["breadth", "行业宽度"],
+  ["sector", "板块趋势"],
+  ["flow", "资金流"],
+];
+
+function LoadError({ msg, onRetry }: { msg: string; onRetry: () => void }) {
+  return (
+    <div className="rounded-lg border border-destructive/40 p-3 text-xs text-destructive">
+      {msg}
+      <button className="ml-1 underline" onClick={onRetry}>重试</button>
+    </div>
+  );
+}
+
+const Skeleton = ({ h }: { h: number }) => <div className="animate-pulse rounded-xl bg-card" style={{ height: h }} />;
+
 export default function Market() {
   const [data, setData] = useState<EtfFlowData | null>(null);
   const [mk, setMk] = useState<MarketData | null>(null);
-  const [loading, setLoading] = useState(true);
   const [mkLoading, setMkLoading] = useState(true);
   const [mkError, setMkError] = useState(false);
-  const [error, setError] = useState(false);
+  const [flowLoading, setFlowLoading] = useState(false);
+  const [flowError, setFlowError] = useState(false);
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [secFilter, setSecFilter] = useState<"all" | "up" | "recover" | "down" | "turn">("all");
+  const [tab, setTab] = useState<MarketTab>("regime");
+  const flowStarted = useRef(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const loadMarket = useCallback(async () => {
     setMkLoading(true);
-    const [flow, market] = await Promise.allSettled([
-      apiGet("etfflow", { days: "10" }) as unknown as Promise<EtfFlowData>,
-      apiGet("market") as unknown as Promise<MarketData>,
-    ]);
-    if (flow.status === "fulfilled") { setData(flow.value); setError(false); } else setError(true);
-    if (market.status === "fulfilled") { setMk(market.value); setMkError(false); } else setMkError(true);
-    setLoading(false);
+    try {
+      const market = (await apiGet("market")) as unknown as MarketData;
+      setMk(market);
+      setMkError(false);
+    } catch {
+      setMkError(true);
+    }
     setMkLoading(false);
   }, []);
-  useEffect(() => { void load(); }, [load]);
+
+  const loadFlow = useCallback(async () => {
+    setFlowLoading(true);
+    try {
+      const flow = (await apiGet("etfflow", { days: "10" })) as unknown as EtfFlowData;
+      setData(flow);
+      setFlowError(false);
+    } catch {
+      setFlowError(true);
+    }
+    setFlowLoading(false);
+  }, []);
+
+  useEffect(() => { void loadMarket(); }, [loadMarket]);
+  // 资金流只在切到「资金流」Tab 时拉一次（首屏更快）；失败由「重试」按钮再次触发，不自动打转
+  useEffect(() => {
+    if (tab !== "flow" || flowStarted.current) return;
+    flowStarted.current = true;
+    void loadFlow();
+  }, [tab, loadFlow]);
 
   const chart = useMemo(
     () => (data?.history ?? []).map((h) => ({ ...h, md: fmtMD(h.date) })),
     [data],
   );
-
-  if (!data && !mk) {
-    return (
-      <div className="space-y-4 pb-4">
-        {error ? (
-          <div className="rounded-lg border border-destructive/40 p-4 text-center text-sm text-destructive">
-            资金流数据暂时取不到（交易所接口偶发超时）
-            <button className="ml-1 underline" onClick={() => void load()}>重试</button>
-          </div>
-        ) : (
-          <div className="space-y-4 pt-2">
-            {[120, 96, 220].map((h, i) => (
-              <div key={i} className="animate-pulse rounded-xl bg-card" style={{ height: h }} />
-            ))}
-            <p className="text-center text-xs text-muted-foreground">
-              正在拉取上交所份额与净值（首次约 2 秒）…
-            </p>
-          </div>
-        )}
-      </div>
-    );
-  }
 
   const t = data?.total ?? null;
   const streakText = t && t.streak > 0 && t.streak_dir !== "flat"
@@ -440,140 +457,180 @@ export default function Market() {
         : x.trend === secFilter,
   );
   const turnCount = sectors.filter((x) => x.turn).length;
+  const bwMarket = mk?.breadth?.market ?? null;
+
+  // Tab 上的角标：一个数字就能交代这块内容的状态，省得来回切
+  const badgeOf = (k: MarketTab) => {
+    if (k === "regime") {
+      return mk ? (
+        <span className={`num ml-1 text-[10px] ${STATE_CLS[mk.regime.state] ?? ""}`}>{fmtNum(mk.regime.score, 1)}</span>
+      ) : null;
+    }
+    if (k === "breadth") {
+      return bwMarket ? (
+        <span className={`num ml-1 text-[10px] ${clsOf(bwMarket.advRatio == null ? null : bwMarket.advRatio - 50)}`}>
+          {fmtNum(bwMarket.advRatio, 0)}%
+        </span>
+      ) : null;
+    }
+    if (k === "sector") {
+      return turnCount > 0 ? <span className="ml-1 text-[10px] text-amber-300">⚡{turnCount}</span> : null;
+    }
+    return t ? <span className={`num ml-1 text-[10px] ${clsOf(t.flow)}`}>{fmtYi(t.flow)}</span> : null;
+  };
 
   return (
     <div className="space-y-4 pb-4">
-      {mk ? (
-        <RegimeCard mk={mk} onRefresh={() => void load()} loading={mkLoading} />
-      ) : mkError ? (
-        <div className="rounded-lg border border-destructive/40 p-3 text-xs text-destructive">
-          市场状态暂时取不到（K 线接口偶发超时）
-          <button className="ml-1 underline" onClick={() => void load()}>重试</button>
-        </div>
-      ) : (
-        <div className="animate-pulse rounded-xl bg-card" style={{ height: 260 }} />
-      )}
-
-      {/* M14 行业宽度：与趋势判定同段，放在板块趋势列表之前；取数失败只降级这一张卡 */}
-      {mk ? (
-        <BreadthCard bw={mk.breadth} />
-      ) : mkError ? (
-        <BreadthCard bw={null} />
-      ) : (
-        <div className="animate-pulse rounded-xl bg-card" style={{ height: 220 }} />
-      )}
-
-      {sectors.length > 0 && (
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-end justify-between gap-2 px-1">
-            <h2 className="text-sm font-semibold">
-              板块趋势
-              <span className="ml-2 text-[10px] font-normal text-muted-foreground">
-                18 个行业/主题 ETF 代理 · 红涨绿跌 · ⚡ 为最近 10 个交易日内的拐点
-              </span>
-            </h2>
-            <p className="text-[10px] text-muted-foreground">相对300 = 20 日涨幅 − 沪深300</p>
-          </div>
-          <div className="flex flex-wrap gap-1.5 px-1">
-            {([["all", `全部 ${sectors.length}`], ["up", "向上"], ["recover", "修复中"], ["down", "向下"], ["turn", `拐点 ${turnCount}`]] as const).map(([k, label]) => (
-              <button key={k} onClick={() => setSecFilter(k)}
-                className={`rounded px-2 py-1 text-[11px] transition-colors ${secFilter === k ? "bg-primary/15 font-medium text-primary" : "bg-secondary/60 text-muted-foreground"}`}>
-                {label}
-              </button>
-            ))}
-          </div>
-          {filteredSectors.map((x) => <SectorRow key={x.key} s={x} />)}
-          {filteredSectors.length === 0 && (
-            <p className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
-              当前筛选下没有板块
-            </p>
-          )}
-        </div>
-      )}
-
-      {!data || !t ? (
-        <div className="rounded-lg border border-destructive/40 p-3 text-xs text-destructive">
-          资金流数据暂时取不到（交易所接口偶发超时）
-          <button className="ml-1 underline" onClick={() => void load()}>重试</button>
-        </div>
-      ) : (
-      <>
-      <div className="rounded-xl border border-border bg-card p-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="text-xs text-muted-foreground">
-              全市场宽基 ETF 净申赎 · {data.as_of} {weekdayCN(data.as_of) ?? ""}
-            </p>
-            <p className={`num mt-1 text-3xl font-semibold tracking-tight ${clsOf(t.flow)}`}>
-              {fmtYi(t.flow)}
-              <span className="ml-1 text-base font-normal text-muted-foreground">亿元</span>
-            </p>
-          </div>
-          <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
-            {loading ? "刷新中…" : "刷新"}
-          </Button>
-        </div>
-
-        <div className="mt-3 grid grid-cols-3 gap-2">
-          <Stat label="近5日累计" value={`${fmtYi(t.flow5)} 亿`} cls={clsOf(t.flow5)} />
-          <Stat label="宽基总规模" value={`${fmtYi(t.scale, false)} 亿`} />
-          <Stat label="当日流入率" value={t.inflow_rt == null ? "--" : `${fmtNum(t.inflow_rt, 2)}%`} cls={clsOf(t.inflow_rt)} />
-        </div>
-
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-          <span className={`rounded px-1.5 py-0.5 ${t.streak_dir === "in" ? "bg-red-500/15 text-up" : t.streak_dir === "out" ? "bg-emerald-500/15 text-down" : "bg-secondary text-muted-foreground"}`}>
-            {streakText}
-          </span>
-          <span className="rounded bg-secondary px-1.5 py-0.5 text-muted-foreground">
-            流入 {t.inflow_count} 只 · 流出 {t.outflow_count} 只
-          </span>
-        </div>
-
-        <div className="mt-3 h-28">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chart} margin={{ top: 4, right: 2, bottom: 0, left: 2 }}>
-              <XAxis dataKey="md" tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} axisLine={false} tickLine={false} />
-              <YAxis hide />
-              <ReferenceLine y={0} stroke="var(--border)" />
-              <Tooltip
-                labelStyle={{ color: "var(--foreground)" }}
-                formatter={(v) => [`${fmtYi(Number(v))} 亿`, "净申赎"] as [string, string]}
-                contentStyle={{ background: "var(--popover)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12 }}
-                cursor={{ fill: "var(--secondary)", opacity: 0.4 }}
-              />
-              <Bar dataKey="flow" radius={[2, 2, 0, 0]} isAnimationActive={false} fill={UP}>
-                {chart.map((p) => (
-                  <Cell key={p.date} fill={p.flow >= 0 ? UP : DOWN} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-        <p className="mt-1 text-center text-[10px] text-muted-foreground">近 {data.days} 个交易日净申赎（亿元）</p>
-      </div>
-
-      <div className="space-y-2">
-        <div className="flex items-end justify-between px-1">
-          <h2 className="text-sm font-semibold">分指数资金流</h2>
-          <p className="text-[10px] text-muted-foreground">点击展开 ETF 明细</p>
-        </div>
-        {data.families.map((fam) => (
-          <FamilyRow key={fam.key} fam={fam} open={openKey === fam.key}
-            onToggle={() => setOpenKey(openKey === fam.key ? null : fam.key)} />
+      <div className="flex gap-1 rounded-xl border border-border bg-card p-1" role="tablist" aria-label="市场模块">
+        {MARKET_TABS.map(([k, label]) => (
+          <button key={k} type="button" role="tab" aria-selected={tab === k} onClick={() => setTab(k)}
+            className={`flex flex-1 items-center justify-center rounded-lg px-2 py-1.5 text-xs transition-colors ${tab === k ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground hover:bg-secondary/60"}`}>
+            {label}
+            {badgeOf(k)}
+          </button>
         ))}
       </div>
 
+      {tab === "regime" && (
+        mk ? <RegimeCard mk={mk} onRefresh={() => void loadMarket()} loading={mkLoading} />
+          : mkError ? <LoadError msg="市场状态暂时取不到（K 线接口偶发超时）" onRetry={() => void loadMarket()} />
+            : <Skeleton h={260} />
+      )}
+
+      {tab === "breadth" && (
+        mk ? <BreadthCard bw={mk.breadth} />
+          : mkError ? <BreadthCard bw={null} />
+            : <Skeleton h={220} />
+      )}
+
+      {tab === "sector" && (
+        sectors.length > 0 ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-end justify-between gap-2 px-1">
+              <h2 className="text-sm font-semibold">
+                板块趋势
+                <span className="ml-2 text-[10px] font-normal text-muted-foreground">
+                  18 个行业/主题 ETF 代理 · 红涨绿跌 · ⚡ 为最近 10 个交易日内的拐点
+                </span>
+              </h2>
+              <p className="text-[10px] text-muted-foreground">相对300 = 20 日涨幅 − 沪深300</p>
+            </div>
+            <div className="flex flex-wrap gap-1.5 px-1">
+              {([["all", `全部 ${sectors.length}`], ["up", "向上"], ["recover", "修复中"], ["down", "向下"], ["turn", `拐点 ${turnCount}`]] as const).map(([k, label]) => (
+                <button key={k} onClick={() => setSecFilter(k)}
+                  className={`rounded px-2 py-1 text-[11px] transition-colors ${secFilter === k ? "bg-primary/15 font-medium text-primary" : "bg-secondary/60 text-muted-foreground"}`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            {filteredSectors.map((x) => <SectorRow key={x.key} s={x} />)}
+            {filteredSectors.length === 0 && (
+              <p className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
+                当前筛选下没有板块
+              </p>
+            )}
+          </div>
+        ) : mkError ? <LoadError msg="板块趋势暂时取不到（K 线接口偶发超时）" onRetry={() => void loadMarket()} />
+          : mk ? (
+            <p className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
+              板块 K 线暂未取到（上游限流），趋势市卡片仍可用
+            </p>
+          ) : <Skeleton h={160} />
+      )}
+
+      {tab === "flow" && (
+        !data || !t ? (
+          flowError ? <LoadError msg="资金流数据取不到（交易所接口偶发超时）" onRetry={() => void loadFlow()} />
+            : (
+              <div className="space-y-4">
+                <Skeleton h={260} />
+                <p className="text-center text-xs text-muted-foreground">正在拉取上交所份额与净值（首次约 2 秒）…</p>
+              </div>
+            )
+        ) : (
+          <>
+            <div className="rounded-xl border border-border bg-card p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs text-muted-foreground">
+                    全市场宽基 ETF 净申赎 · {data.as_of} {weekdayCN(data.as_of) ?? ""}
+                  </p>
+                  <p className={`num mt-1 text-3xl font-semibold tracking-tight ${clsOf(t.flow)}`}>
+                    {fmtYi(t.flow)}
+                    <span className="ml-1 text-base font-normal text-muted-foreground">亿元</span>
+                  </p>
+                </div>
+                <Button size="sm" variant="outline" onClick={() => void loadFlow()} disabled={flowLoading}>
+                  {flowLoading ? "刷新中…" : "刷新"}
+                </Button>
+              </div>
+
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                <Stat label="近5日累计" value={`${fmtYi(t.flow5)} 亿`} cls={clsOf(t.flow5)} />
+                <Stat label="宽基总规模" value={`${fmtYi(t.scale, false)} 亿`} />
+                <Stat label="当日流入率" value={t.inflow_rt == null ? "--" : `${fmtNum(t.inflow_rt, 2)}%`} cls={clsOf(t.inflow_rt)} />
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className={`rounded px-1.5 py-0.5 ${t.streak_dir === "in" ? "bg-red-500/15 text-up" : t.streak_dir === "out" ? "bg-emerald-500/15 text-down" : "bg-secondary text-muted-foreground"}`}>
+                  {streakText}
+                </span>
+                <span className="rounded bg-secondary px-1.5 py-0.5 text-muted-foreground">
+                  流入 {t.inflow_count} 只 · 流出 {t.outflow_count} 只
+                </span>
+              </div>
+
+              <div className="mt-3 h-28">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chart} margin={{ top: 4, right: 2, bottom: 0, left: 2 }}>
+                    <XAxis dataKey="md" tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} axisLine={false} tickLine={false} />
+                    <YAxis hide />
+                    <ReferenceLine y={0} stroke="var(--border)" />
+                    <Tooltip
+                      labelStyle={{ color: "var(--foreground)" }}
+                      formatter={(v) => [`${fmtYi(Number(v))} 亿`, "净申赎"] as [string, string]}
+                      contentStyle={{ background: "var(--popover)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12 }}
+                      cursor={{ fill: "var(--secondary)", opacity: 0.4 }}
+                    />
+                    <Bar dataKey="flow" radius={[2, 2, 0, 0]} isAnimationActive={false} fill={UP}>
+                      {chart.map((p) => (
+                        <Cell key={p.date} fill={p.flow >= 0 ? UP : DOWN} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <p className="mt-1 text-center text-[10px] text-muted-foreground">近 {data.days} 个交易日净申赎（亿元）</p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-end justify-between px-1">
+                <h2 className="text-sm font-semibold">分指数资金流</h2>
+                <p className="text-[10px] text-muted-foreground">点击展开 ETF 明细</p>
+              </div>
+              {data.families.map((fam) => (
+                <FamilyRow key={fam.key} fam={fam} open={openKey === fam.key}
+                  onToggle={() => setOpenKey(openKey === fam.key ? null : fam.key)} />
+              ))}
+            </div>
+          </>
+        )
+      )}
+
       <div className="rounded-lg border border-dashed border-border p-3 text-[10px] leading-relaxed text-muted-foreground">
-        <p>口径：净申赎 =（当日总份额 − 上一交易日总份额）× 当日净值，与集思录/东财「ETF 资金流」一致；上涨日为红、净流出为绿。</p>
-        <p className="mt-1">数据：{data.meta.source}；覆盖 {data.meta.covered}。</p>
-        <p className="mt-1">{data.meta.uncovered}。份额与净值均为日更，页面缓存 {data.meta.cache_ttl_min} 分钟（更新于 {updated}）。</p>
+        <p>趋势市口径：3 个宽基指数趋势分（权重 55%）+ 18 个板块广度（45%），四档 ≥65 多头 / 40–65 震荡 / 25–40 偏弱 / &lt;25 空头；&lt;40 分时补仓类建议降级限流。</p>
         <p className="mt-1">板块趋势口径：MA5/20/60/120 结构 + MA60 十日斜率 + 20/60 日涨幅 + 250 日回撤，代理标的为对应行业/主题 ETF（真实可交易），不构成投资建议。</p>
         <p className="mt-1">行业宽度口径：当日涨跌家数结构（上涨家数占比 + 中位涨幅 + 强势/弱势占比），不是「站上 MA20 的均线宽度」；停牌与北交所无行情个股已剔除；分类为申万一级 31 行业。</p>
         <p className="mt-1">宽度分 = 60% 上涨占比 + 25% 中位涨幅 + 15% 强弱分化，分 5 档：宽 ≥70 / 偏宽 55–70 / 中性 45–55 / 偏窄 30–45 / 极窄 &lt;30；强势为涨幅 ≥+3%、弱势为跌幅 ≤−3%。</p>
         <p className="mt-1">行业宽度与 ETF 板块宽度都是当日截面，缓存 {mk?.breadth?.universe?.cache_ttl_min ?? 15} 分钟；5 日变化靠每日快照累积，刚上线时显示「样本累积中」。</p>
+        {data ? (
+          <>
+            <p className="mt-1">资金流口径：净申赎 =（当日总份额 − 上一交易日总份额）× 当日净值，与集思录/东财「ETF 资金流」一致；上涨日为红、净流出为绿。</p>
+            <p className="mt-1">数据：{data.meta.source}；覆盖 {data.meta.covered}。</p>
+            <p className="mt-1">{data.meta.uncovered}。份额与净值均为日更，页面缓存 {data.meta.cache_ttl_min} 分钟（更新于 {updated}）。</p>
+          </>
+        ) : null}
       </div>
-      </>
-      )}
     </div>
   );
 }
