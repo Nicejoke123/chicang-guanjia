@@ -178,6 +178,81 @@ export async function fetchKlineSina(code, days = 300) {
     .filter((r) => r.date && r.close != null);
 }
 
+// ---- 申万一级行业成分股（M14 市场宽度）----
+// 新浪财经节点接口：num 上限 100，需要逐页翻；https 失败回落 http（同一接口，
+// 避免单协议抖动把整块宽度打死）。返回统一后的行，只保留宽度计算要用的字段。
+const SW_HOSTS = [
+  "https://vip.stock.finance.sina.com.cn",
+  "http://vip.stock.finance.sina.com.cn",
+];
+let swHostIdx = 0;
+
+async function fetchSinaNodePage(node, page, host) {
+  const url = `${host}/quotes_service/api/json_v2.php/Market_Center.getHQNodeData`
+    + `?page=${page}&num=100&sort=symbol&asc=1&node=${node}&symbol=&_s_r_a=page`;
+  const res = await get(url, { Referer: "https://finance.sina.com.cn/" });
+  const text = await res.text();
+  let rows;
+  try {
+    rows = JSON.parse(text);
+  } catch {
+    throw new Error("sina_node_bad_json");
+  }
+  if (!Array.isArray(rows)) throw new Error("sina_node_empty");
+  return rows;
+}
+
+async function sinaNodePage(node, page) {
+  const first = SW_HOSTS[swHostIdx];
+  try {
+    return await fetchSinaNodePage(node, page, first);
+  } catch (e) {
+    swHostIdx = swHostIdx === 0 ? 1 : 0;
+    try {
+      return await fetchSinaNodePage(node, page, SW_HOSTS[swHostIdx]);
+    } catch {
+      throw e;
+    }
+  }
+}
+
+// 单个申万行业（或任意新浪板块节点）的全部成分股，逐页翻到不足 100 只为止。
+// 注意：新浪节点对北交所个股只给 trade=0 / changepercent=0（无行情），这类行必须标成 chg=null，
+// 否则会被当成「平盘」混进宽度分母——实测 31 个行业里约 300 只是这种情况。
+export async function fetchSw1Constituents(node, { maxPages = 8 } = {}) {
+  const out = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const rows = await sinaNodePage(node, page);
+    for (const r of rows) {
+      const trade = num(r.trade);
+      out.push({
+        symbol: String(r.symbol ?? ""),
+        code: String(r.code ?? ""),
+        name: String(r.name ?? ""),
+        chg: trade > 0 ? num(r.changepercent) : null,
+        amount: trade > 0 ? num(r.amount) : null,
+        noquote: !(trade > 0),
+      });
+    }
+    if (rows.length < 100) break;
+    if (page < maxPages) await new Promise((r) => setTimeout(r, 100));
+  }
+  return out;
+}
+
+// 最近一个交易日（yyyy-mm-dd）：取上证指数行情时间戳，周末/节假日跑也能落到正确的交易日
+export async function fetchTradingDate() {
+  try {
+    const q = await fetchTencentRealtime(["sh000001"]);
+    const t = String(q?.["sh000001"]?.quoteTime ?? "");
+    const m = /^(\d{4})(\d{2})(\d{2})/.exec(t);
+    if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  } catch {
+    /* 落到下面的自然日兜底 */
+  }
+  return new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+}
+
 // ---- Intraday minute series (Tencent) ----
 // 返回当日分时：{ date, points:[{t, price, cumVol, cumAmount}], last, vwap, open }
 // cumVol 单位=手、cumAmount 单位=元 → 均价线 VWAP = cumAmount / (cumVol*100)

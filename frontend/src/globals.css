@@ -86,6 +86,10 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  /* 红涨绿跌：让 `text-up` / `text-down` / `bg-up/10` 这类工具类真正生效
+     （此前 views 里写了 28 处 text-up/text-down，但主题没定义这两个色，实际都退化成继承色） */
+  --color-up: #ef5350;
+  --color-down: #2ebd85;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);

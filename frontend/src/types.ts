@@ -391,6 +391,8 @@ export interface SectorTrend extends TrendMetric {
   code: string;
   turn?: TurnPoint | null;
   rel20?: number | null;
+  // M14：该 ETF 板块对应的个股宽度小标（internet/dividend/gold 无 A 股行业口径，恒为 null）
+  bw?: SectorBreadth | null;
 }
 
 export interface MarketRegime {
@@ -417,4 +419,112 @@ export interface MarketData {
   benchmark?: { code: string; name: string; ret20: number | null };
   universe?: { indices: number; sectors: number; gate_below: number; cooldown_days: number };
   cached?: boolean;
+  // M14 行业宽度（申万一级 31 行业）；取数失败时后端返回 { ok: false, error } 或整段缺失
+  breadth?: BreadthData | null;
+}
+
+// ---- M14 市场宽度（申万一级行业宽度）----
+// 宽度分与 M13 的趋势分是两套口径，不要混：趋势分看价格在均线结构里的位置（中期方向），
+// 宽度分看当日有多少成分股在涨（短期参与面）。「趋势向上 + 宽度极窄」= 少数权重股拉动的虚高。
+// 档位：宽 ≥70 / 偏宽 55-70 / 中性 45-55 / 偏窄 30-45 / 极窄 <30；unknown = 该行业当日无有效成分股行情。
+export type BreadthZone = "wide" | "lean_wide" | "neutral" | "lean_narrow" | "narrow" | "unknown";
+
+// 单行业宽度。ok=false（该行业成分股抓取失败）时后端只返回 code/name/node/ok/error/score/zone/label，
+// 其余统计字段整段缺失，所以可选、可空。
+export interface IndustryBreadth {
+  code: string;
+  name: string;
+  node?: string;
+  ok: boolean;
+  error?: string | null;
+  count?: number | null;
+  adv?: number | null;
+  dec?: number | null;
+  flat?: number | null;
+  advRatio?: number | null;
+  medChg?: number | null;
+  avgChg?: number | null;
+  strong?: number | null;
+  weak?: number | null;
+  strongPct?: number | null;
+  weakPct?: number | null;
+  limitUp?: number | null;
+  limitDown?: number | null;
+  amount?: number | null;
+  // 无行情剔除家数：停牌 + 北交所个股在新浪节点无报价，不计入上面任何分母
+  noquote?: number | null;
+  score: number | null;
+  zone: BreadthZone;
+  label: string;
+  avg5?: number | null;
+  chg5?: number | null;
+  hist_days?: number;
+}
+
+// 全市场宽度（全部有效成分股直接统计，中位数精确）
+// 口径：宽度是当日截面（当日涨跌家数结构），不是「站上 MA20 的个股占比」；
+// count = 沪深 A 股有效成分股家数（不含无行情的北交所个股）；
+// avg5/chg5 需要每日快照累积，首次上线当天恒为 null（前端显示「样本累积中」）。
+export interface MarketBreadthSummary {
+  count: number;
+  adv: number;
+  dec: number;
+  flat: number;
+  advRatio: number | null;
+  medChg: number | null;
+  avgChg: number | null;
+  strong: number;
+  weak: number;
+  strongPct: number | null;
+  weakPct: number | null;
+  limitUp: number;
+  limitDown: number;
+  amount: number | null;
+  noquote: number;
+  score: number | null;
+  zone: BreadthZone;
+  label: string;
+  distribution: Record<Exclude<BreadthZone, "unknown">, number>;
+  industries_ok: number;
+  industries_total: number;
+  avg5?: number | null;
+  chg5?: number | null;
+  hist_days?: number;
+}
+
+// ETF 板块挂的个股宽度小标（多行业合并：家数相加，中位/强弱按家数加权）
+// 注意：板块与申万一级行业是多对多映射（半导体⊂科技、白酒⊂消费、医药=医疗），天然重叠，
+// 所以板块宽度不能跨板块求和/平均来代表全市场，全市场口径只看 MarketBreadthSummary。
+export interface SectorBreadth {
+  score: number | null;
+  label: string;
+  zone: BreadthZone;
+  advRatio: number | null;
+  medChg: number | null;
+  count: number;
+  adv: number;
+  dec: number;
+}
+
+export interface BreadthData {
+  ok: boolean;
+  error?: string | null;
+  at?: string;
+  as_of?: string;
+  source?: string;
+  partial?: boolean;
+  cached?: boolean;
+  industries?: IndustryBreadth[];
+  market?: MarketBreadthSummary | null;
+  sector_bw?: Record<string, SectorBreadth | null>;
+  universe?: {
+    industries: number;
+    industries_ok: number;
+    stocks: number;
+    taxonomy: string;
+    strong_above: number;
+    weak_below: number;
+    cache_ttl_min: number;
+  };
+  hist?: { d: string; m: number | null; ind: Record<string, number> }[];
 }

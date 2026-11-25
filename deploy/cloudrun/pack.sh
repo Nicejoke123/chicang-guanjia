@@ -37,7 +37,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
 # 自检：dist 必须是最新构建产物，业务模块必须齐
 names = zipfile.ZipFile(out).namelist()
 assert "dist/index.html" in names, "dist/index.html 缺失（先构建前端）"
-for need in ("functions/handler.mjs", "functions/signals.mjs", "functions/regime.mjs", "server.mjs"):
+for need in ("functions/handler.mjs", "functions/signals.mjs", "functions/regime.mjs", "functions/breadth.mjs", "server.mjs"):
     assert need in names, f"{need} 缺失"
 size = os.path.getsize(out)
 print(f"打包完成：{out}（{len(names)} 个文件，{size/1024:.0f} KB）")

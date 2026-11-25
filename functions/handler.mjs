@@ -7,10 +7,14 @@ import {
   fetchFundHoldingsDetail, fetchFundProfile,
   fetchSseEtfShareMap, BROAD_ETF_FAMILIES, BROAD_ETF_CODES,
   lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_BANKS,
+  fetchSw1Constituents, fetchTradingDate,
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
 import { evaluateCode, backtestAll, STRATEGIES } from "./signals.mjs";
 import { marketRegime, sectorTrend, trendOf, gateAdvices, INDEX_UNIVERSE, SECTOR_UNIVERSE, GATE_CONFIG } from "./regime.mjs";
+import {
+  INDUSTRY_UNIVERSE, BREADTH_CONFIG, industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
+} from "./breadth.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -1155,10 +1159,77 @@ async function cachedMarketBrief(supabase) {
   try {
     const cached = await getRunState(supabase, "mkt:v1");
     if (!cached?.regime) return null;
-    return { regime: cached.regime, as_of: cached.as_of, at: cached.at };
+    let breadth = null;
+    try {
+      const bw = await getRunState(supabase, "mkt:bw:v1");
+      if (bw?.market) breadth = { market: bw.market, as_of: bw.as_of, at: bw.at, partial: !!bw.partial };
+    } catch {
+      /* 宽度缓存读失败不影响趋势判定 */
+    }
+    return { regime: cached.regime, as_of: cached.as_of, at: cached.at, breadth };
   } catch {
     return null;
   }
+}
+
+// ---------- M14 市场宽度（行业宽度）----------
+// 31 个申万一级行业 × 全部成分股（约 5300 只，含北交所）：每个行业一次抓取（分页到不足 100 只），
+// 快照缓存 15 分钟——宽度是「一天的截面」，比 K 线贵得多，短时刷新没必要重复抓。
+// 失败只影响失败的那个行业（ok:false），有效行业不足 24 个时不写缓存（沿用 M11/M13 的
+// 「空结果别当历史缓存」原则，避免把一次网络抖动固化 15 分钟）。
+async function breadthSnapshot(supabase) {
+  const cached = await getRunState(supabase, "mkt:bw:v1");
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (Array.isArray(cached?.industries) && cached.industries.length && cached.market && age < BREADTH_CONFIG.cacheTtlMs) {
+    return { ...cached, cached: true };
+  }
+  const [today, pairs] = await Promise.all([
+    fetchTradingDate(),
+    mapLimit(INDUSTRY_UNIVERSE, 4, async (m) => {
+      try {
+        return [m.code, await fetchSw1Constituents(m.node, { maxPages: BREADTH_CONFIG.maxPagesPerNode })];
+      } catch {
+        return [m.code, null];
+      }
+    }),
+  ]);
+  const rowsByCode = Object.fromEntries(pairs);
+  const industries = [];
+  const allRows = [];
+  for (const m of INDUSTRY_UNIVERSE) {
+    const rows = rowsByCode[m.code];
+    if (!rows || !rows.length) {
+      industries.push({ code: m.code, name: m.name, node: m.node, ok: false, error: "fetch_failed", score: null, zone: "unknown", label: "--" });
+      continue;
+    }
+    industries.push(industryBreadth(m, rows));
+    allRows.push(...rows);
+  }
+  const market = marketBreadth(industries, allRows);
+  const { industries: enriched, market: enrichedMarket, hist } = withHistory(industries, market, cached?.hist, today);
+  const okCount = enriched.filter((x) => x.ok).length;
+  const payload = {
+    ok: true,
+    at: new Date().toISOString(),
+    as_of: today,
+    source: "sina_sw1",
+    partial: okCount < INDUSTRY_UNIVERSE.length,
+    industries: enriched,
+    market: enrichedMarket,
+    sector_bw: sectorBreadthMap(enriched),
+    universe: {
+      industries: INDUSTRY_UNIVERSE.length,
+      industries_ok: okCount,
+      stocks: enrichedMarket.count,
+      taxonomy: "申万一级 31 行业（北交所个股新浪无行情，不计入分母）",
+      strong_above: BREADTH_CONFIG.strongAbove,
+      weak_below: BREADTH_CONFIG.weakBelow,
+      cache_ttl_min: Math.round(BREADTH_CONFIG.cacheTtlMs / 60000),
+    },
+    hist,
+  };
+  if (okCount >= 24) await setRunState(supabase, "mkt:bw:v1", payload);
+  return { ...payload, cached: false };
 }
 
 // ---------- main handler ----------
@@ -1283,13 +1354,22 @@ async function route(action, method, request, supabase, url) {
       }
     }
     if (action === "market") {
-      // 市场状态 + 板块趋势（M13）：公开行情推导、不含用户数据，免 user_id；快照缓存 10 分钟
-      try {
-        return json({ ok: true, ...(await marketSnapshot(supabase)) });
-      } catch (e) {
-        console.error("market_failed", e?.message ?? e);
-        return json({ ok: false, error: "market_unavailable" }, 503);
-      }
+      // 市场状态 + 板块趋势（M13）+ 行业宽度（M14）：公开行情推导、不含用户数据，免 user_id。
+      // 趋势快照缓存 10 分钟、宽度快照 15 分钟；两者互不依赖，并行取（首次约 3-4 秒）。
+      const [snap, bw] = await Promise.all([
+        marketSnapshot(supabase).catch((e) => {
+          console.error("market_failed", e?.message ?? e);
+          return null;
+        }),
+        breadthSnapshot(supabase).catch((e) => {
+          console.error("breadth_failed", e?.message ?? e);
+          return { ok: false, error: "breadth_unavailable" };
+        }),
+      ]);
+      if (!snap) return json({ ok: false, error: "market_unavailable" }, 503);
+      const sbw = bw?.sector_bw ?? null;
+      const sectors = (snap.sectors ?? []).map((s) => ({ ...s, bw: sbw ? (sbw[s.key] ?? null) : null }));
+      return json({ ok: true, ...snap, sectors, breadth: bw });
     }
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
