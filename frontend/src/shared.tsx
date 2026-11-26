@@ -18,13 +18,13 @@ export const RULE_LABELS: Record<string, string> = {
 export const ACTION_META: Record<string, { label: string; cls: string }> = {
   sell: { label: "卖出", cls: "bg-red-500/15 text-up border-red-500/30" },
   buy: { label: "买入", cls: "bg-emerald-500/15 text-down border-emerald-500/30" },
-  watch: { label: "观察", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" },
+  watch: { label: "观察", cls: "bg-sky-500/15 text-info border-sky-500/30" },
   hold: { label: "持有", cls: "bg-amber-500/15 text-primary border-amber-500/30" },
 };
 const SEV_META: Record<string, { label: string; cls: string; rank: number }> = {
-  high: { label: "紧急", cls: "bg-red-500/15 text-red-300", rank: 0 },
+  high: { label: "紧急", cls: "bg-red-500/15 text-danger", rank: 0 },
   mid: { label: "建议", cls: "bg-amber-500/15 text-primary", rank: 1 },
-  info: { label: "知悉", cls: "bg-sky-500/15 text-sky-300", rank: 2 },
+  info: { label: "知悉", cls: "bg-sky-500/15 text-info", rank: 2 },
 };
 
 // attach dca plan + intraday estimate onto each position row
@@ -97,7 +97,7 @@ export function AdviceCard({ advice: a }: { advice: Advice }) {
   const ref = (a.detail as { refAmount?: number } | null)?.refAmount;
   const gated = (a.detail as { gated?: { state?: string; label?: string; score?: number } } | null)?.gated;
   return (
-    <div className={`rounded-lg border ${a.severity === "high" ? "border-red-500/40" : "border-border"} border-l-4 ${border} bg-card p-3.5`}>
+    <div className={`card-lift rounded-lg border ${a.severity === "high" ? "border-red-500/40" : "border-border"} border-l-4 ${border} bg-card p-3.5`}>
       <div className="mb-1.5 flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">{a.name}</span>
         <span className="rounded bg-secondary/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
@@ -109,7 +109,7 @@ export function AdviceCard({ advice: a }: { advice: Advice }) {
         <span className={`rounded border px-1.5 py-0.5 text-xs ${act.cls}`}>{act.label}</span>
         {gated && (
           <span
-            className="rounded border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300"
+            className="rounded border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-warn"
             title={`趋势市闸门：当前市场为「${gated.label ?? gated.state}」${gated.score != null ? `（${gated.score}/100）` : ""}，补仓类买入建议已降级为观察并限频`}
           >
             已限流
@@ -133,7 +133,7 @@ export function PositionRow({ p, onOpen }: { p: PositionView; onOpen: (id: strin
     <button
       type="button"
       onClick={() => onOpen(p.id)}
-      className="flex w-full items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-primary/40"
+      className="card-lift flex w-full items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-3 text-left hover:border-primary/40"
     >
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">

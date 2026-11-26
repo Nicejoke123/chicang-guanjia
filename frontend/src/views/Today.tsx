@@ -25,7 +25,7 @@ function RowItem({ row, onOpen }: { row: TodayRow; onOpen: (r: TodayRow) => void
   const grey = !isCounted(row);
   return (
     <button type="button" onClick={() => onOpen(row)}
-      className={`flex w-full items-center justify-between gap-3 rounded-lg bg-card px-3 py-2.5 text-left transition-colors hover:bg-secondary/60 ${grey ? "opacity-55" : ""}`}>
+      className={`card-lift flex w-full items-center justify-between gap-3 rounded-lg bg-card px-3 py-2.5 text-left hover:bg-secondary/60 ${grey ? "opacity-55" : ""}`}>
       <div className="min-w-0">
         <p className="truncate text-sm">{row.name}</p>
         <p className="text-[10px] text-muted-foreground">

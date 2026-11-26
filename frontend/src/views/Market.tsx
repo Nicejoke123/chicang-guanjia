@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
 import { apiGet } from "../api";
 import { fmtMD, fmtNum, fmtPct, weekdayCN } from "../shared";
+import { useCountUp } from "../motion";
 import type { BreadthData, BreadthZone, EtfFlowData, EtfFlowFamily, IndexTrend, IndustryBreadth, MarketData, SectorTrend, TrendState } from "../types";
 
 // 金额一律亿元、两位小数（与 design 6.14 的「金额精确到分」口径一致）
@@ -10,8 +11,8 @@ const fmtYi = (n: number | null | undefined, sign = true) =>
   n == null ? "--"
     : `${sign && n > 0 ? "+" : ""}${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const clsOf = (n: number | null | undefined) => (n == null ? "" : n > 0 ? "up" : n < 0 ? "down" : "");
-const UP = "#ef5350";
-const DOWN = "#2ebd85";
+const UP = "var(--up)";
+const DOWN = "var(--down)";
 
 function Stat({ label, value, cls = "" }: { label: string; value: string; cls?: string }) {
   return (
@@ -24,12 +25,12 @@ function Stat({ label, value, cls = "" }: { label: string; value: string; cls?: 
 
 const TREND_STYLE: Record<TrendState, { label: string; cls: string }> = {
   up: { label: "向上", cls: "bg-red-500/15 text-up" },
-  recover: { label: "修复中", cls: "bg-amber-500/15 text-amber-300" },
+  recover: { label: "修复中", cls: "bg-amber-500/15 text-warn" },
   range: { label: "震荡", cls: "bg-secondary text-muted-foreground" },
   down: { label: "向下", cls: "bg-emerald-500/15 text-down" },
 };
 const STATE_CLS: Record<string, string> = {
-  bull: "text-up", range: "text-foreground", weak: "text-amber-300", bear: "text-down",
+  bull: "text-up", range: "text-foreground", weak: "text-warn", bear: "text-down",
 };
 
 function TrendChip({ trend }: { trend?: TrendState }) {
@@ -79,8 +80,9 @@ const bwHit = (score: number | null | undefined, f: BreadthFilter) =>
 function RegimeCard({ mk, onRefresh, loading }: { mk: MarketData; onRefresh: () => void; loading: boolean }) {
   const r = mk.regime;
   const updated = mk.at ? new Date(Date.parse(mk.at) + 8 * 3600e3).toISOString().slice(11, 16) : "--";
+  const shownScore = useCountUp(r.score);
   return (
-    <div className={`rounded-xl border bg-card p-4 ${r.gated ? "border-amber-500/40" : "border-border"}`}>
+    <div className={`card-lift anim-rise rounded-xl border bg-card p-4 ${r.gated ? "border-amber-500/40" : "border-border"}`}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="text-xs text-muted-foreground">
@@ -88,7 +90,7 @@ function RegimeCard({ mk, onRefresh, loading }: { mk: MarketData; onRefresh: () 
             {mk.cached ? "（缓存）" : ""}
           </p>
           <div className="mt-1 flex items-end gap-2">
-            <span className={`num text-3xl font-semibold tracking-tight ${STATE_CLS[r.state] ?? ""}`}>{r.score}</span>
+            <span className={`num text-3xl font-semibold tracking-tight ${STATE_CLS[r.state] ?? ""}`}>{Math.round(shownScore * 100) / 100}</span>
             <span className={`pb-1 text-sm font-medium ${STATE_CLS[r.state] ?? ""}`}>{r.label}</span>
             <span className="pb-1 text-[11px] text-muted-foreground">/100</span>
           </div>
@@ -101,8 +103,8 @@ function RegimeCard({ mk, onRefresh, loading }: { mk: MarketData; onRefresh: () 
       <div className="lg:grid lg:grid-cols-[1.15fr_1fr] lg:gap-x-8">
         <div>
           <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-secondary">
-            <div className={`h-full rounded-full ${r.gated ? "bg-emerald-500/70" : "bg-red-500/70"}`}
-              style={{ width: `${Math.max(2, Math.min(100, r.score))}%` }} />
+            <div className={`anim-grow h-full rounded-full ${r.gated ? "bg-emerald-500/70" : "bg-red-500/70"}`}
+              style={{ "--w": `${Math.max(2, Math.min(100, r.score))}%` } as CSSProperties} />
           </div>
 
           <div className="mt-3 grid grid-cols-3 gap-2">
@@ -153,11 +155,11 @@ function IndustryRow({ x }: { x: IndustryBreadth }) {
   }
   const has5 = (x.hist_days ?? 0) >= 2 && x.avg5 != null;
   return (
-    <div className="rounded-lg border border-border bg-card px-3 py-2">
+    <div className="card-lift rounded-lg border border-border bg-card px-3 py-2">
       <div className="flex items-center gap-2">
         <span className="w-16 shrink-0 truncate text-sm font-medium" title={x.name}>{x.name}</span>
         <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
-          <div className={`h-full rounded-full ${bwBarCls(x.score)}`} style={{ width: bwWidth(x.advRatio) }} />
+          <div className={`anim-grow h-full rounded-full ${bwBarCls(x.score)}`} style={{ "--w": bwWidth(x.advRatio) } as CSSProperties} />
         </div>
         <span className="num w-10 shrink-0 text-right text-[11px] text-muted-foreground">
           {x.advRatio == null ? "--" : `${fmtNum(x.advRatio, 1)}%`}
@@ -229,7 +231,7 @@ function BreadthCard({ bw }: { bw?: BreadthData | null }) {
       </div>
 
       <div className="relative mt-3 h-2 overflow-hidden rounded-full bg-secondary">
-        <div className={`h-full rounded-full ${bwBarCls(m.score)}`} style={{ width: bwWidth(m.advRatio) }} />
+        <div className={`anim-grow h-full rounded-full ${bwBarCls(m.score)}`} style={{ "--w": bwWidth(m.advRatio) } as CSSProperties} />
         <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-foreground/40" aria-hidden />
       </div>
       <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 text-[10px] text-muted-foreground">
@@ -299,7 +301,7 @@ function SectorRow({ s }: { s: SectorTrend }) {
   const digits = s.code.startsWith("sh000") || s.code.startsWith("sz399") ? 2 : 3;
   const turn = s.turn;
   return (
-    <div className={`rounded-lg border px-3 py-2.5 ${turn?.recent ? "border-amber-500/40 bg-amber-500/5" : "border-border bg-card"}`}>
+    <div className={`card-lift rounded-lg border px-3 py-2.5 ${turn?.recent ? "border-amber-500/40 bg-amber-500/5" : "border-border bg-card"}`}>
       <div className="flex items-center gap-2">
         <span className="text-sm font-medium">{s.name}</span>
         <span className="rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">{s.group}</span>
@@ -329,7 +331,7 @@ function SectorRow({ s }: { s: SectorTrend }) {
 
 function FamilyRow({ fam, open, onToggle }: { fam: EtfFlowFamily; open: boolean; onToggle: () => void }) {
   return (
-    <div className="rounded-lg border border-border bg-card">
+    <div className="card-lift rounded-lg border border-border bg-card">
       <button type="button" onClick={onToggle}
         className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left">
         <div className="min-w-0">
@@ -520,7 +522,7 @@ export default function Market() {
       ) : null;
     }
     if (k === "sector") {
-      return turnCount > 0 ? <span className="ml-1 text-[10px] text-amber-300">⚡{turnCount}</span> : null;
+      return turnCount > 0 ? <span className="ml-1 text-[10px] text-warn">⚡{turnCount}</span> : null;
     }
     return t ? <span className={`num ml-1 text-[10px] ${clsOf(t.flow)}`}>{fmtYi(t.flow)}</span> : null;
   };

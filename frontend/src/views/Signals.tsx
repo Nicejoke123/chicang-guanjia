@@ -22,7 +22,7 @@ function StanceBadge({ item }: { item: SignalItem }) {
     return <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-down">卖点触发</span>;
   }
   if (level === "near") {
-    return <span className="rounded border border-amber-500/50 px-1.5 py-0.5 text-[10px] text-amber-500">信号临近</span>;
+    return <span className="rounded border border-amber-500/50 px-1.5 py-0.5 text-[10px] text-warn">信号临近</span>;
   }
   return <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">观望</span>;
 }
@@ -34,7 +34,7 @@ function StrategyChips({ item }: { item: SignalItem }) {
         const txt = `${SHORT[s.key] ?? s.label}${s.side === "buy" ? "·买" : s.side === "sell" ? "·卖" : ""}${s.level === "triggered" ? "✓" : s.level === "near" ? "≈" : ""}`;
         const cls = s.level === "triggered"
           ? (s.side === "buy" ? "bg-red-500/15 text-up" : "bg-emerald-500/15 text-down")
-          : s.level === "near" ? "bg-amber-500/10 text-amber-500" : "bg-secondary text-muted-foreground";
+          : s.level === "near" ? "bg-amber-500/10 text-warn" : "bg-secondary text-muted-foreground";
         return <span key={s.key} className={`rounded px-1.5 py-0.5 text-[10px] ${cls}`}>{txt}</span>;
       })}
     </span>
@@ -128,8 +128,8 @@ function TradeModal({ item, side, userId, onClose, onDone, notify }: {
     }
   };
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
-      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-4" onClick={(e) => e.stopPropagation()}>
+    <div className="anim-fade fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4" onClick={onClose}>
+      <div className="anim-pop w-full max-w-sm rounded-xl border border-border bg-card p-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <h3 className="text-sm font-semibold">
           记一笔{side === "buy" ? "买入" : "卖出"} · {item.name}
           <span className="ml-1 font-mono text-[11px] text-muted-foreground">{item.code}</span>
@@ -177,7 +177,7 @@ function SignalCard({ item, userId, notify, onChanged, onGotoPositions }: {
     : item.stance.level === "near" ? "border-l-amber-500" : "border-l-border";
 
   return (
-    <div className={`rounded-lg border border-border border-l-4 ${border} bg-card p-3.5`}>
+    <div className={`card-lift rounded-lg border border-border border-l-4 ${border} bg-card p-3.5`}>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -355,7 +355,7 @@ export default function Signals({ userId, notify, onChanged, onGotoPositions }: 
       {data.banner.unacked_count > 0 && (
         <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3.5 lg:col-span-2">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-amber-500">
+            <p className="text-xs font-medium text-warn">
               有 {data.banner.unacked_count} 条买卖点触发待确认
               {data.banner.fresh_count > 0 ? `（其中 ${data.banner.fresh_count} 条是刚触发的）` : ""}
             </p>

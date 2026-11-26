@@ -969,6 +969,30 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；**移动优先、≥10
 - 市场页趋势市卡片在 `lg` 变左右两栏（左：分数 / 闸门 / 建议，右：宽基指数明细），避免一张卡拉满 1024px。
 - 验证方式：1280 / 1920 直接看浏览器窗口；手机与平板宽度用「外层页面 + 定宽 iframe」（媒体查询按 iframe 宽度生效，1920 再加 `transform: scale()` 缩放进视口截图），未引入额外测试依赖，也不改动 `dist/` 产物结构。
 
+### 8.6 主题与动效（换肤：暖白 / 午夜蓝，双主题 + 微交互）
+
+**两套主题**，以 `<html data-theme>` 切换（Tailwind 的 `dark:` 通过 `@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *))` 绑到同一属性上）：
+
+| | 浅色（默认） | 深色（`data-theme="dark"`） |
+| --- | --- | --- |
+| 背景 / 卡片 | `#f7f4ed` 暖象牙白 / `#fffdf9` | `#0d1420` 午夜海军蓝 / `#141d2b` |
+| 文字 / 次要文字 | `#16191d` / `#5c6470`（≈7:1） | `#eaf0f8` / `#9cb0c6`（原 `#7d8ca6` 提亮） |
+| 主色（按钮、强调） | 香槟金 `#8d6428` | 香槟金 `#d7ab63` |
+| 涨 / 跌 | `#bf2f24` / `#0d7a5a` | `#ff6b63` / `#34d6a0` |
+
+- **根因修复**：`globals.css` 末尾原来有一段 `@media (prefers-color-scheme: dark){ :root{…} }`，会把调好的海军蓝+金**覆盖成 `#0a0a0a` 纯黑 + `#a1a1a1` 灰字**（还顺手把 primary 换成近白、图表换成紫色系）。系统处于深色模式的用户看到的就是「黑不拉几、字看不清」。该段已删除；浅色为默认，深色只能由用户主动切换。
+- **不闪白**：`index.html` 里内联一段脚本，在首帧前把 `localStorage["app:theme"]` 写到 `data-theme`；React 侧的 `readTheme()` 也从这个属性读初值，避免「先浅后深」闪一下。切换按钮在手机 header 右上与桌面侧栏（用户名旁），同时更新 `<meta name="theme-color">`（手机地址栏配色）。
+- **语义色 token**：新增 `--up / --down / --warn / --info / --success / --danger`，两套主题各定义一次；把散落在视图里的 `text-amber-300 / text-sky-300 / text-red-300 / text-red-400 / text-emerald-400` 等 **-300/-400 号色换成这些 token**（这些浅色号色在浅底上几乎不可见，是「看不清」的另一半原因）。`bg-red-500/15` 这类半透明底色两套主题都能用，保持不动。
+- **图表跟随主题**：饼图/面积图早已用 `var(--chart-*)`、`var(--primary)`；本次把资金流柱状图里硬编码的 `#ef5350 / #2ebd85` 换成 `var(--up) / var(--down)`，切肤时不用重绘逻辑。
+- **动效**（全部走 CSS 关键帧/过渡，仅数字滚动用 rAF；`prefers-reduced-motion: reduce` 下统一关闭）：
+  - 入场：切 Tab / 首屏 `rise`（10px 上浮 + 淡入，`.anim-rise`，列表用 `.d1…d6` 依次延迟）；
+  - 卡片：`.card-lift` 悬停上浮 3px + 阴影加深 + 边框转金（仅 `@media (hover: hover)`，触屏不触发）；`.sheen` 悬停扫光；
+  - Tab：`.tab-pill` 背景/文字颜色过渡 + 按压缩放；侧栏当前项加金色导轨 `.nav-active`；
+  - 数据条：`.anim-grow` 从 0 生长到 `--w`（趋势市分数条、行业宽度条）；
+  - 数字：`useCountUp()`（`src/motion.ts`，easeOutCubic 700ms）用于总资产与趋势市分数，系统要求减少动态时直接给终值；
+  - 弹层：`anim-fade` 遮罩 + `anim-pop` 面板，遮罩加 `backdrop-blur-[2px]`；
+  - 骨架屏：`.skeleton` 呼吸 + 扫光。
+
 注意：`dist/`（仓库根）仍是唯一的部署产物，镜像只 `COPY dist/`；改完前端必须在 `frontend/` 内 `npm ci && npm run build`，再 `rsync -a --delete dist/ ../dist/`，源码与 `dist/` 一起提交。若只提交 `frontend/` 而没更新根 `dist/`，线上前端不会变。`frontend/dist/`、`frontend/node_modules/`、`frontend/dev/local-store.json` 已 gitignore；根 `.dockerignore` 排除 `frontend`，源码不进镜像。
 
 
@@ -1131,6 +1155,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 2026-11-04 · M13 趋势市闸门 + 板块趋势 | §6.16：新 `action=market`（免 user_id），趋势市四档评分（3 指数 55% + 18 板块广度 45%）+ 18 个板块趋势与拐点（金叉/死叉/收复60日线/斜率翻转，最近 10 个交易日）；建议闸门：空头/偏弱（<40 分）时 F1/E1/G1 买入建议降级 watch/info 并 7 天冷却（卖出不动、同日重算幂等）；前端市场页趋势市卡片 + 板块趋势筛选、总览/信号趋势市提示、建议卡「已限流」徽标；`frontend/scripts/m13-market-e2e.mjs` 45 条 + 引擎冒烟 35 条；无 DDL |
 | 2026-11-25 · M14 行业宽度 | §6.17：`action=market` 增 `breadth`（申万一级 31 行业 × 全部成分股的当日涨跌结构：上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额，宽度分 60/25/15 加权 + 五档 + 12 日历史），18 个 ETF 板块挂 `bw` 行业宽度小标（三个无口径板块为 null）；趋势市评分与建议闸门**未改动**；前端市场页新增行业宽度卡片；`frontend/scripts/m14-breadth-e2e.mjs` 71 条 + 纯函数冒烟 `.diag/smoke-breadth.mjs` 124 条；口径收紧：北交所代码判定 `^(4|8|92)`、`chg:null` 不得因 `Number(null)===0` 混入分母、`scoreOf` 主指标缺失返回 null；无 DDL |
 | 2026-11-26 · Tab 位置进 URL + 构建标识 | ① Tab 状态改以 **URL hash** 为准（`#/dash`、`#/market`、`#/market/breadth`）：刷新时浏览器原样带回地址，不依赖 localStorage / webview 存储策略；localStorage 退化为「URL 没带 tab 时」的兜底，`hashchange` 监听让手改 URL 与前进后退也同步。② 页脚新增 `构建 <YYYY-MM-DD HH:mm>`（vite `define` 注入 `__BUILD_ID__`，构建时取当时刻；不印 sha——先构建后提交，印出来会落后一次）：线上是否为最新包的判断从「猜」变成「看一眼」。纯前端，无接口/DDL 变更 |
+| 2026-11-26 · 换肤（暖白 / 午夜蓝）+ 动效 | §8.6：默认浅色主题（暖象牙白底 #f7f4ed、白卡、墨字 #16191d、香槟金主色 #8d6428），深色主题（#0d1420 海军蓝 + 金 #d7ab63）改为用户主动切换并存 `localStorage["app:theme"]`；**删掉 `prefers-color-scheme: dark` 覆盖块**——正是它把配色压成纯黑 + 灰字；新增 `warn/info/success/danger` 语义色并替换掉 21 处 `text-*-300/-400`；图表色改走 `var(--up)/var(--down)`；动效：入场上浮、卡片悬停抬升、Tab 过渡与按压、数据条从 0 生长、数字滚动（rAF）、弹层 fade+pop、骨架屏扫光、侧栏金色导轨，全部尊重 `prefers-reduced-motion`。纯前端，无接口 / DDL / 产物结构变更 |
 | 2026-11-26 · 大屏适配 | §8.5：手机优先布局不变，`≥1024` 改为**左侧固定导航 + 两列内容**，`≥1536` 三列、内容区 `max-w-7xl`；断点统一抬到 `lg`（768 不切两列，避免设置页字段换行）；跨列块显式 `lg:col-span-2 / 2xl:col-span-3`；市场页趋势市卡片 `lg` 起左右两栏；持仓/信号弹层加宽；主 Tab 按钮抽成 `TabButtons` 顶部与侧栏共用。纯前端，无接口 / DDL / 产物结构变更 |
 | 2026-11-25 · 刷新保持位置 | §8.2：主 Tab（`app:tab`）与市场子 Tab（`market:sub`）写入 localStorage，刷新/切回回到原 Tab；每个主 Tab 的滚动位置在**切 Tab 前**与 **pagehide/beforeunload** 各快照一次到 sessionStorage（不在 scroll 事件里连续存——切 Tab 时内容变短会让 browser 把 scrollY 归零，那种收缩归零不是用户位置），恢复时按 rAF 等「内容高度够」再滚（接口未回时页面很短，最长等 8 秒，用户一动滚轮/触摸/按键立即放弃），并置 `history.scrollRestoration = "manual"` 避免和浏览器抢滚动条。纯前端，无接口/DDL 变更 |
 | 2026-11-25 · 市场页子 Tab | §8.2：市场页 4 个模块（趋势市 / 板块趋势 / 行业宽度 / 宽基资金流）由纵向堆叠改为**页内子 Tab**，Tab 上带徽标（趋势分 9.5 / 上涨占比 11% / ⚡拐点 11 / 当日净申赎 -47.73 亿）；资金流改为**切到该 Tab 才拉取**（首屏少一次交易所请求），失败仍可单独「重试」；口径脚注常驻页面底部。纯前端，无 DDL、无接口变更 |

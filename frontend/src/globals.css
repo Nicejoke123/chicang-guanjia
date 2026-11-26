@@ -2,6 +2,10 @@
 @import "tw-animate-css";
 @import "../vendor/shadcn-tailwind-4.13.0.css";
 
+/* 深色主题由 <html data-theme="dark"> 驱动（不再跟系统 prefers-color-scheme 走：
+   之前那段媒体查询会把调好的海军蓝+金覆盖成 #0a0a0a 纯黑 + 灰字，这正是「黑不拉几看不清」的来源） */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 @utility scrollbar-thin {
   scrollbar-width: thin;
 }
@@ -18,40 +22,109 @@
   scrollbar-gutter: stable;
 }
 
-
+/* ============================================================
+   默认主题：暖象牙白 · 墨色文字 · 香槟金（浅色，主要使用场景）
+   ============================================================ */
 :root {
-  --background: #0a1120;
-  --foreground: #e9eef7;
-  --card: #101a2e;
-  --card-foreground: #e9eef7;
-  --popover: #131f36;
-  --popover-foreground: #e9eef7;
-  --primary: #d9a441;
-  --primary-foreground: #14100a;
-  --secondary: #16233c;
-  --secondary-foreground: #cfd9ea;
-  --muted: #15223a;
-  --muted-foreground: #7d8ca6;
-  --accent: #1b2a46;
-  --accent-foreground: #e9eef7;
-  --destructive: #e5484d;
-  --border: #223350;
-  --input: #223350;
-  --ring: #d9a441;
-  --chart-1: #d9a441;
-  --chart-2: #4f9cf7;
-  --chart-3: #3ec7a6;
-  --chart-4: #b06ef7;
-  --chart-5: #f77b5a;
+  --background: #f7f4ed;
+  --foreground: #16191d;
+  --card: #fffdf9;
+  --card-foreground: #16191d;
+  --popover: #fffefb;
+  --popover-foreground: #16191d;
+  --primary: #8d6428;
+  --primary-foreground: #fdf9f0;
+  --secondary: #efe9dc;
+  --secondary-foreground: #31363d;
+  --muted: #f0ebe0;
+  --muted-foreground: #5c6470;
+  --accent: #ebe3d2;
+  --accent-foreground: #2a2f36;
+  --destructive: #b02a21;
+  --border: #e3dccb;
+  --input: #dbd3c1;
+  --ring: #a8792f;
+  --chart-1: #a8792f;
+  --chart-2: #2f5d8a;
+  --chart-3: #26756a;
+  --chart-4: #6f5aa0;
+  --chart-5: #b0604a;
   --radius: 0.75rem;
-  --sidebar: #0d1526;
-  --sidebar-foreground: #e9eef7;
-  --sidebar-primary: #d9a441;
-  --sidebar-primary-foreground: #fafafa;
-  --sidebar-accent: #f5f5f5;
-  --sidebar-accent-foreground: #171717;
-  --sidebar-border: #e5e5e5;
-  --sidebar-ring: #a1a1a1;
+  --sidebar: #fffdf9;
+  --sidebar-foreground: #16191d;
+  --sidebar-primary: #8d6428;
+  --sidebar-primary-foreground: #fdf9f0;
+  --sidebar-accent: #efe9dc;
+  --sidebar-accent-foreground: #2a2f36;
+  --sidebar-border: #e3dccb;
+  --sidebar-ring: #a8792f;
+
+  /* 语义色（红涨绿跌 + 警示/信息/成功），深浅两套各自定义，保证对比度 */
+  --up: #bf2f24;
+  --down: #0d7a5a;
+  --warn: #9a6206;
+  --info: #1a6187;
+  --success: #0d7a5a;
+  --danger: #b02a21;
+
+  /* 光影 */
+  --shadow-card: 0 1px 2px rgba(22, 25, 29, 0.04), 0 10px 26px -16px rgba(22, 25, 29, 0.28);
+  --shadow-lift: 0 2px 6px rgba(22, 25, 29, 0.06), 0 18px 38px -18px rgba(22, 25, 29, 0.36);
+  --sheen: linear-gradient(120deg, transparent 20%, rgba(255, 255, 255, 0.55) 50%, transparent 80%);
+  --page-glow:
+    radial-gradient(900px 420px at 10% -10%, rgba(178, 133, 62, 0.12), transparent 68%),
+    radial-gradient(760px 380px at 98% 2%, rgba(47, 93, 138, 0.07), transparent 70%);
+}
+
+/* ============================================================
+   深色主题：午夜海军蓝 · 香槟金（重新调过对比度，次要文字提亮到 #9cb0c6）
+   ============================================================ */
+[data-theme="dark"] {
+  --background: #0d1420;
+  --foreground: #eaf0f8;
+  --card: #141d2b;
+  --card-foreground: #eaf0f8;
+  --popover: #17222f;
+  --popover-foreground: #eaf0f8;
+  --primary: #d7ab63;
+  --primary-foreground: #1a1409;
+  --secondary: #1b2635;
+  --secondary-foreground: #d3dcea;
+  --muted: #1a2431;
+  --muted-foreground: #9cb0c6;
+  --accent: #22304a;
+  --accent-foreground: #eef3fa;
+  --destructive: #e5484d;
+  --border: #273546;
+  --input: #2b3a4d;
+  --ring: #d7ab63;
+  --chart-1: #d7ab63;
+  --chart-2: #5aa2f0;
+  --chart-3: #3ec9a8;
+  --chart-4: #a78bfa;
+  --chart-5: #f0856a;
+  --sidebar: #101a27;
+  --sidebar-foreground: #eaf0f8;
+  --sidebar-primary: #d7ab63;
+  --sidebar-primary-foreground: #1a1409;
+  --sidebar-accent: #1b2635;
+  --sidebar-accent-foreground: #eef3fa;
+  --sidebar-border: #273546;
+  --sidebar-ring: #d7ab63;
+
+  --up: #ff6b63;
+  --down: #34d6a0;
+  --warn: #f0b355;
+  --info: #7cc7f2;
+  --success: #4fd6a6;
+  --danger: #ff8f89;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 18px 40px -24px rgba(0, 0, 0, 0.65);
+  --shadow-lift: 0 2px 8px rgba(0, 0, 0, 0.35), 0 26px 52px -26px rgba(0, 0, 0, 0.8);
+  --sheen: linear-gradient(120deg, transparent 20%, rgba(255, 255, 255, 0.14) 50%, transparent 80%);
+  --page-glow:
+    radial-gradient(900px 420px at 8% -12%, rgba(215, 171, 99, 0.13), transparent 68%),
+    radial-gradient(760px 380px at 100% 0%, rgba(90, 162, 240, 0.09), transparent 70%);
 }
 
 @theme inline {
@@ -86,62 +159,179 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
-  /* 红涨绿跌：让 `text-up` / `text-down` / `bg-up/10` 这类工具类真正生效
-     （此前 views 里写了 28 处 text-up/text-down，但主题没定义这两个色，实际都退化成继承色） */
-  --color-up: #ef5350;
-  --color-down: #2ebd85;
+  /* 红涨绿跌：让 `text-up` / `text-down` / `bg-up/10` 这类工具类真正生效 */
+  --color-up: var(--up);
+  --color-down: var(--down);
+  /* 语义色：替代散落各处的 text-amber-300 / text-sky-300 / text-red-400（浅色主题下这些 -300 号色几乎看不清） */
+  --color-warn: var(--warn);
+  --color-info: var(--info);
+  --color-success: var(--success);
+  --color-danger: var(--danger);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
-  --font-sans: Arial, Helvetica, sans-serif;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Source Han Sans SC", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
     "Liberation Mono", "Courier New", monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-    --card: #171717;
-    --card-foreground: #ededed;
-    --popover: #171717;
-    --popover-foreground: #ededed;
-    --primary: #ededed;
-    --primary-foreground: #171717;
-    --secondary: #262626;
-    --secondary-foreground: #ededed;
-    --muted: #262626;
-    --muted-foreground: #a1a1a1;
-    --accent: #262626;
-    --accent-foreground: #ededed;
-    --destructive: #ff6467;
-    --border: #ffffff1a;
-    --input: #ffffff26;
-    --ring: #737373;
-    --chart-1: #8e51ff;
-    --chart-2: #00bc7d;
-    --chart-3: #fe9a00;
-    --chart-4: #ad46ff;
-    --chart-5: #ff2056;
-    --sidebar: #171717;
-    --sidebar-foreground: #ededed;
-    --sidebar-primary: #8e51ff;
-    --sidebar-primary-foreground: #ededed;
-    --sidebar-accent: #262626;
-    --sidebar-accent-foreground: #ededed;
-    --sidebar-border: #ffffff1a;
-    --sidebar-ring: #737373;
-  }
+/* ---------- 基础样式 ---------- */
+html {
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
-  background: var(--background);
+  background-color: var(--background);
+  background-image: var(--page-glow);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
+::selection {
+  background: color-mix(in srgb, var(--primary) 26%, transparent);
+}
 
-.num { font-variant-numeric: tabular-nums; }
-.up { color: #ef5350; }
-.down { color: #2ebd85; }
+.num {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+.up { color: var(--up); }
+.down { color: var(--down); }
+
+/* ---------- 动效 ---------- */
+@keyframes rise {
+  from { opacity: 0; transform: translate3d(0, 10px, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes pop {
+  from { opacity: 0; transform: scale(0.965) translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes grow-w {
+  from { width: 0; }
+  to { width: var(--w, 0%); }
+}
+@keyframes sheen-sweep {
+  from { background-position: -180% 0; }
+  to { background-position: 180% 0; }
+}
+@keyframes breathe {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+@keyframes drift {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -5px, 0); }
+}
+
+/* 内容入场：切 Tab / 首次加载时用，带轻微上浮 + 淡入 */
+.anim-rise { animation: rise 0.42s cubic-bezier(0.22, 0.61, 0.36, 1) both; }
+.anim-fade { animation: fade 0.3s ease-out both; }
+.anim-pop { animation: pop 0.24s cubic-bezier(0.22, 0.61, 0.36, 1) both; }
+.anim-grow { animation: grow-w 0.72s cubic-bezier(0.22, 0.61, 0.36, 1) both; }
+.anim-breathe { animation: breathe 2.4s ease-in-out infinite; }
+
+/* 依次入场的延迟档（列表里用，最多 6 档，再多就没必要了） */
+.d1 { animation-delay: 0.04s; }
+.d2 { animation-delay: 0.08s; }
+.d3 { animation-delay: 0.12s; }
+.d4 { animation-delay: 0.16s; }
+.d5 { animation-delay: 0.2s; }
+.d6 { animation-delay: 0.24s; }
+
+/* 卡片：悬停微抬 + 阴影加深（只在有鼠标的设备上，触屏不触发） */
+.card-lift {
+  transition:
+    transform 0.28s cubic-bezier(0.22, 0.61, 0.36, 1),
+    box-shadow 0.28s ease,
+    border-color 0.28s ease,
+    background-color 0.28s ease;
+}
+@media (hover: hover) {
+  .card-lift:hover {
+    transform: translateY(-3px);
+    box-shadow: var(--shadow-lift);
+    border-color: color-mix(in srgb, var(--primary) 34%, var(--border));
+  }
+}
+
+/* 主视觉卡片：极淡的金色斜向渐变 */
+.hero-card {
+  background-image:
+    linear-gradient(158deg, color-mix(in srgb, var(--primary) 9%, var(--card)) 0%, var(--card) 52%),
+    var(--card);
+}
+
+/* 侧栏当前项的金色导轨 */
+.nav-active {
+  box-shadow: inset 2px 0 0 var(--primary);
+}
+
+/* 金色描边发光（用于关键数字/徽章） */
+.gold-ring {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent),
+    0 6px 18px -10px color-mix(in srgb, var(--primary) 55%, transparent);
+}
+
+/* 扫光：只在 hover 时跑一次，避免一直闪 */
+.sheen {
+  position: relative;
+  overflow: hidden;
+}
+@media (hover: hover) {
+  .sheen::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: var(--sheen);
+    background-size: 220% 100%;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+    pointer-events: none;
+  }
+  .sheen:hover::after {
+    opacity: 0.7;
+    animation: sheen-sweep 0.9s ease-out;
+  }
+}
+
+/* 顶部/子 Tab 的高亮块：颜色过渡 + 按下回弹 */
+.tab-pill {
+  transition: background-color 0.24s ease, color 0.24s ease, box-shadow 0.24s ease, transform 0.16s ease;
+}
+.tab-pill:active { transform: scale(0.97); }
+
+/* 骨架屏：脉冲 + 一层缓慢扫光 */
+.skeleton {
+  background-color: var(--muted);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--card) 70%, transparent) 45%,
+    transparent 90%
+  );
+  background-size: 220% 100%;
+  animation: breathe 1.6s ease-in-out infinite, sheen-sweep 2.2s linear infinite;
+}
+
+/* 尊重系统「减少动态效果」：一律关掉动画与过渡 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

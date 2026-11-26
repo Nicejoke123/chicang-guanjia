@@ -9,10 +9,10 @@ import { ACTION_META, RULE_LABELS, TYPE_LABELS, fmtMoney, fmtNum, fmtPct, pnlCls
 import type { FundInfoResp, FundPeriod, TodayRow, TodayStatus } from "../types";
 
 export const STATUS_META: Record<TodayStatus, { label: string; cls: string }> = {
-  realtime: { label: "实时", cls: "bg-sky-500/15 text-sky-300" },
+  realtime: { label: "实时", cls: "bg-sky-500/15 text-info" },
   closed: { label: "已收盘", cls: "bg-secondary text-secondary-foreground" },
-  confirmed: { label: "已更新", cls: "bg-emerald-500/15 text-emerald-300" },
-  estimate: { label: "估算", cls: "bg-amber-500/15 text-amber-300" },
+  confirmed: { label: "已更新", cls: "bg-emerald-500/15 text-success" },
+  estimate: { label: "估算", cls: "bg-amber-500/15 text-warn" },
   pending: { label: "待更新", cls: "bg-secondary/60 text-muted-foreground" },
   none: { label: "无数据", cls: "bg-secondary/60 text-muted-foreground" },
 };

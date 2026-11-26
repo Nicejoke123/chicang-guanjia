@@ -158,7 +158,7 @@ export default function Positions({
             {(cur ? cur.items : positions.slice().sort((a, b) => b.market_value - a.market_value)).map((p) => {
               const dcaNote = dcaPendingNote(p.id);
               return (
-              <div key={p.id} className="rounded-lg border border-border bg-card p-3.5">
+              <div key={p.id} className="card-lift rounded-lg border border-border bg-card p-3.5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <p className="truncate text-sm font-medium">
@@ -228,13 +228,13 @@ export default function Positions({
                     <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] text-primary">定投</span>
                   )}
                   {desc.pending && (
-                    <span className="ml-1 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-400">
+                    <span className="ml-1 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-info">
                       {desc.note ?? "待确认净值"}
                     </span>
                   )}
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
-                  <span className={t.side === "buy" ? "text-red-400" : "text-emerald-400"}>
+                  <span className={t.side === "buy" ? "text-up" : "text-down"}>
                     {desc.main}
                   </span>
                   {t.fee != null && (
@@ -494,11 +494,11 @@ function Modal({ title, children, onClose }: {
 }) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-6"
+      className="anim-fade fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-[2px] sm:items-center sm:p-6"
       onClick={onClose}
     >
       <div
-        className="max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-border bg-card p-5 sm:rounded-2xl lg:max-w-2xl"
+        className="anim-pop max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-border bg-card p-5 shadow-2xl sm:rounded-2xl lg:max-w-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="mb-4 text-base font-medium">{title}</h3>
@@ -797,7 +797,7 @@ function TradeForm({ position, userId, feeCfg, positionTrades, onClose, onDone, 
             <button key={s} type="button"
               className={`rounded-lg border px-3 py-2.5 text-sm ${
                 side === s
-                  ? s === "buy" ? "border-red-400/60 bg-red-500/10 text-red-300" : "border-emerald-400/60 bg-emerald-500/10 text-emerald-300"
+                  ? s === "buy" ? "border-red-400/60 bg-red-500/10 text-up" : "border-emerald-400/60 bg-emerald-500/10 text-down"
                   : "border-border bg-secondary/40 text-muted-foreground"
               }`}
               onClick={() => setSide(s)}>

@@ -5,6 +5,7 @@ import {
   Sheet, SheetContent, SheetHeader, SheetTitle,
 } from "@/components/ui/sheet";
 import { apiGet } from "../api";
+import { useCountUp } from "../motion";
 import {
   AdviceCard, EmptyHint, PositionRow, TYPE_COLORS, TYPE_LABELS,
   annotatePositions, dcaMonthly, fmtMoney, fmtNum, fmtPct, groupAdvicesByType, groupAndSortAdvices, pnlCls,
@@ -56,14 +57,15 @@ export default function Dashboard({
 
   const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
   const adviceFresh = data.advice_date === today;
+  const shownTotal = useCountUp(data.total_value);
 
   return (
     <div className="grid gap-4 pb-4 lg:grid-cols-2 lg:items-start">
-      <div className="rounded-xl border border-border bg-card p-4">
+      <div className="hero-card card-lift anim-rise rounded-xl border border-border bg-card p-4">
         <div className="flex items-end justify-between gap-3">
           <div>
             <p className="text-xs text-muted-foreground">总资产（最新价估算）</p>
-            <p className="num mt-1 text-3xl font-semibold tracking-tight">{fmtMoney(data.total_value)}</p>
+            <p className="num mt-1 text-3xl font-semibold tracking-tight">{fmtMoney(shownTotal)}</p>
           </div>
           <Button size="sm" variant="outline" onClick={onManualRefresh} disabled={refreshing}>
             {refreshing ? "刷新中…" : "刷新重算"}
@@ -86,7 +88,7 @@ export default function Dashboard({
       </div>
 
       {allocation.length > 0 && (
-        <div className="rounded-xl border border-border bg-card p-4">
+        <div className="card-lift anim-rise d2 rounded-xl border border-border bg-card p-4">
           <p className="mb-1 text-sm font-medium">资产大类分布</p>
           <div className="flex items-center gap-4">
             <div className="h-36 w-36 shrink-0">
@@ -120,7 +122,7 @@ export default function Dashboard({
       )}
 
       {activeDca.length > 0 && (
-        <div className="rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground lg:col-span-2">
+        <div className="card-lift rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground lg:col-span-2">
           启用定投 <span className="num text-foreground">{activeDca.length}</span> 笔 ·
           月投入约 <span className="num text-primary">{fmtMoney(dcaMonthTotal)}</span>
           （支付宝实际扣款后由系统自动记入流水）
@@ -156,7 +158,7 @@ export default function Dashboard({
         </div>
         {data.market?.regime ? (
           <div className={`mb-2 rounded-lg border px-3 py-2 text-[11px] leading-relaxed ${
-            data.market.regime.gated ? "border-amber-500/40 bg-amber-500/5 text-amber-300" : "border-border bg-card text-muted-foreground"
+            data.market.regime.gated ? "border-amber-500/40 bg-amber-500/5 text-warn" : "border-border bg-card text-muted-foreground"
           }`}>
             趋势市：<span className="font-medium">{data.market.regime.label}</span>
             <span className="num"> {data.market.regime.score}/100</span>
@@ -325,7 +327,7 @@ function PositionDetail({ position, onClose }: {
                         {h.change && (
                           <span className={`ml-1.5 rounded px-1 py-0.5 text-[9px] ${
                             h.change === "增持" || h.change === "新进"
-                              ? "bg-red-500/10 text-red-400" : "bg-emerald-500/10 text-emerald-400"}`}>
+                              ? "bg-red-500/10 text-up" : "bg-emerald-500/10 text-down"}`}>
                             {h.change}
                           </span>
                         )}

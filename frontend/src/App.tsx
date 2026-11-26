@@ -25,6 +25,28 @@ const TABS = [
 type TabId = (typeof TABS)[number]["id"];
 
 const TAB_KEY = "app:tab";
+const THEME_KEY = "app:theme";
+type Theme = "light" | "dark";
+
+// 主题：默认浅色（暖象牙白 + 香槟金），可切到深色（午夜海军蓝）。
+// 初值从 <html data-theme> 读——index.html 里的内联脚本已在首帧前写好，避免闪一下白/黑。
+const readTheme = (): Theme =>
+  document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+
+function ThemeGlyph({ dark }: { dark: boolean }) {
+  return dark ? (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+      strokeLinecap="round" strokeLinejoin="round" className="size-4" aria-hidden>
+      <path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8Z" />
+    </svg>
+  ) : (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+      strokeLinecap="round" strokeLinejoin="round" className="size-4" aria-hidden>
+      <circle cx="12" cy="12" r="4.2" />
+      <path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4 17 7M7 17l-1.6 1.6" />
+    </svg>
+  );
+}
 
 // 顶部（手机）和左侧（大屏）共用的一组主 Tab 按钮
 function TabButtons({ tab, onPick, vertical }: {
@@ -34,9 +56,9 @@ function TabButtons({ tab, onPick, vertical }: {
     <>
       {TABS.map((t) => (
         <button key={t.id}
-          className={`${vertical ? "w-full px-3 text-left" : "flex-1 px-2"} rounded-md py-1.5 text-sm transition-colors ${
+          className={`${vertical ? "w-full px-3 text-left" : "flex-1 px-2"} tab-pill rounded-md py-1.5 text-sm ${
             tab === t.id
-              ? "bg-primary/10 font-medium text-primary"
+              ? `bg-primary/10 font-medium text-primary${vertical ? " nav-active" : ""}`
               : "text-muted-foreground hover:bg-secondary/60"
           }`}
           onClick={() => onPick(t.id)}>
@@ -173,6 +195,18 @@ export default function App() {
   const [loadError, setLoadError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [addSignal, setAddSignal] = useState(0);
+  const [theme, setTheme] = useState<Theme>(readTheme);
+
+  // 主题落到 <html data-theme>，顺带更新移动端浏览器地址栏颜色
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem(THEME_KEY, theme); } catch { /* 隐私模式忽略 */ }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", theme === "dark" ? "#0d1420" : "#f7f4ed");
+  }, [theme]);
+  const toggleTheme = useCallback(() => {
+    setTheme((t) => (t === "dark" ? "light" : "dark"));
+  }, []);
   const sessionRefreshed = useRef(false);
 
   // 刷新后回到原来那个 Tab 的滚动位置（关闭浏览器自带恢复，避免两边抢滚动条）
@@ -245,7 +279,7 @@ export default function App() {
     return (
       <div className="min-h-dvh bg-background text-foreground">
         <Entry onEnter={enter} />
-        <Toaster position="top-center" theme="dark" />
+        <Toaster position="top-center" theme={theme} />
       </div>
     );
   }
@@ -253,24 +287,33 @@ export default function App() {
   return (
     <div className="mx-auto flex min-h-dvh w-full max-w-lg flex-col bg-background text-foreground lg:max-w-none lg:flex-row">
       {/* 大屏：左侧固定导航 */}
-      <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-r border-border px-4 py-6 lg:flex">
+      <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-r border-border bg-sidebar px-4 py-6 lg:flex">
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="text-sm font-semibold tracking-wide">持仓管家</h1>
           <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-secondary-foreground">
             {user.name}
           </span>
         </div>
-        <button
-          className="mt-2 self-start text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-          onClick={switchUser}>
-          切换用户
-        </button>
+        <div className="mt-2 flex items-center gap-3">
+          <button
+            className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            onClick={switchUser}>
+            切换用户
+          </button>
+          <button
+            className="flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+            onClick={toggleTheme}
+            title="切换浅色 / 深色">
+            <ThemeGlyph dark={theme === "dark"} />
+            {theme === "dark" ? "深色" : "浅色"}
+          </button>
+        </div>
         <nav className="mt-6 flex flex-col gap-0.5" aria-label="主菜单">
           <TabButtons tab={tab} onPick={setTab} vertical />
         </nav>
         <p className="mt-auto text-[10px] leading-relaxed text-muted-foreground">
           规则引擎基于公开行情计算，仅供参考
-          <span className="mt-1 block opacity-60">构建 {__BUILD_ID__}</span>
+          <span className="mt-1 block opacity-70">构建 {__BUILD_ID__}</span>
         </p>
       </aside>
 
@@ -283,10 +326,18 @@ export default function App() {
               {user.name}
             </span>
           </h1>
-          <button className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-            onClick={switchUser}>
-            切换用户
-          </button>
+          <div className="flex items-center gap-3">
+            <button className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+              onClick={switchUser}>
+              切换用户
+            </button>
+            <button
+              className="rounded-full border border-border p-1.5 text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+              onClick={toggleTheme}
+              aria-label="切换浅色 / 深色主题">
+              <ThemeGlyph dark={theme === "dark"} />
+            </button>
+          </div>
         </div>
         <nav className="flex gap-1 px-3 pb-2" aria-label="主菜单">
           <TabButtons tab={tab} onPick={setTab} />
@@ -300,11 +351,12 @@ export default function App() {
             <button className="underline" onClick={() => loadDashboard()}>重试</button>
           </div>
         )}
+        <div key={tab} className="anim-rise">
         {!data ? (
           loadError ? null : (
             <div className="space-y-4 pt-4">
               {[96, 140, 88].map((h, i) => (
-                <div key={i} className="animate-pulse rounded-xl bg-card" style={{ height: h }} />
+                <div key={i} className={`skeleton d${i + 1} rounded-xl`} style={{ height: h }} />
               ))}
               <p className="text-center text-xs text-muted-foreground">正在加载行情与建议…</p>
             </div>
@@ -329,14 +381,15 @@ export default function App() {
         ) : (
           <Settings userId={user.id} notify={notify} onChanged={onChanged} />
         )}
+        </div>
       </main>
 
       <footer className="mx-auto w-full max-w-lg px-4 pb-5 pt-3 text-center text-[10px] leading-relaxed text-muted-foreground md:max-w-2xl lg:max-w-5xl lg:pb-8 2xl:max-w-7xl">
         建议由规则引擎基于公开行情计算，仅供参考，不构成投资建议；场外基金净值为 T+1 确认价，积存金基准价与银行成交价存在价差
-        <span className="mt-1 block text-muted-foreground/60">构建 {__BUILD_ID__}</span>
+        <span className="mt-1 block text-muted-foreground/75">构建 {__BUILD_ID__}</span>
       </footer>
       </div>
-      <Toaster position="top-center" theme="dark" />
+      <Toaster position="top-center" theme={theme} />
     </div>
   );
 }
