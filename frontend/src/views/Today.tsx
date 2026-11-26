@@ -59,7 +59,7 @@ function RowItem({ row, onOpen }: { row: TodayRow; onOpen: (r: TodayRow) => void
 function GroupPanel({ g, onOpen }: { g: TodayGroup; onOpen: (r: TodayRow) => void }) {
   const s = g.subtotal;
   return (
-    <div className="space-y-2">
+    <div className="space-y-2 lg:col-span-2">
       <div className="rounded-lg border border-border bg-card/60 px-3 py-2.5">
         <div className="flex items-baseline justify-between">
           <span className="text-xs text-muted-foreground">{g.label} 今日收益</span>
@@ -76,7 +76,9 @@ function GroupPanel({ g, onOpen }: { g: TodayGroup; onOpen: (r: TodayRow) => voi
           {g.none_count > 0 && <span>{g.none_count} 只行情不可用</span>}
         </div>
       </div>
-      {sortRows(g.rows).map((r) => <RowItem key={r.code} row={r} onOpen={onOpen} />)}
+      <div className="grid gap-2 lg:grid-cols-2 2xl:grid-cols-3">
+        {sortRows(g.rows).map((r) => <RowItem key={r.code} row={r} onOpen={onOpen} />)}
+      </div>
     </div>
   );
 }
@@ -129,8 +131,8 @@ export default function Today({ userId }: { userId: string }) {
     : `${m}月${dd}日收益回顾`;
 
   return (
-    <div className="space-y-3 pb-4">
-      <div className="rounded-xl border border-border bg-card p-4">
+    <div className="grid gap-3 pb-4 lg:grid-cols-2 lg:items-start">
+      <div className="rounded-xl border border-border bg-card p-4 lg:col-span-2">
         <div className="flex items-start justify-between">
           <div>
             <p className="text-xs text-muted-foreground">{title} · {data.anchor_date}</p>
@@ -148,7 +150,7 @@ export default function Today({ userId }: { userId: string }) {
         {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
       </div>
 
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap gap-1.5 lg:col-span-2">
         {data.groups.map((g) => (
           <button key={g.type}
             className={`rounded-full px-3 py-1.5 text-xs transition-colors ${
@@ -171,7 +173,7 @@ export default function Today({ userId }: { userId: string }) {
         </p>
       )}
 
-      <p className="pt-1 text-[10px] leading-relaxed text-muted-foreground">
+      <p className="pt-1 text-[10px] leading-relaxed text-muted-foreground lg:col-span-2">
         场外基金当日净值一般于 20:30 后陆续发布（QDII 多为次日），发布前为估算、发布后自动换算为实际净值收益；
         收益为毛额（未计赎回费），估算仅供参考，不构成投资建议
       </p>

@@ -33,7 +33,7 @@ export default function History({ userId }: { userId: string }) {
     map.get(a.advice_date)!.push(a);
   }
   return (
-    <div className="space-y-5 pb-4">
+    <div className="grid gap-5 pb-4 lg:grid-cols-2 lg:items-start 2xl:grid-cols-3">
       {groups.map(([date, list], i) => (
         <section key={date}>
           <h2 className="mb-2 text-sm font-medium">

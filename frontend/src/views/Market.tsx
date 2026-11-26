@@ -98,39 +98,46 @@ function RegimeCard({ mk, onRefresh, loading }: { mk: MarketData; onRefresh: () 
         </Button>
       </div>
 
-      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-secondary">
-        <div className={`h-full rounded-full ${r.gated ? "bg-emerald-500/70" : "bg-red-500/70"}`}
-          style={{ width: `${Math.max(2, Math.min(100, r.score))}%` }} />
-      </div>
-
-      <div className="mt-3 grid grid-cols-3 gap-2">
-        <Stat label="指数趋势分" value={`${fmtNum(r.indexScore, 1)}`} />
-        <Stat label="板块广度" value={r.breadth == null ? "--" : `${fmtNum(r.breadth, 0)}%`}
-          cls={r.breadth == null ? "" : r.breadth >= 50 ? "up" : "down"} />
-        <Stat label="补仓闸门" value={r.gated ? "已开启" : "未开启"} cls={r.gated ? "down" : "up"} />
-      </div>
-
-      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-        <span className={`rounded px-1.5 py-0.5 ${r.gated ? "bg-emerald-500/15 text-down" : "bg-red-500/15 text-up"}`}>
-          {r.gated ? `空头/偏弱：补仓类建议已限流（每 ${r.cooldownDays} 天最多 1 次）` : "未触发闸门：买卖信号按纪律执行"}
-        </span>
-        <span className="rounded bg-secondary px-1.5 py-0.5 text-muted-foreground">
-          向上 {r.counts.up} · 修复 {r.counts.recover} · 震荡 {r.counts.range} · 向下 {r.counts.down}
-        </span>
-      </div>
-      <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{r.advice}</p>
-
-      <div className="mt-2.5 space-y-1">
-        {mk.indices.map((i: IndexTrend) => (
-          <div key={i.key} className="flex items-center gap-2 text-xs">
-            <span className="w-16 shrink-0 text-muted-foreground">{i.name}</span>
-            <TrendChip trend={i.trend} />
-            <span className={`num ${clsOf(i.ret20)}`}>20日 {fmtPct(i.ret20)}</span>
-            <span className={`num ml-auto text-[11px] ${(i.score ?? 0) >= 50 ? "text-up" : "text-down"}`}>{fmtNum(i.score, 1)} 分</span>
+      <div className="lg:grid lg:grid-cols-[1.15fr_1fr] lg:gap-x-8">
+        <div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-secondary">
+            <div className={`h-full rounded-full ${r.gated ? "bg-emerald-500/70" : "bg-red-500/70"}`}
+              style={{ width: `${Math.max(2, Math.min(100, r.score))}%` }} />
           </div>
-        ))}
+
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            <Stat label="指数趋势分" value={`${fmtNum(r.indexScore, 1)}`} />
+            <Stat label="板块广度" value={r.breadth == null ? "--" : `${fmtNum(r.breadth, 0)}%`}
+              cls={r.breadth == null ? "" : r.breadth >= 50 ? "up" : "down"} />
+            <Stat label="补仓闸门" value={r.gated ? "已开启" : "未开启"} cls={r.gated ? "down" : "up"} />
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className={`rounded px-1.5 py-0.5 ${r.gated ? "bg-emerald-500/15 text-down" : "bg-red-500/15 text-up"}`}>
+              {r.gated ? `空头/偏弱：补仓类建议已限流（每 ${r.cooldownDays} 天最多 1 次）` : "未触发闸门：买卖信号按纪律执行"}
+            </span>
+            <span className="rounded bg-secondary px-1.5 py-0.5 text-muted-foreground">
+              向上 {r.counts.up} · 修复 {r.counts.recover} · 震荡 {r.counts.range} · 向下 {r.counts.down}
+            </span>
+          </div>
+          <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{r.advice}</p>
+        </div>
+
+        <div className="lg:border-l lg:border-border lg:pl-8">
+          <p className="mt-3 text-[10px] text-muted-foreground lg:mt-0">宽基指数趋势明细</p>
+          <div className="mt-1 space-y-1.5">
+            {mk.indices.map((i: IndexTrend) => (
+              <div key={i.key} className="flex items-center gap-2 text-xs">
+                <span className="w-16 shrink-0 text-muted-foreground">{i.name}</span>
+                <TrendChip trend={i.trend} />
+                <span className={`num ${clsOf(i.ret20)}`}>20日 {fmtPct(i.ret20)}</span>
+                <span className={`num ml-auto text-[11px] ${(i.score ?? 0) >= 50 ? "text-up" : "text-down"}`}>{fmtNum(i.score, 1)} 分</span>
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-[10px] text-muted-foreground">更新于 {updated} · 指数趋势分 55% + 板块广度 45%</p>
+        </div>
       </div>
-      <p className="mt-2 text-[10px] text-muted-foreground">更新于 {updated} · 指数趋势分 55% + 板块广度 45%</p>
     </div>
   );
 }
@@ -254,7 +261,9 @@ function BreadthCard({ bw }: { bw?: BreadthData | null }) {
             {filter === "all" ? "行业明细暂不可用" : "当前筛选下没有行业"}
           </p>
         ) : (
-          shown.map((x) => <IndustryRow key={x.code} x={x} />)
+          <div className="grid grid-cols-1 gap-1.5 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+            {shown.map((x) => <IndustryRow key={x.code} x={x} />)}
+          </div>
         )}
       </div>
 
@@ -312,7 +321,7 @@ function SectorRow({ s }: { s: SectorTrend }) {
       </p>
       <p className="text-[10px] text-muted-foreground">
         MA20 {fmtNum(s.ma20, digits)} · MA60 {fmtNum(s.ma60, digits)} · MA60斜率 {fmtPct(s.slope60, false)}/10日
-        {turn ? ` · 拐点依据：${turn.why}（${turn.date}）` : ""}
+        {turn ? <>{` · 拐点依据：${turn.why}`}<span className="whitespace-nowrap">（{turn.date}）</span></> : null}
       </p>
     </div>
   );
@@ -560,7 +569,9 @@ export default function Market() {
                 </button>
               ))}
             </div>
-            {filteredSectors.map((x) => <SectorRow key={x.key} s={x} />)}
+            <div className="grid grid-cols-1 gap-2 lg:grid-cols-2 2xl:grid-cols-3">
+              {filteredSectors.map((x) => <SectorRow key={x.key} s={x} />)}
+            </div>
             {filteredSectors.length === 0 && (
               <p className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
                 当前筛选下没有板块
@@ -645,16 +656,18 @@ export default function Market() {
                 <h2 className="text-sm font-semibold">分指数资金流</h2>
                 <p className="text-[10px] text-muted-foreground">点击展开 ETF 明细</p>
               </div>
-              {data.families.map((fam) => (
-                <FamilyRow key={fam.key} fam={fam} open={openKey === fam.key}
-                  onToggle={() => setOpenKey(openKey === fam.key ? null : fam.key)} />
-              ))}
+              <div className="grid grid-cols-1 gap-2 lg:grid-cols-2 2xl:grid-cols-3">
+                {data.families.map((fam) => (
+                  <FamilyRow key={fam.key} fam={fam} open={openKey === fam.key}
+                    onToggle={() => setOpenKey(openKey === fam.key ? null : fam.key)} />
+                ))}
+              </div>
             </div>
           </>
         )
       )}
 
-      <div className="rounded-lg border border-dashed border-border p-3 text-[10px] leading-relaxed text-muted-foreground">
+      <div className="rounded-lg border border-dashed border-border p-3 text-[10px] leading-relaxed text-muted-foreground lg:columns-2 lg:gap-6">
         <p>趋势市口径：3 个宽基指数趋势分（权重 55%）+ 18 个板块广度（45%），四档 ≥65 多头 / 40–65 震荡 / 25–40 偏弱 / &lt;25 空头；&lt;40 分时补仓类建议降级限流。</p>
         <p className="mt-1">板块趋势口径：MA5/20/60/120 结构 + MA60 十日斜率 + 20/60 日涨幅 + 250 日回撤，代理标的为对应行业/主题 ETF（真实可交易），不构成投资建议。</p>
         <p className="mt-1">行业宽度口径：当日涨跌家数结构（上涨家数占比 + 中位涨幅 + 强势/弱势占比），不是「站上 MA20 的均线宽度」；停牌与北交所无行情个股已剔除；分类为申万一级 31 行业。</p>

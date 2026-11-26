@@ -26,6 +26,27 @@ type TabId = (typeof TABS)[number]["id"];
 
 const TAB_KEY = "app:tab";
 
+// 顶部（手机）和左侧（大屏）共用的一组主 Tab 按钮
+function TabButtons({ tab, onPick, vertical }: {
+  tab: TabId; onPick: (id: TabId) => void; vertical?: boolean;
+}) {
+  return (
+    <>
+      {TABS.map((t) => (
+        <button key={t.id}
+          className={`${vertical ? "w-full px-3 text-left" : "flex-1 px-2"} rounded-md py-1.5 text-sm transition-colors ${
+            tab === t.id
+              ? "bg-primary/10 font-medium text-primary"
+              : "text-muted-foreground hover:bg-secondary/60"
+          }`}
+          onClick={() => onPick(t.id)}>
+          {t.label}
+        </button>
+      ))}
+    </>
+  );
+}
+
 // Tab 状态以 URL hash 为准（#/market、#/market/breadth）：刷新后浏览器把地址原样还回来，
 // 不依赖 localStorage 是否被清、也不依赖 webview 的存储策略；localStorage 只当「URL 没带 tab 时」的兜底。
 const readHashTab = (): TabId | null => {
@@ -230,8 +251,31 @@ export default function App() {
   }
 
   return (
-    <div className="mx-auto flex min-h-dvh max-w-lg flex-col bg-background text-foreground">
-      <header className="sticky top-0 z-30 border-b border-border bg-background/90 backdrop-blur">
+    <div className="mx-auto flex min-h-dvh w-full max-w-lg flex-col bg-background text-foreground lg:max-w-none lg:flex-row">
+      {/* 大屏：左侧固定导航 */}
+      <aside className="sticky top-0 hidden h-dvh w-60 shrink-0 flex-col border-r border-border px-4 py-6 lg:flex">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-sm font-semibold tracking-wide">持仓管家</h1>
+          <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-secondary-foreground">
+            {user.name}
+          </span>
+        </div>
+        <button
+          className="mt-2 self-start text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          onClick={switchUser}>
+          切换用户
+        </button>
+        <nav className="mt-6 flex flex-col gap-0.5" aria-label="主菜单">
+          <TabButtons tab={tab} onPick={setTab} vertical />
+        </nav>
+        <p className="mt-auto text-[10px] leading-relaxed text-muted-foreground">
+          规则引擎基于公开行情计算，仅供参考
+          <span className="mt-1 block opacity-60">构建 {__BUILD_ID__}</span>
+        </p>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+      <header className="sticky top-0 z-30 border-b border-border bg-background/90 backdrop-blur lg:hidden">
         <div className="flex items-center justify-between px-4 py-3">
           <h1 className="text-sm font-semibold tracking-wide">
             持仓管家
@@ -244,22 +288,12 @@ export default function App() {
             切换用户
           </button>
         </div>
-        <nav className="flex gap-1 px-3 pb-2">
-          {TABS.map((t) => (
-            <button key={t.id}
-              className={`flex-1 rounded-md px-2 py-1.5 text-sm transition-colors ${
-                tab === t.id
-                  ? "bg-primary/10 font-medium text-primary"
-                  : "text-muted-foreground hover:bg-secondary/60"
-              }`}
-              onClick={() => setTab(t.id)}>
-              {t.label}
-            </button>
-          ))}
+        <nav className="flex gap-1 px-3 pb-2" aria-label="主菜单">
+          <TabButtons tab={tab} onPick={setTab} />
         </nav>
       </header>
 
-      <main className="flex-1 px-4 pt-4">
+      <main className="mx-auto w-full max-w-lg flex-1 px-4 pt-4 md:max-w-2xl lg:max-w-5xl lg:px-8 lg:pt-7 2xl:max-w-7xl">
         {loadError && !data && (
           <div className="rounded-lg border border-destructive/40 p-4 text-center text-sm text-destructive">
             数据加载失败，请检查网络后
@@ -297,10 +331,11 @@ export default function App() {
         )}
       </main>
 
-      <footer className="px-4 pb-5 pt-3 text-center text-[10px] leading-relaxed text-muted-foreground">
+      <footer className="mx-auto w-full max-w-lg px-4 pb-5 pt-3 text-center text-[10px] leading-relaxed text-muted-foreground md:max-w-2xl lg:max-w-5xl lg:pb-8 2xl:max-w-7xl">
         建议由规则引擎基于公开行情计算，仅供参考，不构成投资建议；场外基金净值为 T+1 确认价，积存金基准价与银行成交价存在价差
         <span className="mt-1 block text-muted-foreground/60">构建 {__BUILD_ID__}</span>
       </footer>
+      </div>
       <Toaster position="top-center" theme="dark" />
     </div>
   );

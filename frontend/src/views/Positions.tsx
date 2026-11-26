@@ -111,7 +111,7 @@ export default function Positions({
 
   return (
     <div className="space-y-4 pb-4">
-      <Button className="w-full" onClick={() => setShowAdd(true)}>+ 添加持仓</Button>
+      <Button className="w-full lg:w-auto" onClick={() => setShowAdd(true)}>+ 添加持仓</Button>
 
       <section className="space-y-3">
         <h2 className="text-sm font-medium">持仓管理（{positions.length}）</h2>
@@ -154,7 +154,7 @@ export default function Positions({
                 </span>
               </p>
             </div>
-            <div className="space-y-2">
+            <div className="space-y-2 lg:grid lg:grid-cols-2 lg:gap-2 lg:space-y-0 2xl:grid-cols-3">
             {(cur ? cur.items : positions.slice().sort((a, b) => b.market_value - a.market_value)).map((p) => {
               const dcaNote = dcaPendingNote(p.id);
               return (
@@ -498,7 +498,7 @@ function Modal({ title, children, onClose }: {
       onClick={onClose}
     >
       <div
-        className="max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-border bg-card p-5 sm:rounded-2xl"
+        className="max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-border bg-card p-5 sm:rounded-2xl lg:max-w-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="mb-4 text-base font-medium">{title}</h3>

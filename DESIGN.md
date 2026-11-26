@@ -928,7 +928,7 @@ ETF 代理 ≠ 行业全样本（个别行业 ETF 规模小、折溢价会污染
 
 ### 8.1 技术形态
 
-React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB / CSS ~160KB，内容哈希文件名）；`/` 与无扩展名路由回退 index.html（SPA）。
+React SPA + Tailwind（暗色主题）+ recharts 图表；**移动优先、≥1024 走左侧栏 + 多列**（见 §8.5）；单 bundle（JS ~820KB / CSS ~165KB，内容哈希文件名）；`/` 与无扩展名路由回退 index.html（SPA）。
 
 ### 8.2 页面结构（Tab）
 
@@ -950,6 +950,24 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；单 bundle（JS ~740KB
 ### 8.4 前端源码位置（缺口已闭合，2026-10-12）
 
 前端源码已随本仓库一并纳入 `frontend/`（React 19 + Vite/rolldown + Tailwind 4 + shadcn 风格组件；`src/` `components/` `hooks/` `lib/` `vendor/` `scripts/` `dev/` + vite/ts/postcss 配置），构建与同步流程见 `frontend/README.md`。
+
+### 8.5 大屏适配（手机优先不变，桌面加侧栏 + 多列）
+
+断点用 Tailwind 默认值：`md 768 / lg 1024 / xl 1280 / 2xl 1536`。
+
+| 宽度 | 布局 |
+| --- | --- |
+| < 768（手机，主用场景） | 与改造前**完全一致**：单列、`max-w-lg`(512) 居中、顶部横向 Tab 条（`lg:hidden`）、页脚构建标识 |
+| 768–1023（平板 / 窄窗口） | 仍单列，主内容放到 `max-w-2xl`(672)，顶部 Tab 条 |
+| ≥ 1024（`lg`） | 顶部 Tab 条隐藏，改为**左侧固定导航**（240px、`lg:h-dvh`，含用户名 / 切换用户 / 构建标识）；内容区 `max-w-5xl`(1024)；各页根容器由 `space-y-*` 变**两列 grid**，卡片列表（建议 / 信号 / 持仓 / 今日行 / 板块 / 资金族 / 历史）内部再分两列；持仓与信号弹层加宽（`lg:max-w-2xl`）；市场页口径脚注 `lg:columns-2` |
+| ≥ 1280（`xl`） | 设置页（表单密集）才分两列；行业宽度条目三列 |
+| ≥ 1536（`2xl`） | 内容区放到 `max-w-7xl`(1280)，卡片流三列，行业宽度条目四列 |
+
+- **只加类名、不重排结构**：唯一的结构改动是 App 外壳（`<aside>` 侧栏 + 包一层 `<div>` 承载 header/main/footer），手机端 DOM 顺序与样式不变；主 Tab 按钮抽成 `TabButtons`，顶部与侧栏共用同一份。
+- **断点选 `lg` 而不是 `md`**：768 宽就切两列会把设置页的字段标签挤成换行、输入框变窄；平板宁可单列加宽。
+- **跨列要显式写**：整行块（总览定投条、今日建议筛选 chips、`查看更多/更多` 按钮）加 `lg:col-span-2 2xl:col-span-3`，否则会被挤到下一列（1920 下表现为卡片跑到右上角）。
+- 市场页趋势市卡片在 `lg` 变左右两栏（左：分数 / 闸门 / 建议，右：宽基指数明细），避免一张卡拉满 1024px。
+- 验证方式：1280 / 1920 直接看浏览器窗口；手机与平板宽度用「外层页面 + 定宽 iframe」（媒体查询按 iframe 宽度生效，1920 再加 `transform: scale()` 缩放进视口截图），未引入额外测试依赖，也不改动 `dist/` 产物结构。
 
 注意：`dist/`（仓库根）仍是唯一的部署产物，镜像只 `COPY dist/`；改完前端必须在 `frontend/` 内 `npm ci && npm run build`，再 `rsync -a --delete dist/ ../dist/`，源码与 `dist/` 一起提交。若只提交 `frontend/` 而没更新根 `dist/`，线上前端不会变。`frontend/dist/`、`frontend/node_modules/`、`frontend/dev/local-store.json` 已 gitignore；根 `.dockerignore` 排除 `frontend`，源码不进镜像。
 
@@ -1113,6 +1131,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 2026-11-04 · M13 趋势市闸门 + 板块趋势 | §6.16：新 `action=market`（免 user_id），趋势市四档评分（3 指数 55% + 18 板块广度 45%）+ 18 个板块趋势与拐点（金叉/死叉/收复60日线/斜率翻转，最近 10 个交易日）；建议闸门：空头/偏弱（<40 分）时 F1/E1/G1 买入建议降级 watch/info 并 7 天冷却（卖出不动、同日重算幂等）；前端市场页趋势市卡片 + 板块趋势筛选、总览/信号趋势市提示、建议卡「已限流」徽标；`frontend/scripts/m13-market-e2e.mjs` 45 条 + 引擎冒烟 35 条；无 DDL |
 | 2026-11-25 · M14 行业宽度 | §6.17：`action=market` 增 `breadth`（申万一级 31 行业 × 全部成分股的当日涨跌结构：上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额，宽度分 60/25/15 加权 + 五档 + 12 日历史），18 个 ETF 板块挂 `bw` 行业宽度小标（三个无口径板块为 null）；趋势市评分与建议闸门**未改动**；前端市场页新增行业宽度卡片；`frontend/scripts/m14-breadth-e2e.mjs` 71 条 + 纯函数冒烟 `.diag/smoke-breadth.mjs` 124 条；口径收紧：北交所代码判定 `^(4|8|92)`、`chg:null` 不得因 `Number(null)===0` 混入分母、`scoreOf` 主指标缺失返回 null；无 DDL |
 | 2026-11-26 · Tab 位置进 URL + 构建标识 | ① Tab 状态改以 **URL hash** 为准（`#/dash`、`#/market`、`#/market/breadth`）：刷新时浏览器原样带回地址，不依赖 localStorage / webview 存储策略；localStorage 退化为「URL 没带 tab 时」的兜底，`hashchange` 监听让手改 URL 与前进后退也同步。② 页脚新增 `构建 <YYYY-MM-DD HH:mm>`（vite `define` 注入 `__BUILD_ID__`，构建时取当时刻；不印 sha——先构建后提交，印出来会落后一次）：线上是否为最新包的判断从「猜」变成「看一眼」。纯前端，无接口/DDL 变更 |
+| 2026-11-26 · 大屏适配 | §8.5：手机优先布局不变，`≥1024` 改为**左侧固定导航 + 两列内容**，`≥1536` 三列、内容区 `max-w-7xl`；断点统一抬到 `lg`（768 不切两列，避免设置页字段换行）；跨列块显式 `lg:col-span-2 / 2xl:col-span-3`；市场页趋势市卡片 `lg` 起左右两栏；持仓/信号弹层加宽；主 Tab 按钮抽成 `TabButtons` 顶部与侧栏共用。纯前端，无接口 / DDL / 产物结构变更 |
 | 2026-11-25 · 刷新保持位置 | §8.2：主 Tab（`app:tab`）与市场子 Tab（`market:sub`）写入 localStorage，刷新/切回回到原 Tab；每个主 Tab 的滚动位置在**切 Tab 前**与 **pagehide/beforeunload** 各快照一次到 sessionStorage（不在 scroll 事件里连续存——切 Tab 时内容变短会让 browser 把 scrollY 归零，那种收缩归零不是用户位置），恢复时按 rAF 等「内容高度够」再滚（接口未回时页面很短，最长等 8 秒，用户一动滚轮/触摸/按键立即放弃），并置 `history.scrollRestoration = "manual"` 避免和浏览器抢滚动条。纯前端，无接口/DDL 变更 |
 | 2026-11-25 · 市场页子 Tab | §8.2：市场页 4 个模块（趋势市 / 板块趋势 / 行业宽度 / 宽基资金流）由纵向堆叠改为**页内子 Tab**，Tab 上带徽标（趋势分 9.5 / 上涨占比 11% / ⚡拐点 11 / 当日净申赎 -47.73 亿）；资金流改为**切到该 Tab 才拉取**（首屏少一次交易所请求），失败仍可单独「重试」；口径脚注常驻页面底部。纯前端，无 DDL、无接口变更 |
 | 2026-10-28 · M12 交易系统 | §6.15：新 Tab「信号」+ `action=signals/backtest` + `POST ack_signal`；functions/signals.mjs 三策略买卖点（趋势突破/超跌反弹/量价异动，盘中现价覆盖口径）+ 同条件历史回测（含买入持有基准）；触发按交易日去重落 run_state；设置页自选股；`frontend/scripts/m12-signals-e2e.mjs` 34 条断言 + 引擎冒烟 24 条；无 DDL |

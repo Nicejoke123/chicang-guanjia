@@ -350,10 +350,10 @@ export default function Signals({ userId, notify, onChanged, onGotoPositions }: 
           : "休市：按最近收盘价计算";
 
   return (
-    <div className="space-y-4 pb-4">
+    <div className="grid gap-4 pb-4 lg:grid-cols-2 lg:items-start">
       {/* 顶部提示条：未确认的触发记录 */}
       {data.banner.unacked_count > 0 && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3.5">
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3.5 lg:col-span-2">
           <div className="flex items-center justify-between gap-2">
             <p className="text-xs font-medium text-amber-500">
               有 {data.banner.unacked_count} 条买卖点触发待确认
@@ -376,7 +376,7 @@ export default function Signals({ userId, notify, onChanged, onGotoPositions }: 
         </div>
       )}
 
-      <div className="rounded-xl border border-border bg-card p-4">
+      <div className="rounded-xl border border-border bg-card p-4 lg:col-span-2">
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="text-xs text-muted-foreground">
@@ -415,18 +415,20 @@ export default function Signals({ userId, notify, onChanged, onGotoPositions }: 
         </div>
       </div>
 
-      <div className="space-y-2">
+      <div className="space-y-2 lg:col-span-2">
         <div className="flex items-end justify-between px-1">
           <h2 className="text-sm font-semibold">信号列表</h2>
           <p className="text-[10px] text-muted-foreground">卖点 &gt; 买点 &gt; 临近 &gt; 观望</p>
         </div>
-        {items.map((it) => (
-          <SignalCard key={it.code} item={it} userId={userId} notify={notify}
-            onChanged={onChanged} onGotoPositions={onGotoPositions} />
-        ))}
+        <div className="grid gap-2 lg:grid-cols-2 2xl:grid-cols-3">
+          {items.map((it) => (
+            <SignalCard key={it.code} item={it} userId={userId} notify={notify}
+              onChanged={onChanged} onGotoPositions={onGotoPositions} />
+          ))}
+        </div>
       </div>
 
-      <div className="rounded-lg border border-dashed border-border p-3 text-[10px] leading-relaxed text-muted-foreground">
+      <div className="rounded-lg border border-dashed border-border p-3 text-[10px] leading-relaxed text-muted-foreground lg:col-span-2 lg:columns-2 lg:gap-6">
         <p>口径：三种策略（趋势突破 / 超跌反弹 / 量价异动）共用同一套参数做实时判定与历史回测；盘中用现价覆盖最后一根日线并标注「盘中价」，未收盘前信号可能反复。</p>
         <p className="mt-1">监测范围 = 持仓中的股票与场内 ETF + 「设置 → 自选股」；每只标的的触发按交易日去重，只提示一次，可在上方一键已读。</p>
         <p className="mt-1">回测含双边 0.08% 交易成本、单笔最长持有 20 个交易日；所有信号仅供参考，不构成投资建议。</p>

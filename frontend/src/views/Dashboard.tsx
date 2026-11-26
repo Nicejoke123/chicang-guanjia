@@ -58,7 +58,7 @@ export default function Dashboard({
   const adviceFresh = data.advice_date === today;
 
   return (
-    <div className="space-y-5 pb-4">
+    <div className="grid gap-4 pb-4 lg:grid-cols-2 lg:items-start">
       <div className="rounded-xl border border-border bg-card p-4">
         <div className="flex items-end justify-between gap-3">
           <div>
@@ -120,14 +120,14 @@ export default function Dashboard({
       )}
 
       {activeDca.length > 0 && (
-        <div className="rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground">
+        <div className="rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground lg:col-span-2">
           启用定投 <span className="num text-foreground">{activeDca.length}</span> 笔 ·
           月投入约 <span className="num text-primary">{fmtMoney(dcaMonthTotal)}</span>
           （支付宝实际扣款后由系统自动记入流水）
         </div>
       )}
 
-      <section>
+      <section className="lg:col-span-2">
         <div className="mb-2 flex items-center justify-between">
           <h2 className="text-sm font-medium">
             今日建议
@@ -171,8 +171,8 @@ export default function Dashboard({
             ? "添加持仓后，系统会在每个交易日收盘后计算买卖建议"
             : "今日所有持仓均在规则区间内，无需操作"} />
         ) : (
-          <div className="space-y-2.5">
-            <div className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1">
+          <div className="space-y-2.5 lg:grid lg:grid-cols-2 lg:gap-2.5 lg:space-y-0 2xl:grid-cols-3">
+            <div className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1 lg:col-span-2 2xl:col-span-3">
               {adviceGroups.map((g) => {
                 const on = activeAdvice?.key === g.key;
                 return (
@@ -190,7 +190,7 @@ export default function Dashboard({
             </div>
             {visibleAdvice.map((a, i) => <AdviceCard key={`${a.rule_id}-${a.code}-${i}`} advice={a} />)}
             {activeAdvice && activeAdvice.items.length > ADVICE_PREVIEW && (
-              <Button size="sm" variant="ghost" className="w-full text-muted-foreground"
+              <Button size="sm" variant="ghost" className="w-full text-muted-foreground lg:col-span-2 2xl:col-span-3"
                 onClick={() => setAdviceExpanded((v) => !v)}>
                 {adviceExpanded
                   ? `收起（仅看前 ${ADVICE_PREVIEW} 条）`
@@ -201,7 +201,7 @@ export default function Dashboard({
         )}
       </section>
 
-      <section>
+      <section className="lg:col-span-2">
         <div className="mb-2 flex items-center justify-between">
           <h2 className="text-sm font-medium">持仓明细</h2>
           <Button size="sm" variant="outline" onClick={onAddPosition}>+ 添加持仓</Button>
@@ -209,12 +209,12 @@ export default function Dashboard({
         {annotated.length === 0 ? (
           <EmptyHint text="还没有持仓，先录入你的基金 / 黄金 / 股票" action="添加第一笔持仓" onAction={onAddPosition} />
         ) : (
-          <div className="space-y-2">
+          <div className="space-y-2 lg:grid lg:grid-cols-2 lg:gap-2 lg:space-y-0 2xl:grid-cols-3">
             {(posExpanded ? positionsSorted : positionsSorted.slice(0, POS_PREVIEW)).map((p) => (
               <PositionRow key={p.id} p={p} onOpen={setOpenId} />
             ))}
             {positionsSorted.length > POS_PREVIEW && (
-              <Button size="sm" variant="ghost" className="w-full text-muted-foreground"
+              <Button size="sm" variant="ghost" className="w-full text-muted-foreground lg:col-span-2 2xl:col-span-3"
                 onClick={() => setPosExpanded((v) => !v)}>
                 {posExpanded ? "收起" : `更多 ${positionsSorted.length - POS_PREVIEW} 只持仓`}
               </Button>

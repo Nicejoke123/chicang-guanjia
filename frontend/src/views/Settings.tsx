@@ -142,7 +142,7 @@ export default function Settings({ userId, notify, onChanged }: {
   };
 
   return (
-    <div className="space-y-6 pb-4">
+    <div className="grid gap-5 pb-4 xl:grid-cols-2 xl:items-start">
       <section>
         <h2 className="mb-1 text-sm font-medium">目标资产大类配置（G1 再平衡用，可留空关闭）</h2>
         <p className="mb-3 text-xs text-muted-foreground">各类占比合计需为 100%。触发条件：实际占比偏离目标 ≥5 个百分点。</p>
@@ -224,7 +224,7 @@ export default function Settings({ userId, notify, onChanged }: {
           placeholder={"sh600519 贵州茅台\n000001 平安银行\n510300"} />
       </section>
 
-      <Button className="w-full" disabled={busy} onClick={save}>
+      <Button className="w-full xl:col-span-2 xl:w-auto" disabled={busy} onClick={save}>
         {busy ? "保存中…" : "保存设置并重算建议"}
       </Button>
     </div>
