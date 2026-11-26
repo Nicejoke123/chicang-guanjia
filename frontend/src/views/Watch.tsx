@@ -5,9 +5,11 @@
 // - 支撑/压力来自分钟分形、布林带、日内均价、前高前低；
 // - 盘中每 15 秒自动刷新（后端也有 15 秒缓存），收盘后 5 分钟缓存；
 // - 只是建议，不自动下单，不构成投资建议。
+// - 图上会标三样东西：支撑/压力（细虚线）、日内 T 点（粗虚线 + 右列价签）、我自己的买卖点
+//   （买 ▲ / 卖 ▼，来自 trades；有买入记录的还会画一条买入均价虚线）。
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { apiGet } from "../api";
-import { CandleChart } from "@/components/CandleChart";
+import { CandleChart, type ChartMarker } from "@/components/CandleChart";
 import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
@@ -248,7 +250,19 @@ function HorizonCard({ h, decimals }: { h: WatchHorizon; decimals: number }) {
   );
 }
 
-export default function Watch({ initialCode }: { initialCode?: string }) {
+type TradeRow = {
+  id: string;
+  position_id: string;
+  position_code?: string | null;
+  position_name?: string;
+  side: "buy" | "sell";
+  price: string | number;
+  quantity: string | number;
+  trade_date: string;
+  source?: string | null;
+};
+
+export default function Watch({ initialCode, userId }: { initialCode?: string; userId?: string }) {
   const [code, setCode] = useState<string>(() => {
     if (initialCode) return initialCode;
     try { return localStorage.getItem(CODE_KEY) || "sh000001"; } catch { return "sh000001"; }
@@ -264,6 +278,7 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
   const [results, setResults] = useState<WatchSearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [sectorOpen, setSectorOpen] = useState(false);
+  const [trades, setTrades] = useState<TradeRow[]>([]);
   const reqId = useRef(0);
 
   const load = useCallback(async (silent = false) => {
@@ -287,6 +302,21 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
     void load(false);
   }, [load]);
 
+  // 我的买卖记录：只用来在图上打点，取不到就当没登录/没交易，不报错
+  useEffect(() => {
+    if (!userId) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const r = (await apiGet("trades", { user_id: userId })) as unknown as { trades?: TradeRow[] };
+        if (alive) setTrades(Array.isArray(r?.trades) ? r.trades : []);
+      } catch {
+        if (alive) setTrades([]);
+      }
+    })();
+    return () => { alive = false; };
+  }, [userId]);
+
   useEffect(() => {
     try {
       localStorage.setItem(CODE_KEY, code);
@@ -294,12 +324,24 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
     } catch { /* 隐私模式忽略 */ }
   }, [code, scale]);
 
-  // 盘中自动刷新（15 秒；后端同样 15 秒缓存，收盘后自动放宽）
+  // 自动刷新节奏：
+  // - 盘中：15 秒（后端同样是 15 秒缓存，再快只会拿到同一根未完成的 bar）；
+  // - 已收盘 / 休市 / 场外基金：**不再 15 秒空转**，改成每 3 分钟静默校对一次，
+  //   既能在开盘那一刻自动切回 15 秒，也能在收盘后把最后一笔数据补准；
+  // - 页面切到后台（document.hidden）一律不拉，回来时补一次。
+  const marketOpen = !!data?.market?.open;
   useEffect(() => {
-    if (!auto || !data?.market?.open) return;
-    const iv = setInterval(() => void load(true), 15_000);
-    return () => clearInterval(iv);
-  }, [auto, data?.market?.open, load]);
+    if (!auto) return;
+    const period = marketOpen ? 15_000 : 180_000;
+    const tick = () => { if (!document.hidden) void load(true); };
+    const iv = setInterval(tick, period);
+    const onVis = () => { if (!document.hidden) void load(true); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [auto, marketOpen, load]);
 
   // 搜索：300ms 防抖
   useEffect(() => {
@@ -343,6 +385,56 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
     for (const [k, arr] of Object.entries(src)) out[k] = arr.slice(-kd.length);
     return out;
   }, [data, kd.length]);
+
+  const isFund = data?.kind === "fund";
+  const tp = data?.tpoints?.ok ? data.tpoints : null;
+
+  // 当前标的的买卖记录（按持仓代码对齐，不靠名称猜）
+  const myTrades = useMemo(
+    () => trades.filter((t) => (t.position_code ?? "") === code),
+    [trades, code],
+  );
+
+  // 买卖点落位：日线按 trade_date 精确对到那根；分钟线（含跨日）对到那天的第一根
+  const markers = useMemo<ChartMarker[]>(() => {
+    if (!kd.length || !myTrades.length) return [];
+    const dayOf = (s: unknown) => String(s ?? "").slice(0, 10);
+    const firstIdxByDay = new Map<string, number>();
+    for (let i = 0; i < kd.length; i++) {
+      const d = dayOf(kd[i].t);
+      if (!firstIdxByDay.has(d)) firstIdxByDay.set(d, i);
+    }
+    const out: ChartMarker[] = [];
+    for (const t of myTrades) {
+      const d = dayOf(t.trade_date);
+      const i = firstIdxByDay.get(d);
+      if (i == null) continue;
+      const price = Number(t.price);
+      const qty = Number(t.quantity);
+      if (!Number.isFinite(price) || price <= 0) continue;
+      const isSell = t.side === "sell";
+      out.push({
+        i,
+        side: isSell ? "sell" : "buy",
+        price,
+        text: `${d} ${isSell ? "卖出" : "买入"} ${fmtNum(price, decimals)}${Number.isFinite(qty) && qty > 0 ? ` · ${qty} 份` : ""}`,
+      });
+    }
+    return out;
+  }, [kd, myTrades, decimals]);
+
+  // 买入均价（按自己的买入记录加权；卖出不改成本，只当参考线）
+  const costLine = useMemo(() => {
+    let qty = 0;
+    let amt = 0;
+    for (const t of myTrades) {
+      if (t.side === "sell") continue;
+      const q = Number(t.quantity);
+      const p = Number(t.price);
+      if (q > 0 && p > 0) { qty += q; amt += q * p; }
+    }
+    return qty > 0 ? amt / qty : null;
+  }, [myTrades]);
 
   const nameOf = useMemo(() => {
     if (data?.name) return data.name;
@@ -442,6 +534,16 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
               </span>
             </div>
             <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground">
+              {isFund ? (
+                <>
+                  <span>单位净值 {fmtNum(price, decimals)}</span>
+                  <span>净值日 {data?.quote?.quoteTime ?? "--"}</span>
+                  <span>近 {kd.length} 个交易日</span>
+                  {costLine != null && <span>我的买入均价 {fmtNum(costLine, decimals)}</span>}
+                  {markers.length > 0 && <span className="text-success">图上 {markers.length} 个买卖点</span>}
+                </>
+              ) : (
+                <>
               <span>开 {fmtNum(data?.quote?.open, decimals)}</span>
               <span>高 {fmtNum(data?.quote?.high, decimals)}</span>
               <span>低 {fmtNum(data?.quote?.low, decimals)}</span>
@@ -449,11 +551,13 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
               <span>量比 {data?.quote?.volumeRatio ?? "--"}</span>
               <span>成交 {data?.quote?.amount != null ? `${(data.quote.amount / 1e4).toFixed(2)} 亿` : "--"}</span>
               {data?.market?.as_of && <span>更新 {data.market.as_of.slice(11, 19)}</span>}
+                </>
+              )}
             </div>
           </div>
           <div className="flex flex-col items-end gap-1.5">
             <div className="flex flex-wrap justify-end gap-1">
-              {SCALES.map((s) => (
+              {!isFund && SCALES.map((s) => (
                 <button key={s.value} type="button" onClick={() => setScale(s.value)}
                   className={`tab-pill rounded-md px-2 py-1 text-[11px] transition-colors ${
                     scale === s.value
@@ -464,12 +568,24 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
                 </button>
               ))}
             </div>
-            <button type="button" onClick={() => setAuto((v) => !v)}
-              className={`rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
-                auto ? "border-emerald-500/40 bg-emerald-500/10 text-success" : "border-border text-muted-foreground"
-              }`}>
-              {auto ? "● 自动刷新 15s" : "○ 自动刷新关"}
-            </button>
+            {isFund ? (
+              <span className="rounded-full border border-border px-2 py-0.5 text-[10px] text-muted-foreground">
+                场外基金 · 每日净值 · 不做日内
+              </span>
+            ) : null}
+            {!isFund && (marketOpen ? (
+              <button type="button" onClick={() => setAuto((v) => !v)}
+                className={`rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                  auto ? "border-emerald-500/40 bg-emerald-500/10 text-success" : "border-border text-muted-foreground"
+                }`}>
+                {auto ? "● 盘中自动刷新 15s" : "○ 自动刷新关"}
+              </button>
+            ) : (
+              <span className="rounded-full border border-border px-2 py-0.5 text-[10px] text-muted-foreground"
+                title="刚才显示的是收盘数据；收盘后每 3 分钟静默校对一次，开盘那一刻会自动切回 15 秒。想立刻要最新就点「刷新」。">
+                {auto ? "已收盘 · 不自动刷新 15s" : "○ 自动刷新关"}
+              </span>
+            ))}
           </div>
         </div>
 
@@ -482,19 +598,51 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
           ) : (
             <CandleChart bars={kd} ma={maShown} supports={levels?.supports ?? []}
               resistances={levels?.resistances ?? []} vwap={data?.forecast?.vwap ?? null}
-              height={340} decimals={decimals} />
+              height={340} decimals={decimals} lineMode={isFund}
+              tpoints={tp ? { low: tp.low.price, high: tp.high.price } : null}
+              markers={markers} costLine={costLine} />
           )}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
           <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 bg-primary" /> MA5</span>
           <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3" style={{ background: "var(--chart-2)" }} /> MA10</span>
           <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3" style={{ background: "var(--chart-4)" }} /> MA20</span>
-          <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t border-dashed border-primary" /> 日内均价</span>
+          {data?.forecast?.vwap != null && (
+            <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t border-dashed border-primary" /> 日内均价</span>
+          )}
+          {tp && (
+            <>
+              <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t-2 border-dashed" style={{ borderColor: "var(--down)" }} /> 低吸 T 点</span>
+              <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t-2 border-dashed" style={{ borderColor: "var(--up)" }} /> 高抛 T 点</span>
+            </>
+          )}
+          {markers.length > 0 && (
+            <span className="flex items-center gap-1 text-success">
+              <i className="inline-block h-0 w-0 border-x-[4px] border-b-[6px] border-x-transparent" style={{ borderBottomColor: "var(--down)" }} />
+              我的买入 {markers.filter((m) => m.side === "buy").length}
+              {markers.some((m) => m.side === "sell") && (
+                <span className="ml-1 flex items-center gap-1 text-destructive">
+                  <i className="inline-block h-0 w-0 border-x-[4px] border-t-[6px] border-x-transparent" style={{ borderTopColor: "var(--up)" }} />
+                  卖出 {markers.filter((m) => m.side === "sell").length}
+                </span>
+              )}
+            </span>
+          )}
+          {costLine != null && markers.length > 0 && (
+            <span className="flex items-center gap-1">成本线 {fmtNum(costLine, decimals)}</span>
+          )}
+          {isFund && <span>净值日线 · 场外基金没有分钟行情</span>}
           <span>{kd.length} 根 · 源 {data?.sources?.candle ?? "--"}{data?.sources?.m1 ? ` / ${data.sources.m1}` : ""}</span>
         </div>
+        {myTrades.length > 0 && markers.length === 0 && (
+          <p className="mt-1 text-[10px] text-muted-foreground">
+            这个标的你有 {myTrades.length} 条买卖记录，但都不在当前周期内 —— 切到「日 K」就能看到买入点标在图上。
+          </p>
+        )}
       </div>
 
-      {/* 1 / 5 / 10 分钟方向评分 */}
+      {/* 1 / 5 / 10 分钟方向评分（场外基金没有分钟行情，整块不显示） */}
+      {!isFund && (
       <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-medium">短线方向评分（1 / 5 / 10 分钟）</h3>
@@ -548,6 +696,7 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
           {data?.forecast?.disclaimer ?? "分钟级方向评分为公开量价的启发式打分，不构成投资建议。"}
         </p>
       </div>
+      )}
 
       {/* 日内 T 点：低吸 / 高抛 */}
       <TPointsCard tp={data?.tpoints ?? null} price={data?.quote?.price ?? null} decimals={decimals} />

@@ -16,7 +16,9 @@ import { marketRegime, sectorTrend, trendOf, gateAdvices, INDEX_UNIVERSE, SECTOR
 import {
   INDUSTRY_UNIVERSE, BREADTH_CONFIG, industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
-import { buildForecast, buildTPoints, classifyCode, INDEX_PRESETS, SECTOR_PROXIES } from "./watch.mjs";
+import {
+  buildForecast, buildTPoints, classifyCode, supportResistance, INDEX_PRESETS, SECTOR_PROXIES,
+} from "./watch.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -72,6 +74,8 @@ async function watchPayload(code, scale) {
   const p = cnParts();
   const open = isMarketOpen(p);
   const ttl = open ? WATCH_TTL_OPEN : WATCH_TTL_CLOSED;
+  if (isFundCode(code)) return fundWatchPayload(code);
+
   const key = `${code}|${scale}`;
   const hit = watchCache.get(key);
   if (hit && Date.now() - hit.at < ttl) return hit.payload;
@@ -112,6 +116,7 @@ async function watchPayload(code, scale) {
     code,
     name: q?.name ?? null,
     scale,
+    kind,
     market: {
       open,
       label: open ? "盘中" : "已收盘",
@@ -141,6 +146,87 @@ async function watchPayload(code, scale) {
     },
   };
   watchCache.set(key, { at: Date.now(), payload });
+  return payload;
+}
+
+// 场外基金：只有「每日净值」，没有分钟行情 → 日线用净值折线，方向评分与 T 点都不适用
+// （基金按净值申赎、T+1 确认份额，做不了日内 T，这里必须说清楚而不是硬凑一个评分）。
+const FUND_WATCH_TTL = 10 * 60 * 1000;
+const fundWatchCache = new Map();
+
+async function fundWatchPayload(code) {
+  const p = cnParts();
+  const key = `fund|${code}`;
+  const hit = fundWatchCache.get(key);
+  if (hit && Date.now() - hit.at < FUND_WATCH_TTL) return hit.payload;
+
+  const [nav, quotes, name] = await Promise.all([
+    fetchFundNavHistory(code.slice(1), 240).catch(() => []),
+    fetchRealtimeByCodes([code]).catch(() => ({})),
+    fetchFundName(code.slice(1)).catch(() => null),
+  ]);
+  if (!nav.length) throw new Error("watch_no_data");
+  const q = quotes?.[code] ?? null;
+  const bars = nav.map((d, i) => {
+    const prev = i ? nav[i - 1].nav : d.nav;
+    return {
+      t: d.date,
+      open: prev,
+      close: d.nav,
+      high: Math.max(prev, d.nav),
+      low: Math.min(prev, d.nav),
+      volume: null,
+      amount: null,
+    };
+  });
+  const lastBar = bars[bars.length - 1];
+  const price = q?.price ?? lastBar.close;
+  const prevClose = q?.prevClose ?? (bars.length > 1 ? bars[bars.length - 2].close : price);
+  const levels = supportResistance({ bars: bars.slice(-120), dailyBars: bars, vwap: null, price });
+  const payload = {
+    ok: true,
+    code,
+    name: name ?? q?.name ?? null,
+    scale: 240,
+    kind: "fund",
+    lineMode: true,
+    market: {
+      open: false,
+      label: "场外基金",
+      as_of: new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " "),
+    },
+    quote: {
+      price,
+      prevClose,
+      open: null,
+      high: null,
+      low: null,
+      pct: q?.pct ?? (prevClose ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : null),
+      avgPrice: null,
+      volumeRatio: null,
+      amount: null,
+      turnover: null,
+      quoteTime: lastBar.t,
+    },
+    candles: bars,
+    ma: maLines(bars),
+    forecast: {
+      ok: false,
+      price,
+      horizons: [],
+      levels,
+      overall: { score: 0, dir: "flat", dirLabel: "不适用" },
+      indicators: null,
+      vwap: null,
+      disclaimer: "场外基金每天只有一个净值，没有分钟行情，1/5/10 分钟方向评分不适用。",
+    },
+    tpoints: {
+      ok: false,
+      reason: "场外基金按每日净值申赎、份额 T+1 确认，做不了日内 T，所以不给 T 点。",
+    },
+    sources: { candle: "fund_nav", m1: null, m5: null },
+  };
+  fundWatchCache.set(key, { at: Date.now(), payload });
   return payload;
 }
 
@@ -1512,7 +1598,7 @@ async function route(action, method, request, supabase, url) {
     if (action === "watch") {
       // M15 实时看盘：分钟 K 线 + 1/5/10 分钟方向评分。公开行情、不含用户数据，免 user_id。
       const code = (url.searchParams.get("code") ?? "sh000001").trim();
-      if (!isExchangeCode(code)) return json({ error: "invalid_code", ok: false }, 400);
+      if (!isExchangeCode(code) && !isFundCode(code)) return json({ error: "invalid_code", ok: false }, 400);
       const scale = Number(url.searchParams.get("scale") ?? 5);
       if (!WATCH_SCALES.includes(scale)) return json({ error: "invalid_scale", ok: false }, 400);
       try {
@@ -1796,11 +1882,13 @@ async function route(action, method, request, supabase, url) {
         "id,position_id,side,price,quantity,trade_date,source,fee,net_amount", { user_id: uid }, ["trade_date", false]);
       const positions = await selectWhere(supabase, "positions", "id,name,code", { user_id: uid });
       const names = Object.fromEntries(positions.map((p) => [p.id, p.name]));
+      const codes = Object.fromEntries(positions.map((p) => [p.id, p.code]));
       // M9：待补净值单把「哪天自动入账」带出来——navDate/publishDate 存在 run_state 队列里，不加表列
       const queue = data.some(isNavwait) ? await getNavwait(supabase, uid) : [];
       const qByTrade = Object.fromEntries(queue.map((x) => [x.tradeId, x]));
       return json({ ok: true, trades: data.map((t) => ({
         ...t, position_name: names[t.position_id] ?? t.position_id,
+        position_code: codes[t.position_id] ?? null,
         ...(isNavwait(t) ? { nav_date: qByTrade[t.id]?.navDate ?? null,
           publish_date: qByTrade[t.id]?.publishDate ?? null,
           dca: qByTrade[t.id]?.origin === "dca" } : {}),

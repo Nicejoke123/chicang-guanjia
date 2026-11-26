@@ -625,6 +625,9 @@ export type WatchData = {
   code: string;
   name: string | null;
   scale: number;
+  /** 品种：指数 / ETF / 个股 / 场外基金（基金只有每日净值，走折线模式） */
+  kind?: "index" | "etf" | "stock" | "fund";
+  lineMode?: boolean;
   market: { open: boolean; label: string; as_of: string };
   quote: WatchQuote | null;
   candles: WatchBar[];

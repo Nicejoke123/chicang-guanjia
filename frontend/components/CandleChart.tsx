@@ -1,7 +1,15 @@
 // 蜡烛图（M15 看盘）：纯 SVG 手绘，不引第三方图表库。
-// 结构：价格区（蜡烛 + MA + 支撑压力虚线 + 日内均价）+ 成交量区 + 右侧价格轴 + 底部时间轴 + 悬停十字光标。
+// 结构：价格区（蜡烛 + MA + 支撑压力虚线 + 日内均价 + T 点 + 我的买卖点）+ 成交量区 + 右侧价格轴 + 底部时间轴 + 悬停十字光标。
+// 场外基金只有每日净值，没有开高低 → lineMode 画折线，不画蜡烛。
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { WatchBar, WatchLevel } from "../src/types";
+
+export type ChartMarker = {
+  i: number;                       // 说明：标在第几根 K 线上
+  side: "buy" | "sell";
+  price: number;                   // 成交价（画在 K 线上下沿之外，避免压住实体）
+  text: string;                    // 悬停提示（日期 + 价格 + 份额）
+};
 
 type Props = {
   bars: WatchBar[];
@@ -11,6 +19,14 @@ type Props = {
   vwap?: number | null;
   height?: number;
   decimals?: number;
+  /** 场外基金：按净值画折线（没有开高低，硬画蜡烛是假的） */
+  lineMode?: boolean;
+  /** 日内 T 点：画成两条横线并在右侧标价 */
+  tpoints?: { low: number | null; high: number | null } | null;
+  /** 我的买卖点（来自 trades，按 trade_date 落到对应的 K 线上） */
+  markers?: ChartMarker[];
+  /** 我的买入均价（虚线） */
+  costLine?: number | null;
 };
 
 const MA_COLORS: Record<string, string> = {
@@ -36,7 +52,10 @@ const fmtVol = (v: number | null | undefined) => {
   return String(Math.round(v));
 };
 
-export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, height = 320, decimals = 2 }: Props) {
+export function CandleChart({
+  bars, ma, supports = [], resistances = [], vwap, height = 320, decimals = 2,
+  lineMode = false, tpoints = null, markers = [], costLine = null,
+}: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
@@ -53,18 +72,22 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
     return () => ro.disconnect();
   }, []);
 
+  const tpLow = tpoints?.low != null && Number.isFinite(tpoints.low) ? tpoints.low : null;
+  const tpHigh = tpoints?.high != null && Number.isFinite(tpoints.high) ? tpoints.high : null;
+  const cost = costLine != null && Number.isFinite(costLine) && costLine > 0 ? costLine : null;
+
   const geo = useMemo(() => {
     const n = bars.length;
     if (!n || width < 80) return null;
     const pad = { l: 4, r: 54, t: 8, b: 18 };
     const innerW = Math.max(10, width - pad.l - pad.r);
     const innerH = Math.max(60, height - pad.t - pad.b);
-    const volH = Math.round(innerH * 0.2);
-    const priceH = innerH - volH - 10;
+    const volH = lineMode ? 0 : Math.round(innerH * 0.2);
+    const priceH = lineMode ? innerH : innerH - volH - 10;
     const volTop = pad.t + priceH + 10;
     const step = innerW / n;
 
-    // 纵轴按 K 线本身定；离得超过 6% 的支撑压力既不画也不参与定标（否则 K 线会被压成一条线）
+    // 纵轴按 K 线本身定；离得超过 ±3% 的支撑压力既不画也不参与定标（否则 K 线会被压成一条线）
     const candlePool = bars.flatMap((b) => [b.high, b.low]).filter((p) => Number.isFinite(p));
     const rawMin = Math.min(...candlePool);
     const rawMax = Math.max(...candlePool);
@@ -75,8 +98,18 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
     const shownSupports = supports.filter((l) => near(l.price));
     const shownResistances = resistances.filter((l) => near(l.price));
     const shownVwap = near(vwap) ? vwap : null;
+    // T 点 / 买入均价 / 买卖点必须可见（哪怕在 1 分钟图上偏出去一点），所以不做 ±3% 过滤，
+    // 只在偏得离谱（>8%）时丢——那种情况多半是周期没切对，画进来只会把 K 线压扁。
+    const wide = (p: number | null | undefined): p is number =>
+      typeof p === "number" && Number.isFinite(p) && p >= rawMin * 0.92 && p <= rawMax * 1.08;
+    const shownTpLow = wide(tpLow) ? tpLow : null;
+    const shownTpHigh = wide(tpHigh) ? tpHigh : null;
+    const shownCost = wide(cost) ? cost : null;
+    const markerPrices = markers.map((m) => m.price).filter((p) => wide(p));
     const pool = [...candlePool, ...shownSupports.map((l) => l.price), ...shownResistances.map((l) => l.price),
-      ...(shownVwap ? [shownVwap] : [])];
+      ...(shownVwap ? [shownVwap] : []),
+      ...(shownTpLow ? [shownTpLow] : []), ...(shownTpHigh ? [shownTpHigh] : []),
+      ...(shownCost ? [shownCost] : []), ...markerPrices];
     let minP = Math.min(...pool);
     let maxP = Math.max(...pool);
     if (!(maxP > minP)) { maxP = minP + 1; }
@@ -89,10 +122,10 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
 
     const x = (i: number) => pad.l + (i + 0.5) * step;
     const y = (p: number) => pad.t + ((maxP - p) / (maxP - minP)) * priceH;
-    const yVol = (v: number) => volTop + volH - (v / maxVol) * volH;
+    const yVol = (v: number) => volTop + volH - (v / maxVol) * Math.max(1, volH);
     const candleW = Math.max(1, Math.min(10, step * 0.62));
 
-    const maPaths = Object.entries(ma ?? {}).map(([n, arr]) => {
+    const maPaths = Object.entries(ma ?? {}).map(([n2, arr]) => {
       let d = "";
       let open = false;
       for (let i = 0; i < Math.min(arr.length, bars.length); i++) {
@@ -101,8 +134,20 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
         d += `${open ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
         open = true;
       }
-      return { n, d };
+      return { n: n2, d };
     });
+
+    // 折线模式的净值曲线
+    let navPath = "";
+    if (lineMode) {
+      let open = false;
+      for (let i = 0; i < n; i++) {
+        const v = bars[i].close;
+        if (v == null || !Number.isFinite(v)) { open = false; continue; }
+        navPath += `${open ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+        open = true;
+      }
+    }
 
     const gridLines = 4;
     const ticks = Array.from({ length: gridLines + 1 }, (_, k) => {
@@ -135,12 +180,28 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
       drawnY.push(py);
       return true;
     };
-    const resLabels = shownResistances.map((l) => canLabel(y(l.price) - 4));
-    const supLabels = shownSupports.map((l) => canLabel(y(l.price) + 10));
+    // 和 T 点同价的支撑/压力不再单独标字：同一条线上写「支撑 3455.97」+「低吸 3455.97」是重复信息，
+    // 低吸/高抛更可执行，留它。线本身照画。
+    const sameAsTp = (p: number) => (shownTpLow != null && Math.abs(p - shownTpLow) / p < 0.0015)
+      || (shownTpHigh != null && Math.abs(p - shownTpHigh) / p < 0.0015);
+    const resLabels = shownResistances.map((l) => (sameAsTp(l.price) ? false : canLabel(y(l.price) - 4)));
+    const supLabels = shownSupports.map((l) => (sameAsTp(l.price) ? false : canLabel(y(l.price) + 10)));
+
+    // 右列（T 点 / 买入均价）单独防重叠：它们贴在价格轴内侧，不能和左列抢
+    const drawnRight: number[] = [];
+    const canRight = (py: number) => {
+      if (drawnRight.some((d) => Math.abs(d - py) < 12)) return false;
+      drawnRight.push(py);
+      return true;
+    };
+    const guardLow = shownTpLow != null ? canRight(y(shownTpLow)) : false;
+    const guardHigh = shownTpHigh != null ? canRight(y(shownTpHigh)) : false;
+    const guardCost = shownCost != null ? canRight(y(shownCost)) : false;
 
     return { n, pad, innerW, innerH, volH, priceH, volTop, step, x, y, yVol, candleW, minP, maxP,
-      maPaths, ticks, timeIdx, labels, shownSupports, shownResistances, shownVwap, resLabels, supLabels };
-  }, [bars, ma, supports, resistances, vwap, width, height]);
+      maPaths, navPath, ticks, timeIdx, labels, shownSupports, shownResistances, shownVwap,
+      resLabels, supLabels, shownTpLow, shownTpHigh, shownCost, guardLow, guardHigh, guardCost };
+  }, [bars, ma, supports, resistances, vwap, width, height, lineMode, tpLow, tpHigh, cost, markers]);
 
   const active = geo && hover != null ? bars[Math.min(bars.length - 1, Math.max(0, hover))] : null;
   const shownSupports = geo?.shownSupports ?? [];
@@ -156,10 +217,23 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
     );
   }
 
+  const rightLabel = (py: number, text: string, color: string, above = true) => {
+    const w = labelW(text);
+    const lx = width - (geo?.pad.r ?? 54) - w - 2;
+    const ly = above ? py - 13 : py + 1;
+    return (
+      <g>
+        <rect x={lx} y={ly} width={w} height={12} rx={2} fill="var(--card)" opacity={0.92} />
+        <rect x={lx} y={ly} width={2} height={12} rx={1} fill={color} opacity={0.9} />
+        <text x={lx + 4} y={ly + 9} fontSize={9} fill={color} className="num">{text}</text>
+      </g>
+    );
+  };
+
   return (
     <div ref={wrapRef} className="relative w-full select-none" style={{ height }}>
       {geo && (
-        <svg width={width} height={height} role="img" aria-label="K 线图">
+        <svg width={width} height={height} role="img" aria-label={lineMode ? "净值走势图" : "K 线图"}>
           {/* 价格网格 */}
           {geo.ticks.map((t, i) => (
             <g key={`g${i}`}>
@@ -169,29 +243,42 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
                 className="num">{fmt(t.p, decimals)}</text>
             </g>
           ))}
-          {/* 成交量区分隔 */}
-          <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.volTop - 4} y2={geo.volTop - 4}
-            stroke="var(--border)" strokeWidth={0.6} opacity={0.6} />
-          {/* 蜡烛 */}
-          {bars.map((b, i) => {
-            const up = b.close >= b.open;
-            const color = up ? "var(--up)" : "var(--down)";
-            const cx = geo.x(i);
-            const yO = geo.y(b.open);
-            const yC = geo.y(b.close);
-            const top = Math.min(yO, yC);
-            const h = Math.max(0.9, Math.abs(yC - yO));
-            return (
-              <g key={i}>
-                <line x1={cx} x2={cx} y1={geo.y(b.high)} y2={geo.y(b.low)} stroke={color} strokeWidth={0.9} opacity={0.9} />
-                <rect x={cx - geo.candleW / 2} y={top} width={geo.candleW} height={h} fill={color}
-                  opacity={up ? 0.92 : 0.92} rx={geo.candleW > 3 ? 0.6 : 0} />
-              </g>
-            );
-          })}
-          {/* 成交量柱 */}
-          {bars.map((b, i) => {
+          {!lineMode && (
+            <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.volTop - 4} y2={geo.volTop - 4}
+              stroke="var(--border)" strokeWidth={0.6} opacity={0.6} />
+          )}
+          {/* 蜡烛 / 净值折线 */}
+          {lineMode ? (
+            <>
+              <path d={geo.navPath} fill="none" stroke="var(--primary)" strokeWidth={1.7}
+                strokeLinejoin="round" strokeLinecap="round" />
+              {bars.length > 0 && (
+                <circle cx={geo.x(bars.length - 1)} cy={geo.y(bars[bars.length - 1].close)} r={2.6}
+                  fill="var(--primary)" stroke="var(--card)" strokeWidth={1.2} />
+              )}
+            </>
+          ) : (
+            bars.map((b, i) => {
+              const up = b.close >= b.open;
+              const color = up ? "var(--up)" : "var(--down)";
+              const cx = geo.x(i);
+              const yO = geo.y(b.open);
+              const yC = geo.y(b.close);
+              const top = Math.min(yO, yC);
+              const h = Math.max(0.9, Math.abs(yC - yO));
+              return (
+                <g key={i}>
+                  <line x1={cx} x2={cx} y1={geo.y(b.high)} y2={geo.y(b.low)} stroke={color} strokeWidth={0.9} opacity={0.9} />
+                  <rect x={cx - geo.candleW / 2} y={top} width={geo.candleW} height={h} fill={color}
+                    opacity={up ? 0.92 : 0.92} rx={geo.candleW > 3 ? 0.6 : 0} />
+                </g>
+              );
+            })
+          )}
+          {/* 成交量柱（基金净值没有成交量，不画） */}
+          {!lineMode && bars.map((b, i) => {
             const v = b.volume ?? 0;
+            if (!v) return null;
             const up = b.close >= b.open;
             const h = Math.max(0.5, geo.volTop + geo.volH - geo.yVol(v));
             return (
@@ -235,11 +322,67 @@ export function CandleChart({ bars, ma, supports = [], resistances = [], vwap, h
           ))}
           {/* 日内均价 */}
           {shownVwap != null && (
+            <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(shownVwap)} y2={geo.y(shownVwap)}
+              stroke="var(--primary)" strokeWidth={0.8} strokeDasharray="6 4" opacity={0.8} />
+          )}
+          {/* 买入均价：整条虚线 + 右列标注 */}
+          {geo.shownCost != null && (
             <g>
-              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(shownVwap)} y2={geo.y(shownVwap)}
-                stroke="var(--primary)" strokeWidth={0.8} strokeDasharray="6 4" opacity={0.8} />
+              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(geo.shownCost)} y2={geo.y(geo.shownCost)}
+                stroke="var(--muted-foreground)" strokeWidth={0.9} strokeDasharray="3 3" opacity={0.75} />
+              {geo.guardCost && rightLabel(geo.y(geo.shownCost), `成本 ${fmt(geo.shownCost, decimals)}`, "var(--muted-foreground)", false)}
             </g>
           )}
+          {/* 日内 T 点：低吸 / 高抛（比支撑压力更粗、更长的虚线，一眼能分出来） */}
+          {geo.shownTpLow != null && (
+            <g>
+              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(geo.shownTpLow)} y2={geo.y(geo.shownTpLow)}
+                stroke="var(--down)" strokeWidth={1.3} strokeDasharray="8 4" opacity={0.95} />
+              {geo.guardLow && rightLabel(geo.y(geo.shownTpLow), `低吸 ${fmt(geo.shownTpLow, decimals)}`, "var(--down)", true)}
+            </g>
+          )}
+          {geo.shownTpHigh != null && (
+            <g>
+              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(geo.shownTpHigh)} y2={geo.y(geo.shownTpHigh)}
+                stroke="var(--up)" strokeWidth={1.3} strokeDasharray="8 4" opacity={0.95} />
+              {geo.guardHigh && rightLabel(geo.y(geo.shownTpHigh), `高抛 ${fmt(geo.shownTpHigh, decimals)}`, "var(--up)", true)}
+            </g>
+          )}
+          {/* 我的买卖点：买 ▲ 绿、卖 ▼ 红，画在 K 线上/下沿之外，不压实体 */}
+          {(() => {
+            const drawnMarkY: number[] = [];
+            return markers.map((m, k) => {
+              const i = Math.max(0, Math.min(bars.length - 1, m.i));
+              const b = bars[i];
+              if (!b) return null;
+              const isBuy = m.side === "buy";
+              const color = isBuy ? "var(--down)" : "var(--up)";
+              const py = isBuy ? geo.y(b.low) + 10 : geo.y(b.high) - 10;
+              const cx = geo.x(i);
+              const text = `${isBuy ? "买" : "卖"} ${fmt(m.price, decimals)}`;
+              const showText = !drawnMarkY.some((d) => Math.abs(d - py) < 11);
+              if (showText) drawnMarkY.push(py);
+              const tx = Math.min(width - geo.pad.r - labelW(text), cx + 6);
+              return (
+                <g key={`m${k}`}>
+                  <title>{m.text}</title>
+                  {showText && (
+                    <>
+                      <rect x={tx - 1} y={py - 12} width={labelW(text)} height={11} rx={2} fill="var(--card)" opacity={0.9} />
+                      <text x={tx} y={py - 3.5} fontSize={8.5} fill={color} className="num">{text}</text>
+                    </>
+                  )}
+                  {isBuy ? (
+                    <path d={`M${cx},${py - 5.4} L${cx + 4.8},${py + 3.8} L${cx - 4.8},${py + 3.8} Z`}
+                      fill={color} opacity={0.95} stroke="var(--card)" strokeWidth={1} />
+                  ) : (
+                    <path d={`M${cx},${py + 5.4} L${cx + 4.8},${py - 3.8} L${cx - 4.8},${py - 3.8} Z`}
+                      fill={color} opacity={0.95} stroke="var(--card)" strokeWidth={1} />
+                  )}
+                </g>
+              );
+            });
+          })()}
           {/* 时间轴 */}
           {geo.timeIdx.map((i, k) => {
             const anchor = k === 0 ? "start" : k === geo.timeIdx.length - 1 ? "end" : "middle";

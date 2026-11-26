@@ -344,5 +344,52 @@ ok(twEtf.body.tpoints.kind === "etf" && twEtf.body.tpoints.costPct === 0.06, "�
   String(twEtf.body.tpoints.costPct));
 ok(twEtf.body.tpoints.low.price < twEtf.body.quote.price, "酒ETF：低吸点在现价下方");
 
+
+// ============ 8) 场外基金：净值折线 + 明确不给 T 点 ============
+const fw = await get("watch", { code: "f110022", scale: "5" });
+ok(fw.status === 200 && fw.body.ok === true, "GET watch 场外基金 200 ok");
+ok(fw.body.kind === "fund" && fw.body.lineMode === true, "场外基金走净值折线模式（没有开高低可画蜡烛）");
+ok((fw.body.candles ?? []).length > 60, "基金日线有 60+ 个净值点", String((fw.body.candles ?? []).length));
+ok(/^\d{4}-\d{2}-\d{2}$/.test(fw.body.candles?.[0]?.t ?? ""), "基金时间轴是日期而不是分钟", String(fw.body.candles?.[0]?.t));
+const fwLast = fw.body.candles?.[fw.body.candles.length - 1];
+ok(near(fwLast?.close, fw.body.quote?.price, 0.01), "净值快照 = 最后一根净值",
+  `${fwLast?.close} / ${fw.body.quote?.price}`);
+ok(fw.body.tpoints?.ok === false && String(fw.body.tpoints?.reason ?? "").includes("T+1"),
+  "场外基金不给 T 点，并说明份额 T+1 确认", String(fw.body.tpoints?.reason));
+ok((fw.body.forecast?.horizons ?? []).length === 0, "场外基金没有 1/5/10 分钟评分");
+ok(fw.body.quote?.volumeRatio === null && fw.body.quote?.amount === null, "基金快照没有量比/成交额（不编）");
+ok(String(fw.body.name ?? "").length > 0, "基金名称取到了", String(fw.body.name));
+
+const badFund = await get("watch", { code: "f12345", scale: "5" });
+ok(badFund.status === 400 && badFund.body.error === "invalid_code", "非法基金代码 400", String(badFund.status));
+
+// 交易所标的也要带 payload.kind（前端靠它决定蜡烛/折线、要不要显示分钟评分）
+const idxKind = await get("watch", { code: "sh000001", scale: "5" });
+ok(idxKind.body.kind === "index", "上证 payload.kind = index", String(idxKind.body.kind));
+const stockKind = await get("watch", { code: "sh600519", scale: "5" });
+ok(stockKind.body.kind === "stock", "个股 payload.kind = stock", String(stockKind.body.kind));
+
+// ============ 9) trades 带 position_code（图上买卖点靠它对齐 K 线） ============
+const post = async (action, body) => {
+  const r = await fetch(`${B}?action=${action}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  return { status: r.status, body: await r.json().catch(() => ({})) };
+};
+const u9 = await post("create_user", { name: `T点标注${Date.now()}` });
+ok(u9.status === 200 && u9.body.ok === true, "create_user 建测试用户", JSON.stringify(u9.body).slice(0, 80));
+const uid9 = u9.body.user?.id;
+const pos9 = await post("add_position", {
+  user_id: uid9, code: "sh510300", asset_type: "etf",
+  quantity: "1000", cost_price: "3.8", opened_date: "2026-08-01",
+});
+ok(pos9.body.ok === true, "add_position 建 ETF 持仓", JSON.stringify(pos9.body).slice(0, 80));
+const tr9 = await get("trades", { user_id: uid9 });
+const rows9 = tr9.body.trades ?? [];
+ok(tr9.body.ok === true && rows9.length === 1, "建仓自动生成一条买入流水", String(rows9.length));
+ok(rows9[0]?.position_code === "sh510300", "trades 带 position_code（图上的买卖点靠它对齐）",
+  String(rows9[0]?.position_code));
+ok(rows9[0]?.side === "buy" && Number(rows9[0]?.price) > 0, "流水方向与价格齐备");
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
