@@ -25,6 +25,13 @@ const TABS = [
 type TabId = (typeof TABS)[number]["id"];
 
 const TAB_KEY = "app:tab";
+
+// Tab 状态以 URL hash 为准（#/market、#/market/breadth）：刷新后浏览器把地址原样还回来，
+// 不依赖 localStorage 是否被清、也不依赖 webview 的存储策略；localStorage 只当「URL 没带 tab 时」的兜底。
+const readHashTab = (): TabId | null => {
+  const m = /^#\/([a-z]+)/.exec(window.location.hash);
+  return m && TABS.some((t) => t.id === m[1]) ? (m[1] as TabId) : null;
+};
 const SCROLL_PREFIX = "app:scroll:";
 
 // 记住每个主 Tab 的滚动位置：切 Tab 之前、以及页面隐藏/刷新前各存一次快照。
@@ -99,6 +106,8 @@ export default function App() {
     }
   });
   const [tab, setTabState] = useState<TabId>(() => {
+    const fromHash = readHashTab();
+    if (fromHash) return fromHash;
     try {
       const saved = localStorage.getItem(TAB_KEY);
       return TABS.some((t) => t.id === saved) ? (saved as TabId) : "dash";
@@ -113,7 +122,32 @@ export default function App() {
     try {
       localStorage.setItem(TAB_KEY, id);
     } catch { /* 隐私模式忽略 */ }
+    const next = `#/${id}`;
+    if (window.location.hash !== next) window.history.replaceState(null, "", next);
   }, [rememberScroll]);
+
+  // 地址栏反过来也能驱动 Tab：用户手改 URL 或用浏览器的前进/后退时同步过来
+  // （自己用 replaceState 写 hash 不会触发 hashchange，所以不会自激）
+  useEffect(() => {
+    const onHash = () => {
+      const fromHash = readHashTab();
+      if (!fromHash || fromHash === tab) return;
+      setTabState(fromHash);
+      try {
+        localStorage.setItem(TAB_KEY, fromHash);
+      } catch { /* 忽略 */ }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [tab]);
+
+  // 首次进入时也把 Tab 写进地址栏（含从 localStorage 兜底还原的情况）
+  useEffect(() => {
+    const next = `#/${tab}`;
+    if (window.location.hash !== next && !/^#\/market\//.test(window.location.hash)) {
+      window.history.replaceState(null, "", next);
+    }
+  }, [tab]);
   const [data, setData] = useState<DashboardData | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -265,6 +299,7 @@ export default function App() {
 
       <footer className="px-4 pb-5 pt-3 text-center text-[10px] leading-relaxed text-muted-foreground">
         建议由规则引擎基于公开行情计算，仅供参考，不构成投资建议；场外基金净值为 T+1 确认价，积存金基准价与银行成交价存在价差
+        <span className="mt-1 block text-muted-foreground/60">构建 {__BUILD_ID__}</span>
       </footer>
       <Toaster position="top-center" theme="dark" />
     </div>

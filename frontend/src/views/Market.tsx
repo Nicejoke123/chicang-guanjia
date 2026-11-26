@@ -372,6 +372,10 @@ function FamilyRow({ fam, open, onToggle }: { fam: EtfFlowFamily; open: boolean;
 
 type MarketTab = "regime" | "breadth" | "sector" | "flow";
 const MARKET_TAB_KEY = "market:sub";
+const readHashSub = (): MarketTab | null => {
+  const hit = /^#\/market\/([a-z]+)/.exec(window.location.hash);
+  return hit && MARKET_TABS.some(([k]) => k === hit[1]) ? (hit[1] as MarketTab) : null;
+};
 const MARKET_TABS: [MarketTab, string][] = [
   ["regime", "趋势市"],
   ["breadth", "行业宽度"],
@@ -400,6 +404,8 @@ export default function Market() {
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [secFilter, setSecFilter] = useState<"all" | "up" | "recover" | "down" | "turn">("all");
   const [tab, setTabState] = useState<MarketTab>(() => {
+    const fromHash = readHashSub();
+    if (fromHash) return fromHash;
     try {
       const saved = localStorage.getItem(MARKET_TAB_KEY);
       return MARKET_TABS.some(([k]) => k === saved) ? (saved as MarketTab) : "regime";
@@ -414,6 +420,22 @@ export default function Market() {
     } catch { /* 隐私模式忽略 */ }
     window.scrollTo(0, 0); // 换模块从顶部看起（主 Tab 的滚动记忆不受影响）
   }, []);
+
+  // 子 Tab 同步进地址栏（#/market/breadth），刷新后浏览器原样带回
+  useEffect(() => {
+    const next = `#/market/${tab}`;
+    if (window.location.hash !== next) window.history.replaceState(null, "", next);
+  }, [tab]);
+
+  // 地址栏反过来也能驱动子 Tab（手改 URL / 前进后退）
+  useEffect(() => {
+    const onHash = () => {
+      const sub = readHashSub();
+      if (sub && sub !== tab) setTabState(sub);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [tab]);
   const flowStarted = useRef(false);
 
   const loadMarket = useCallback(async () => {

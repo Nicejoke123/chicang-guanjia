@@ -40,7 +40,18 @@ const bw = m.breadth;
 ok(!!bw && bw.ok === true, "响应附带 breadth 且 ok=true", JSON.stringify(bw?.ok));
 ok(bw?.source === "sina_sw1", "宽度数据源标记（sina_sw1）", String(bw?.source));
 ok(/^\d{4}-\d{2}-\d{2}$/.test(String(bw?.as_of)), "as_of 为交易日（yyyy-mm-dd）", String(bw?.as_of));
-ok(m.as_of == null || m.as_of === bw?.as_of, "宽度交易日与趋势快照一致", `${bw?.as_of} vs ${m.as_of}`);
+// 宽度是「当日盘中实时截面」，趋势市快照用**已完成**日线（盘中不会拿半根 K 线算趋势），
+// 所以盘中两者日期允许差 1 个交易日：宽度既不早于趋势快照，也不超过它 +1 个自然交易日（周末/长假放宽到 5 天）。
+{
+  const bwD = Date.parse(`${bw?.as_of}T00:00:00Z`);
+  const mkD = m.as_of ? Date.parse(`${m.as_of}T00:00:00Z`) : null;
+  const diffDays = mkD == null ? null : Math.round((bwD - mkD) / 86400000);
+  ok(
+    mkD == null || (diffDays >= 0 && diffDays <= 5),
+    "宽度交易日不早于趋势快照（盘中允许差 1 个交易日）",
+    `${bw?.as_of} vs ${m.as_of}（差 ${diffDays} 天）`,
+  );
+}
 ok(typeof bw?.at === "string" && Date.parse(bw.at) > 0, "at 为可解析时间戳", String(bw?.at));
 ok(typeof bw?.cached === "boolean", "cached 标记存在", String(bw?.cached));
 const wasCold = bw?.cached === false;
