@@ -16,7 +16,7 @@ import { marketRegime, sectorTrend, trendOf, gateAdvices, INDEX_UNIVERSE, SECTOR
 import {
   INDUSTRY_UNIVERSE, BREADTH_CONFIG, industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
-import { buildForecast, INDEX_PRESETS, SECTOR_PROXIES } from "./watch.mjs";
+import { buildForecast, buildTPoints, classifyCode, INDEX_PRESETS, SECTOR_PROXIES } from "./watch.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -95,6 +95,18 @@ async function watchPayload(code, scale) {
     dailyBars,
     vwap: q?.avgPrice ?? null,
   });
+  // 日内 T 点：把支撑/压力 + ATR 换算成「低吸 / 高抛」两个价位（§6.18）
+  const kind = classifyCode(code, q?.name ?? "");
+  const tpoints = buildTPoints({
+    m5Bars: m5?.bars ?? [],
+    dailyBars,
+    price: q?.price ?? (bars.length ? bars[bars.length - 1].close : null),
+    vwap: q?.avgPrice ?? null,
+    supports: forecast.levels?.supports ?? [],
+    resistances: forecast.levels?.resistances ?? [],
+    atr: forecast.indicators?.atr ?? null,
+    kind,
+  });
   const payload = {
     ok: true,
     code,
@@ -121,6 +133,7 @@ async function watchPayload(code, scale) {
     candles: bars,
     ma: maLines(bars),
     forecast,
+    tpoints,
     sources: {
       candle: scale === 240 ? "daily" : (minute?.source ?? null),
       m1: m1?.source ?? null,

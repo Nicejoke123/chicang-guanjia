@@ -437,3 +437,186 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
     disclaimer: "分钟级方向评分为公开量价的启发式打分，概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。",
   };
 }
+
+// ---------- 日内 T 点（低吸 / 高抛） ----------
+// 用户要的「T 点」= 拿支撑/压力 + ATR + 日内均价，翻译成两个可执行价位：
+// 「回落到哪儿接回来」「反弹到哪儿先卖一手」。它是**价位换算**，不是方向预测：
+// 价位来自 M15 的支撑压力，能不能到、到了会不会破位，仍然由市场决定。
+export const T_CONFIG = {
+  minGapPct: 0.0015,   // 低吸/高抛至少离现价 0.15%，贴着现价报一个「点」没有意义
+  atrGapK: 0.35,       // 或 0.35×ATR，取两者中大的那个
+  bandPct: 0.03,       // 超过 ±3% 的档位不算日内 T（那是波段），改用 ATR 位
+  fallbackK: 0.8,      // 附近没有合适档位时，用 0.8×ATR 当替代位
+  zonePct: 0.0012,     // 每个 T 点给一档「能挂单的区间」±0.12%
+  // 双边成本粗估（佣金 + 印花税 + 过户费），用来判断这点价差值不值得做
+  costPct: { index: 0.0002, etf: 0.0006, stock: 0.0016, fund: 0.01 },
+};
+
+// 代码/名称 → 品种（只影响成本口径与「能不能直接交易」的提示）
+export function classifyCode(code, name = "") {
+  const c = String(code ?? "");
+  if (/^(sh000|sz399)/.test(c) || /指数|指$/.test(String(name ?? ""))) return "index";
+  if (/^(sh5|sh58|sz15|sz16)/.test(c)) return "etf";
+  return "stock";
+}
+
+const TAG_TEXT = {
+  分钟前高: "分钟前高",
+  分钟前低: "分钟前低",
+  布林上轨: "布林上轨",
+  布林下轨: "布林下轨",
+  日内均价: "日内均价",
+  "60 日前高": "60 日前高",
+  "60 日前低": "60 日前低",
+  昨日前高: "昨日前高",
+  昨日前低: "昨日前低",
+};
+
+function basisOf(tags = [], hits = 0, dir = 0) {
+  let list = [...new Set(tags)];
+  if (dir < 0) {
+    const lows = list.filter((t) => /低|下轨/.test(t));
+    if (lows.length) list = lows;
+  } else if (dir > 0) {
+    const highs = list.filter((t) => /高|上轨/.test(t));
+    if (highs.length) list = highs;
+  }
+  const names = list.map((t) => TAG_TEXT[t] ?? t).slice(0, 3);
+  if (!names.length) return null;
+  const tail = hits > 1 ? ` · ${hits} 次触及` : "";
+  return `${names.join(" + ")}${tail}`;
+}
+
+export function buildTPoints({
+  m5Bars = [], dailyBars = [], price = null, vwap = null,
+  supports = [], resistances = [], atr = null, kind = "stock",
+}) {
+  const px = Number(price);
+  if (!Number.isFinite(px) || px <= 0) return { ok: false, reason: "没有现价，算不出 T 点" };
+  // 指数不能直接买卖，实际下单的是它的 ETF 代理，所以成本按 ETF 口径估
+  const costKind = kind === "index" ? "etf" : kind;
+  const cost = T_CONFIG.costPct[costKind] ?? T_CONFIG.costPct.stock;
+  const atrNum = Number.isFinite(atr) && atr > 0 ? atr : 0;
+  const gap = Math.max(px * T_CONFIG.minGapPct, atrNum * T_CONFIG.atrGapK);
+  const bandLo = px * (1 - T_CONFIG.bandPct);
+  const bandHi = px * (1 + T_CONFIG.bandPct);
+
+  const lowLevels = supports
+    .filter((l) => Number.isFinite(l.price) && l.price <= px - gap && l.price >= bandLo)
+    .sort((a, b) => b.price - a.price);
+  const highLevels = resistances
+    .filter((l) => Number.isFinite(l.price) && l.price >= px + gap && l.price <= bandHi)
+    .sort((a, b) => a.price - b.price);
+
+  const half = Math.min(px * T_CONFIG.zonePct, gap * 0.4);
+  const baseDec = px >= 10 ? 2 : 3;
+  const zoneOf = (p2) => {
+    for (const dec of [baseDec, baseDec + 1, baseDec + 2]) {
+      const lo = Number((p2 - half).toFixed(dec));
+      const hi = Number((p2 + half).toFixed(dec));
+      if (lo < hi) return [lo, hi];
+    }
+    return [p2, p2];
+  };
+  const build = (lv, dir) => {
+    const fallbackGap = Math.max(gap, atrNum * T_CONFIG.fallbackK);
+    const raw = lv
+      ? { price: lv.price, hits: lv.hits ?? 0, tags: lv.tags ?? [], from: "level", basis: basisOf(lv.tags ?? [], lv.hits ?? 0, dir) }
+      : { price: px + (dir < 0 ? -fallbackGap : fallbackGap), hits: 0, tags: [], from: "atr", basis: null };
+    const price2 = Number(raw.price.toFixed(px >= 100 ? 2 : 3));
+    const zone = zoneOf(price2);
+    const distPct = round(((price2 - px) / px) * 100, 2);
+    const distAbs = round(Math.abs((price2 - px) / px) * 100, 2);
+    return {
+      price: price2,
+      zone,
+      distPct,
+      distAbsPct: distAbs,
+      hits: raw.hits,
+      tags: raw.tags,
+      from: raw.from,
+      basis: raw.basis ?? `ATR 波动位（${(fallbackGap).toFixed(px >= 100 ? 2 : 3)}，附近没有合适档位）`,
+      state: "wait", // 由下面的「今日是否已经触及」覆盖
+    };
+  };
+  const low = build(lowLevels[0] ?? null, -1);
+  const high = build(highLevels[0] ?? null, 1);
+
+  const spreadPct = Math.max(0, ((high.price - low.price) / px) * 100);
+  const ratio = cost > 0 ? spreadPct / (cost * 100) : 0;
+  const grade = ratio >= 3 ? "good" : ratio >= 1.5 ? "ok" : "thin";
+
+  // 今日区间与现价在区间里的位置（只用最后一天的分钟线）
+  let intraday = null;
+  if (m5Bars.length) {
+    const lastDay = String(m5Bars[m5Bars.length - 1].t ?? "").slice(0, 10);
+    const todays = m5Bars.filter((b) => String(b.t ?? "").slice(0, 10) === lastDay);
+    if (todays.length) {
+      const hi = Math.max(...todays.map((b) => b.high));
+      const lo = Math.min(...todays.map((b) => b.low));
+      intraday = {
+        high: round(hi, 3),
+        low: round(lo, 3),
+        rangePct: round(((hi - lo) / px) * 100, 2),
+        posPct: hi > lo ? Math.round(((px - lo) / (hi - lo)) * 100) : 50,
+      };
+    }
+  }
+
+  // 「是否已经触及」只能拿今天的最高/最低去比：T 点本身是从现价推出来的，现价不可能穿过自己
+  if (intraday) {
+    low.state = intraday.low <= low.price ? "touched" : low.distAbsPct <= 0.35 ? "near" : "wait";
+    high.state = intraday.high >= high.price ? "touched" : high.distAbsPct <= 0.35 ? "near" : "wait";
+  } else {
+    low.state = low.distAbsPct <= 0.35 ? "near" : "wait";
+    high.state = high.distAbsPct <= 0.35 ? "near" : "wait";
+  }
+
+  const money = (v) => (px >= 100 ? v.toFixed(2) : px >= 10 ? v.toFixed(2) : v.toFixed(3));
+  const costTimes = ratio >= 1 ? `${ratio.toFixed(1)} 倍` : `${ratio.toFixed(2)} 倍`;
+  const touchedLow = low.state === "touched";
+  const touchedHigh = high.state === "touched";
+  const state = touchedLow && touchedHigh ? "touched_both"
+    : touchedLow ? "touched_low"
+      : touchedHigh ? "touched_high"
+        : low.state === "near" ? "near_low"
+          : high.state === "near" ? "near_high" : "wait";
+  const dayLo = intraday ? money(intraday.low) : null;
+  const dayHi = intraday ? money(intraday.high) : null;
+
+  let advice;
+  if (!kind || kind === "index") {
+    const touchNote = state === "touched_both" ? `今天两头都摸过（最低 ${dayLo}、最高 ${dayHi}），`
+      : state === "touched_low" ? `今天最低已经探到 ${dayLo}，`
+        : state === "touched_high" ? `今天最高已经摸到 ${dayHi}，` : "";
+    advice = `${touchNote}回落 ${money(low.price)} 附近是低吸区、反弹 ${money(high.price)} 附近是高抛区，理论价差 ${spreadPct.toFixed(2)}%（按 ETF 代理口径 ≈${costTimes}双边成本）。指数本身不能直接交易，要做 T 请用对应 ETF 或成分股。`;
+  } else if (grade === "thin") {
+    advice = `低吸 ${money(low.price)}、高抛 ${money(high.price)}，理论价差只有 ${spreadPct.toFixed(2)}%（≈${costTimes}双边成本）—— 这点空间基本被手续费吃掉，今天更适合不动。`;
+  } else if (state === "touched_both") {
+    advice = `今天两头都摸到了（最低 ${dayLo}、最高 ${dayHi}）：已经做过一轮的，回到 ${money(low.price)} 附近把这一手补回来，再到 ${money(high.price)} 附近减掉；没底仓的别在中间追。`;
+  } else if (state === "touched_low") {
+    advice = `今天最低已经探到低吸点 ${money(low.price)}（今日最低 ${dayLo}）：有底仓的可以在这附近把这手接回来，跌破 ${money(low.zone[0])} 就停手；反弹到 ${money(high.price)} 附近再还回去。`;
+  } else if (state === "touched_high") {
+    advice = `今天最高已经摸到高抛点 ${money(high.price)}（今日最高 ${dayHi}）：有底仓的可以在这附近先减一手落袋，等回落到 ${money(low.price)} 附近再接回；空仓别追。`;
+  } else {
+    advice = `现价离低吸点 ${low.distAbsPct.toFixed(2)}%、离高抛点 ${high.distAbsPct.toFixed(2)}%，理论价差 ${spreadPct.toFixed(2)}%（≈${costTimes}双边成本）：回落到 ${money(low.price)} 附近接、反弹到 ${money(high.price)} 附近还，两边都不追。`;
+  }
+
+  return {
+    ok: true,
+    kind,
+    tradeable: kind !== "index",
+    costPct: round(cost * 100, 3),
+    costBasis: kind === "index" ? "按对应 ETF 代理估算（指数本身不能下单）" : null,
+    low,
+    high,
+    spreadPct: round(spreadPct, 2),
+    costRatio: round(ratio, 2),
+    grade,
+    state,
+    intraday,
+    vwap: vwap ?? null,
+    advice,
+    note: "T 点是把支撑/压力 + ATR 换算成的价位区间，不是方向预测；A 股股票与 ETF 都是 T+1，所谓「做 T」只能用底仓先卖后买（或先买后卖占用底仓额度），本质是摊低成本，不是当日往返套利。不构成投资建议。",
+  };
+}

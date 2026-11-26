@@ -574,6 +574,38 @@ export type WatchHorizon = {
   votes: WatchVote[];
 };
 
+// 日内 T 点：把支撑/压力 + ATR 换算成「低吸 / 高抛」两个价位区间
+export type WatchTPoint = {
+  price: number;
+  zone: [number, number];
+  distPct: number;
+  distAbsPct: number;
+  hits: number;
+  tags: string[];
+  from: "level" | "atr";
+  basis: string;
+  state: "touched" | "near" | "wait";
+};
+
+export type WatchTPoints = {
+  ok: boolean;
+  reason?: string;
+  kind: "index" | "etf" | "stock" | "fund";
+  tradeable: boolean;
+  costPct: number;
+  costBasis?: string | null;
+  low: WatchTPoint;
+  high: WatchTPoint;
+  spreadPct: number;
+  costRatio: number;
+  grade: "good" | "ok" | "thin";
+  state: string;
+  intraday: { high: number | null; low: number | null; rangePct: number; posPct: number } | null;
+  vwap: number | null;
+  advice: string;
+  note: string;
+};
+
 export type WatchQuote = {
   price: number | null;
   prevClose: number | null;
@@ -597,6 +629,7 @@ export type WatchData = {
   quote: WatchQuote | null;
   candles: WatchBar[];
   ma: Record<string, (number | null)[]>;
+  tpoints?: WatchTPoints | null;
   forecast: {
     ok: boolean;
     price: number | null;

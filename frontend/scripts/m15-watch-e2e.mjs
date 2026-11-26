@@ -4,7 +4,7 @@
 import {
   HORIZONS, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
-  supportResistance, buildForecast,
+  supportResistance, buildForecast, buildTPoints, classifyCode,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -211,6 +211,138 @@ ok((s4.body.results ?? []).some((r) => r.code === "sh000001" && r.kind === "inde
 const s5 = await get("watchsearch", {});
 ok((s5.body.results ?? []).length >= 4, "空查询返回预置清单", String((s5.body.results ?? []).length));
 ok((s5.body.results ?? []).some((r) => r.code === "sh000001"), "预置清单含上证指数");
+
+
+// ============ 6) 纯函数：日内 T 点（低吸 / 高抛） ============
+ok(classifyCode("sh000001", "上证指数") === "index", "分类：sh000001 → index");
+ok(classifyCode("sz399997", "中证白酒") === "index", "分类：sz399997 → index（名称兜底也一样）");
+ok(classifyCode("sh512690", "酒ETF鹏华") === "etf", "分类：sh512690 → etf");
+ok(classifyCode("sz159813", "半导体ETF") === "etf", "分类：sz159813 → etf");
+ok(classifyCode("sh600519", "贵州茅台") === "stock", "分类：sh600519 → stock");
+
+// 造一段有支撑压力的分钟线：100 上下摆动，最后落在 100
+const tpCloses = [100, 100.4, 99.8, 100.6, 99.9, 101, 100.2, 100.8, 99.7, 100.5,
+  101.2, 100.1, 99.6, 100.7, 101.4, 100.3, 99.9, 100.9, 101.1, 100.4,
+  99.8, 100.6, 101.3, 100.2, 99.7, 100.8, 101.2, 100.5, 99.9, 100.2];
+const tpBars = synth(tpCloses);
+const tpPrice = 100.2;
+const tpVwap = 100.3;
+const tpLv = supportResistance({ bars: tpBars, dailyBars: [], vwap: tpVwap, price: tpPrice });
+const tp = buildTPoints({
+  m5Bars: tpBars, dailyBars: [], price: tpPrice, vwap: tpVwap,
+  supports: tpLv.supports, resistances: tpLv.resistances, atr: 0.4, kind: "stock",
+});
+ok(tp.ok === true, "buildTPoints 正常出结果");
+ok(tp.low.price < tpPrice && tp.high.price > tpPrice, "低吸点在现价下方、高抛点在上方",
+  `${tp.low.price} / ${tpPrice} / ${tp.high.price}`);
+ok(tp.low.zone[0] < tp.low.price && tp.low.zone[1] > tp.low.price, "低吸区间包住低吸价");
+ok(tp.high.zone[0] < tp.high.price && tp.high.zone[1] > tp.high.price, "高抛区间包住高抛价");
+ok(tp.low.zone[0] < tp.low.zone[1] && tp.high.zone[0] < tp.high.zone[1], "区间两端不会重合");
+ok(near(tp.spreadPct, ((tp.high.price - tp.low.price) / tpPrice) * 100, 0.02), "价差 % 与两端价位自洽",
+  `${tp.spreadPct}`);
+ok(tp.costPct === 0.16, "个股双边成本口径 0.16%", String(tp.costPct));
+ok(near(tp.costRatio, tp.spreadPct / tp.costPct, 0.05), "成本倍数 = 价差 / 成本", String(tp.costRatio));
+ok(["good", "ok", "thin"].includes(tp.grade), "grade 取值合法", tp.grade);
+ok(tp.low.distPct < 0 && tp.high.distPct > 0, "距现价方向标注正确");
+ok(typeof tp.advice === "string" && tp.advice.length > 20, "给出中文建议");
+ok(tp.note.includes("T+1"), "提示 A 股 T+1（做 T 只能用底仓）");
+ok(tp.intraday && tp.intraday.high > tp.intraday.low, "今日区间有效");
+ok(tp.intraday.posPct >= 0 && tp.intraday.posPct <= 100, "现价在今日区间的百分位落在 0~100", String(tp.intraday.posPct));
+
+// 指数：不能直接交易，建议里要指向 ETF
+const tpIdx = buildTPoints({
+  m5Bars: tpBars, price: tpPrice, vwap: tpVwap,
+  supports: tpLv.supports, resistances: tpLv.resistances, atr: 0.4, kind: "index",
+});
+ok(tpIdx.tradeable === false, "指数 T 点标注不可直接交易");
+ok(tpIdx.advice.includes("ETF"), "指数建议里提示用 ETF / 成分股");
+
+// 贴着现价的档位不采用（< 0.15% 没有做 T 的意义）
+const tpNear = buildTPoints({
+  m5Bars: tpBars, price: 100, atr: 0,
+  supports: [{ price: 99.99, hits: 1, tags: ["分钟前低"] }],
+  resistances: [{ price: 100.01, hits: 1, tags: ["分钟前高"] }],
+  kind: "stock",
+});
+ok(tpNear.low.from === "atr" && tpNear.high.from === "atr", "贴着现价(<0.15%)的档位不当 T 点");
+
+// 太远的档位（±3% 外）也不用
+const tpFar = buildTPoints({
+  m5Bars: tpBars, price: 100, atr: 0.5,
+  supports: [{ price: 90, hits: 1, tags: ["60 日前低"] }],
+  resistances: [{ price: 112, hits: 1, tags: ["60 日前高"] }],
+  kind: "stock",
+});
+ok(tpFar.low.from === "atr" && tpFar.high.from === "atr", "超出 ±3% 的档位不当日内 T 点");
+ok(tpFar.low.price < 100 && tpFar.high.price > 100, "ATR 兜底价位仍然分列两侧");
+
+// 没有档位也能出结果（ATR 兜底）
+const tpEmpty = buildTPoints({ m5Bars: tpBars, price: 100, supports: [], resistances: [], atr: 2, kind: "stock" });
+ok(tpEmpty.ok === true && tpEmpty.low.from === "atr" && tpEmpty.high.from === "atr", "无档位时用 ATR 兜底");
+ok(tpEmpty.spreadPct > 0 && tpEmpty.grade === "good", "ATR 兜底价差足够宽", `${tpEmpty.spreadPct}%`);
+
+// 场外基金成本口径高，同样价差应该判「不值得做」
+const tpFund = buildTPoints({
+  m5Bars: tpBars, price: 100, atr: 0.15,
+  supports: [{ price: 99.6, hits: 1, tags: ["分钟前低"] }],
+  resistances: [{ price: 100.4, hits: 1, tags: ["分钟前高"] }],
+  kind: "fund",
+});
+ok(tpFund.grade === "thin", "成本 1% 的场外基金判为太窄别折腾", `${tpFund.spreadPct}% / ${tpFund.costRatio}`);
+
+ok(buildTPoints({ price: null }).ok === false, "没有现价时返回 ok:false 而不是瞎算");
+
+// 今日最低已经探过这一档 → touched（T 点是从现价推出来的，不能靠「现价穿过自己」判断）
+const mkBar = (t, c, hi, lo) => ({ t, open: c, close: c, high: hi, low: lo, volume: 1000, amount: null });
+const deepBars = [
+  ...Array.from({ length: 12 }, (_, i) => mkBar(`2026-11-26 10:${String(i).padStart(2, "0")}`, 100.5, 100.9, 100.2)),
+  mkBar("2026-11-26 10:12", 98.6, 99, 98.1),
+  ...Array.from({ length: 8 }, (_, i) => mkBar(`2026-11-26 10:${String(13 + i).padStart(2, "0")}`, 99.6, 100.1, 99.2)),
+];
+const tpTouched = buildTPoints({
+  m5Bars: deepBars, price: 99.6, atr: 0.5,
+  supports: [{ price: 98.6, hits: 3, tags: ["分钟前低", "布林下轨"] }],
+  resistances: [{ price: 101.2, hits: 2, tags: ["分钟前高"] }],
+  kind: "stock",
+});
+ok(tpTouched.low.state === "touched", "今日最低探过低吸点 → state=touched", tpTouched.low.state);
+ok(tpTouched.state === "touched_low", "整体状态标成 touched_low", tpTouched.state);
+ok(tpTouched.low.basis.includes("前低") && !tpTouched.low.basis.includes("前高"), "低吸依据只挑低位类标签",
+  String(tpTouched.low.basis));
+ok(tpTouched.high.basis.includes("前高"), "高抛依据挑高位类标签", String(tpTouched.high.basis));
+ok(tpTouched.advice.includes("今日最低"), "已触及低吸点时建议提到今日最低", tpTouched.advice.slice(0, 30));
+
+// 今日最高已摸过高抛点 → touched_high
+const tpHigh = buildTPoints({
+  m5Bars: deepBars.map((b) => ({ ...b })).concat([mkBar("2026-11-26 10:30", 100, 101.6, 99.8)]),
+  price: 100, atr: 0.5,
+  supports: [{ price: 98, hits: 2, tags: ["分钟前低"] }],
+  resistances: [{ price: 101.2, hits: 2, tags: ["分钟前高"] }],
+  kind: "stock",
+});
+ok(tpHigh.high.state === "touched" && tpHigh.state === "touched_high", "今日最高摸过高抛点 → touched_high",
+  `${tpHigh.high.state} / ${tpHigh.state}`);
+
+// ============ 7) HTTP：watch 响应里的 tpoints ============
+const tw = await get("watch", { code: "sh000001", scale: "5" });
+const tt = tw.body.tpoints;
+ok(!!tt && tt.ok === true, "watch 响应带 tpoints");
+ok(tt.kind === "index" && tt.tradeable === false, "上证指数 T 点：不可直接交易");
+ok(tt.low.price < tw.body.quote.price && tt.high.price > tw.body.quote.price, "上证：低吸 < 现价 < 高抛",
+  `${tt.low.price} / ${tw.body.quote.price} / ${tt.high.price}`);
+ok(tt.spreadPct > 0 && tt.spreadPct < 6, "上证：价差量级合理", `${tt.spreadPct}%`);
+ok(Array.isArray(tt.low.zone) && tt.low.zone.length === 2, "上证：低吸区间是二元数组");
+ok(typeof tt.advice === "string" && tt.advice.length > 20, "上证：有中文建议");
+ok(tt.note.includes("T+1"), "上证：带 T+1 提示");
+
+const twStock = await get("watch", { code: "sh600519", scale: "5" });
+ok(twStock.body.tpoints.kind === "stock" && twStock.body.tpoints.tradeable === true, "茅台：个股 T 点可交易");
+ok(twStock.body.tpoints.costPct === 0.16, "茅台：成本口径 0.16%", String(twStock.body.tpoints.costPct));
+
+const twEtf = await get("watch", { code: "sh512690", scale: "5" });
+ok(twEtf.body.tpoints.kind === "etf" && twEtf.body.tpoints.costPct === 0.06, "酒ETF：ETF 成本口径 0.06%",
+  String(twEtf.body.tpoints.costPct));
+ok(twEtf.body.tpoints.low.price < twEtf.body.quote.price, "酒ETF：低吸点在现价下方");
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

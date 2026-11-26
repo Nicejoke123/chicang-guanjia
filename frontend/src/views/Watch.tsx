@@ -11,7 +11,7 @@ import { CandleChart } from "@/components/CandleChart";
 import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
-import type { WatchData, WatchHorizon, WatchSearchResult } from "../types";
+import type { WatchData, WatchHorizon, WatchSearchResult, WatchTPoint, WatchTPoints } from "../types";
 
 const SCALES = [
   { value: 1, label: "1 分" },
@@ -73,6 +73,121 @@ function ScoreBar({ score }: { score: number }) {
       <div className="w-1/2">
         {score > 0 && <div className="anim-grow h-full rounded-r-full bg-up" style={{ "--w": `${w}%` } as CSSProperties} />}
       </div>
+    </div>
+  );
+}
+
+const nf = (v: number | null | undefined, d: number) =>
+  v == null ? "--" : v.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d });
+// 区间端点可能比报价多一位（0.4277），小数位按数值本身的最大精度取
+const decimalsOf = (v: number, base: number) => {
+  const s = String(v);
+  const d = s.includes(".") ? s.split(".")[1].length : 0;
+  return Math.min(4, Math.max(base, d));
+};
+
+const T_STATE_TEXT: Record<string, string> = {
+  touched: "今日已触及",
+  near: "临近",
+  wait: "等价格过来",
+};
+
+function TPointBox({ p, side, decimals }: { p: WatchTPoint; side: "low" | "high"; decimals: number }) {
+  const isLow = side === "low";
+  const tone = isLow ? "text-down" : "text-up";
+  const ring = p.state === "touched"
+    ? (isLow ? "border-emerald-500/50 bg-emerald-500/10" : "border-red-500/50 bg-red-500/10")
+    : p.state === "near"
+      ? (isLow ? "border-emerald-500/30 bg-emerald-500/5" : "border-red-500/30 bg-red-500/5")
+      : "border-border bg-secondary/30";
+  return (
+    <div className={`rounded-lg border p-2.5 ${ring}`}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">
+          {isLow ? "低吸（接回来）" : "高抛（先还一手）"}
+        </span>
+        <span className={`rounded px-1.5 py-0.5 text-[10px] ${p.state === "wait" ? "bg-secondary text-muted-foreground" : `${tone}`}`}>
+          {T_STATE_TEXT[p.state] ?? p.state}
+        </span>
+      </div>
+      <div className="mt-0.5 flex items-baseline gap-1.5">
+        <span className={`num text-xl font-semibold ${tone}`}>{nf(p.price, decimals)}</span>
+        <span className="num text-[10px] text-muted-foreground">
+          区间 {nf(p.zone[0], decimalsOf(p.zone[0], decimals))}–{nf(p.zone[1], decimalsOf(p.zone[1], decimals))}
+        </span>
+      </div>
+      <div className="num mt-0.5 text-[10px] text-muted-foreground">
+        距现价 {p.distPct > 0 ? "+" : ""}{p.distPct.toFixed(2)}%{p.hits > 1 ? ` · ${p.hits} 次触及` : ""}
+      </div>
+      {p.basis && <div className="mt-1 text-[10px] leading-snug text-muted-foreground">{p.basis}</div>}
+    </div>
+  );
+}
+
+function TPointsCard({ tp, price, decimals }: { tp: WatchTPoints | null; price: number | null; decimals: number }) {
+  if (!tp) return null;
+  if (!tp.ok) {
+    return (
+      <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
+        <h3 className="text-sm font-medium">日内 T 点（低吸 / 高抛）</h3>
+        <p className="mt-1 text-[11px] text-muted-foreground">{tp.reason ?? "样本不足，算不出 T 点"}</p>
+      </div>
+    );
+  }
+  const px = price ?? (tp.vwap ?? tp.low.price + tp.high.price) / 2;
+  const span = Math.max(1e-9, tp.high.price - tp.low.price);
+  // 价差条上的圆点：两端各留 1.5%，免得半个点被卡片裁掉
+  const posOf = (v: number) => Math.min(98.5, Math.max(1.5, ((v - tp.low.price) / span) * 100));
+  const pxPos = posOf(px);
+  const gradeTone = tp.grade === "good" ? "text-success border-emerald-500/40 bg-emerald-500/10"
+    : tp.grade === "ok" ? "text-warn border-amber-500/40 bg-amber-500/10"
+      : "text-muted-foreground border-border bg-secondary/40";
+  const gradeText = tp.grade === "good" ? "值得做" : tp.grade === "ok" ? "勉强够成本" : "太窄，别折腾";
+  return (
+    <div className="anim-rise d2 rounded-xl border border-primary/25 bg-primary/[0.04] p-3 lg:p-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">日内 T 点（低吸 / 高抛）</h3>
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-muted-foreground">
+            理论价差 <span className="num text-foreground">{tp.spreadPct.toFixed(2)}%</span>
+            <span className="num"> · 约 {tp.costRatio.toFixed(1)} 倍双边成本{tp.costBasis ? "（ETF 代理）" : ""}</span>
+          </span>
+          <span className={`rounded-full border px-2 py-0.5 ${gradeTone}`}>{gradeText}</span>
+          {!tp.tradeable && <span className="rounded-full border border-border px-2 py-0.5 text-muted-foreground">指数仅作参考</span>}
+        </div>
+      </div>
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        <TPointBox p={tp.low} side="low" decimals={decimals} />
+        <TPointBox p={tp.high} side="high" decimals={decimals} />
+      </div>
+
+      {/* 价差条：低吸 —— 现价 —— 高抛 */}
+      <div className="mt-2.5">
+        <div className="relative h-1.5 rounded-full bg-gradient-to-r from-emerald-500/35 via-secondary to-red-500/35">
+          <span className="absolute -top-[3px] size-3 rounded-full border-2 border-card bg-down" style={{ left: "1.5%", transform: "translateX(-50%)" }} title="低吸" />
+          <span className="absolute -top-[3px] size-3 rounded-full border-2 border-card bg-up" style={{ left: "98.5%", transform: "translateX(-50%)" }} title="高抛" />
+          <span className="absolute -top-1 size-4 rounded-full border-2 border-card bg-primary shadow" style={{ left: `${pxPos}%`, transform: "translateX(-50%)" }} title="现价" />
+        </div>
+        <div className="num mt-1 flex items-center justify-between text-[10px] text-muted-foreground">
+          <span>{nf(tp.low.price, decimals)}</span>
+          <span className="text-foreground">现价 {nf(px, decimals)}</span>
+          <span>{nf(tp.high.price, decimals)}</span>
+        </div>
+      </div>
+
+      {tp.intraday && (
+        <p className="num mt-1.5 text-[10px] text-muted-foreground">
+          今日区间 {nf(tp.intraday.low, decimals)}–{nf(tp.intraday.high, decimals)}（振幅 {tp.intraday.rangePct.toFixed(2)}%），
+          {tp.intraday.posPct >= 95 ? "现价贴在今日最高" : tp.intraday.posPct <= 5 ? "现价贴在今日最低" : `现价在当日振幅 ${tp.intraday.posPct}% 位置`}
+        </p>
+      )}
+
+      <p className="mt-1.5 text-[11px] leading-relaxed">
+        <span className="mr-1 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">建议</span>
+        {tp.advice}
+      </p>
+      <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{tp.note}</p>
     </div>
   );
 }
@@ -433,6 +548,9 @@ export default function Watch({ initialCode }: { initialCode?: string }) {
           {data?.forecast?.disclaimer ?? "分钟级方向评分为公开量价的启发式打分，不构成投资建议。"}
         </p>
       </div>
+
+      {/* 日内 T 点：低吸 / 高抛 */}
+      <TPointsCard tp={data?.tpoints ?? null} price={data?.quote?.price ?? null} decimals={decimals} />
     </div>
   );
 }
