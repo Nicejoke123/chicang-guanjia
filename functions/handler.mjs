@@ -8,6 +8,7 @@ import {
   fetchSseEtfShareMap, BROAD_ETF_FAMILIES, BROAD_ETF_CODES,
   lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_BANKS,
   fetchSw1Constituents, fetchTradingDate,
+  fetchMinuteKline, fetchTencentRealtime, searchSymbols,
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
 import { evaluateCode, backtestAll, STRATEGIES } from "./signals.mjs";
@@ -15,6 +16,7 @@ import { marketRegime, sectorTrend, trendOf, gateAdvices, INDEX_UNIVERSE, SECTOR
 import {
   INDUSTRY_UNIVERSE, BREADTH_CONFIG, industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
+import { buildForecast, INDEX_PRESETS, SECTOR_PROXIES } from "./watch.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -35,6 +37,129 @@ function cnParts(now = new Date()) {
 }
 // 交易日 = 周一~周五且非法定休市日（HOLIDAY_SET 定义于下方日历区，调用时已初始化）
 const isTradingDay = (p) => isTradingDayOf(p.today);
+
+// ---------- M15 实时看盘 ----------
+// 分钟线 + 方向评分：公开行情、免 user_id。盘中 15 秒缓存（分钟线本身就按分钟刷新），
+// 收盘后放宽到 5 分钟，避免反复打新浪/腾讯接口。
+const WATCH_TTL_OPEN = 15 * 1000;
+const WATCH_TTL_CLOSED = 5 * 60 * 1000;
+const watchCache = new Map();
+
+function isMarketOpen(p) {
+  if (!isTradingDay(p)) return false;
+  const m = p.minutes;
+  return (m >= 9 * 60 + 15 && m <= 11 * 60 + 35) || (m >= 12 * 60 + 55 && m <= 15 * 60 + 5);
+}
+
+const WATCH_SCALES = [1, 5, 15, 30, 60, 240];
+
+function maLines(bars, ns = [5, 10, 20]) {
+  const out = {};
+  for (const n of ns) {
+    const arr = new Array(bars.length).fill(null);
+    let sum = 0;
+    for (let i = 0; i < bars.length; i++) {
+      sum += bars[i].close;
+      if (i >= n) sum -= bars[i - n].close;
+      if (i >= n - 1) arr[i] = Number((sum / n).toFixed(3));
+    }
+    out[n] = arr;
+  }
+  return out;
+}
+
+async function watchPayload(code, scale) {
+  const p = cnParts();
+  const open = isMarketOpen(p);
+  const ttl = open ? WATCH_TTL_OPEN : WATCH_TTL_CLOSED;
+  const key = `${code}|${scale}`;
+  const hit = watchCache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.payload;
+
+  const [minute, m1, m5, daily, quotes] = await Promise.all([
+    scale === 240 ? Promise.resolve(null) : fetchMinuteKline(code, scale, 240).catch(() => null),
+    fetchMinuteKline(code, 1, 240).catch(() => null),
+    fetchMinuteKline(code, 5, 240).catch(() => null),
+    fetchKlineHistory(code, 240).catch(() => []),
+    fetchTencentRealtime([code]).catch(() => ({})),
+  ]);
+  const q = quotes?.[code] ?? null;
+  const dailyBars = (daily ?? []).map((d) => ({
+    t: d.date, open: d.open, close: d.close, high: d.high, low: d.low, volume: d.volume, amount: null,
+  }));
+  const bars = scale === 240 ? dailyBars : (minute?.bars ?? []);
+  if (!bars.length && !(m5?.bars ?? []).length) throw new Error("watch_no_data");
+  const forecast = buildForecast({
+    m1Bars: m1?.bars ?? [],
+    m5Bars: m5?.bars ?? [],
+    dailyBars,
+    vwap: q?.avgPrice ?? null,
+  });
+  const payload = {
+    ok: true,
+    code,
+    name: q?.name ?? null,
+    scale,
+    market: {
+      open,
+      label: open ? "盘中" : "已收盘",
+      as_of: new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " "),
+    },
+    quote: q && {
+      price: q.price,
+      prevClose: q.prevClose,
+      open: q.open,
+      high: q.high,
+      low: q.low,
+      pct: q.pct,
+      avgPrice: q.avgPrice,
+      volumeRatio: q.volumeRatio,
+      amount: q.amount,
+      turnover: q.turnover,
+      quoteTime: q.quoteTime,
+    },
+    candles: bars,
+    ma: maLines(bars),
+    forecast,
+    sources: {
+      candle: scale === 240 ? "daily" : (minute?.source ?? null),
+      m1: m1?.source ?? null,
+      m5: m5?.source ?? null,
+    },
+  };
+  watchCache.set(key, { at: Date.now(), payload });
+  return payload;
+}
+
+// 搜索：预置指数 + 18 个板块（ETF 代理）先出，再叠腾讯 smartbox 的个股/ETF/指数
+function watchPresetHits(q) {
+  const needle = q.trim().toLowerCase();
+  const idx = INDEX_PRESETS
+    .filter((x) => !needle || x.name.includes(needle) || x.code.includes(needle) || x.short.includes(needle))
+    .map((x) => ({ code: x.code, name: x.name, kind: "index", note: "指数" }));
+  const sec = SECTOR_PROXIES
+    .filter((x) => !needle || x.name.includes(needle) || x.code.includes(needle))
+    .map((x) => ({ code: x.code, name: `${x.name}（${x.group}）`, kind: "sector", note: "板块 · ETF 代理" }));
+  return [...sec, ...idx];
+}
+
+async function searchWatch(q) {
+  const preset = watchPresetHits(q);
+  const remote = await searchSymbols(q, { limit: 10 }).catch(() => []);
+  const seen = new Set(preset.map((x) => x.code));
+  const merged = [...preset];
+  for (const r of remote) {
+    if (seen.has(r.code)) continue;
+    seen.add(r.code);
+    merged.push({
+      code: r.code,
+      name: r.name,
+      kind: r.kind,
+      note: r.kind === "index" ? "指数" : r.kind === "etf" ? "场内基金" : r.kind === "fund" ? "场外基金" : "股票",
+    });
+  }
+  return merged.slice(0, 14);
+}
 
 // snapshot cutoffs (China minutes): stocks/ETF after 15:05, gold after 20:30, funds after 20:30
 const CUTOFF = { exchange: 15 * 60 + 5, gold: 20 * 60 + 30, fund: 20 * 60 + 30 };
@@ -1370,6 +1495,29 @@ async function route(action, method, request, supabase, url) {
       const sbw = bw?.sector_bw ?? null;
       const sectors = (snap.sectors ?? []).map((s) => ({ ...s, bw: sbw ? (sbw[s.key] ?? null) : null }));
       return json({ ok: true, ...snap, sectors, breadth: bw });
+    }
+    if (action === "watch") {
+      // M15 实时看盘：分钟 K 线 + 1/5/10 分钟方向评分。公开行情、不含用户数据，免 user_id。
+      const code = (url.searchParams.get("code") ?? "sh000001").trim();
+      if (!isExchangeCode(code)) return json({ error: "invalid_code", ok: false }, 400);
+      const scale = Number(url.searchParams.get("scale") ?? 5);
+      if (!WATCH_SCALES.includes(scale)) return json({ error: "invalid_scale", ok: false }, 400);
+      try {
+        return json(await watchPayload(code, scale));
+      } catch (e) {
+        console.error("watch_failed", e?.message ?? e);
+        return json({ ok: false, error: "watch_unavailable" }, 503);
+      }
+    }
+    if (action === "watchsearch") {
+      const q = (url.searchParams.get("q") ?? "").trim();
+      if (!q) return json({ ok: true, results: watchPresetHits("") });
+      try {
+        return json({ ok: true, results: await searchWatch(q) });
+      } catch (e) {
+        console.error("watchsearch_failed", e?.message ?? e);
+        return json({ ok: true, results: watchPresetHits(q) });
+      }
     }
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);

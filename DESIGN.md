@@ -38,6 +38,7 @@
 | M12（2026-10-28） | 交易系统：新 Tab「信号」，三策略买卖点 + 回测 + 触发去重 + 自选股（§6.15） | 无 DDL；run_state 增 `sig:kline:*` `sig:bt:*` `sig:v1:*` |
 | M13（2026-11-04） | 趋势市判定 + 建议闸门：空头/偏弱市场里补仓类建议降级限流；新「市场」页趋势市卡片 + 18 个板块趋势与拐点（§6.16） | 无 DDL；run_state 增 `mkt:v1`（快照 10 分钟）、`mkt:k:{code}`（21 码 K 线 40 分钟） |
 | M14（2026-11-25） | 行业宽度：申万一级 31 行业 × 全部成分股的当日涨跌结构（上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额）+ 全市场宽度分五档；18 个 ETF 板块挂行业宽度小标（§6.17） | 无 DDL；run_state 增 `mkt:bw:v1`（宽度快照 15 分钟 + 12 日历史） |
+| M15（2026-11-26） | 实时看盘：新 Tab「看盘」，搜板块/指数/个股/ETF（支持中文）、四大指数一键切换（默认上证）、1/5/15/30/60 分 + 日 K 蜡烛图（含成交量/MA/支撑压力/日内均价）、1·5·10 分钟三档方向评分与依据、盘中 15 秒自动刷新（§6.18） | 无 DDL；分钟行情只在进程内 Map 缓存 15 秒 / 5 分钟，不落库 |
 
 ### 1.3 技术栈
 
@@ -240,6 +241,9 @@ snapshots（按 code 全局共享，跨用户）
 | 日线主源（K 线/趋势/回测） | `web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=<code>,day,,,N,qfq` | 腾讯前复权日线，最多 300+ 根；**失败重试一次，仍失败则回落新浪备源**（见下一行） |
 | 日线备源（降级） | `quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=<code>&scale=240&ma=no&datalen=N` | 新浪**不复权**日线（≤1023 根，`volume` 单位=股）；仅在腾讯 kline 被限流（302/501）或返回空时启用。指标只用 MA/RSI/量比等**比值**，不复权只影响分红除权跳空，可接受（§11-5） |
 | 指数/板块日线（趋势市与板块趋势） | 同「日线主源/备源」，3 指数 + 18 板块 ETF 代理各 280 根 | 3 个宽基指数（`sh000300`/`sh000001`/`sz399006`）+ 18 个行业主题 ETF 代理（半导体/医药/白酒/军工/券商/银行/新能源车/光伏/消费/科技/红利/有色/煤炭/地产/农业/医疗/黄金/中概互联），各 280 根 OHLCV；逐码 run_state 缓存 40 分钟（§6.16） |
+| 分钟线主源（M15 实时看盘） | `quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=<code>&scale=1\|5\|15\|30\|60&ma=no&datalen=N` | 与「日线备源」同一接口，**同一 URL 换个 `scale` 就是分钟线**；返回 `{day, open, high, low, close, volume, amount}`，`amount` 单位=元（日线接口没有成交额，分钟线有）；`datalen` ≤1023，看盘取 240 根；`Referer: https://finance.sina.com.cn/`（§6.18） |
+| 分钟线备源（降级） | `web.ifzq.gtimg.cn/appstock/app/kline/mkline?param=<code>,m1\|m5\|m15\|m30\|m60,,N` | 腾讯分钟线，行格式 `[时间, 开, 收, 高, 低, 量]`（时间 `202611261335` 需归一成 `YYYY-MM-DD HH:mm`），**无成交额**；开发机实测该宿主返回 501（腾讯 WAF），故只做备源、新浪失败才回落（§6.18） |
+| 看盘搜索（M15） | `smartbox.gtimg.cn/s3/?v=2&q=<中文>&t=all` | 与持仓录入同一个 smartbox，但**保留指数与场内基金**：`v_hint` 里 `GP-A`=股票、`ZS`=指数、`LOF`/`ETF`=场内基金、`KJ`=场外基金；`jj` 前缀转 `f012414` 形式。M12 的 `lookupSymbol` 明确拒绝中文、且丢掉 `zs`，所以看盘另开 `searchSymbols`（老接口行为不变）（§6.18） |
 | 申万一级行业成分股（M14 行业宽度） | `vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?node=sw1_XXXXXX&num=100&page=N` | 31 个一级行业节点（`sw1_110000` 农林牧渔 … `sw1_770000` 美容护理），返回 `code/name/changepercent/amount/trade`；**`num` 上限 100 必须翻页**，单行业最多 8 页（机械设备 570 只）；`trade=0` 表示停牌**或北交所个股无行情**（实测 31 行业里约 300 只），一律标 `chg=null` 且不计入宽度分母；https 失败回落 http；另取一次 `qt.gtimg.cn` 上证快照确认交易日（§6.17） |
 
 ### 4.3 fetchRealtimeByCodes 路由
@@ -287,6 +291,8 @@ snapshots（按 code 全局共享，跨用户）
 | `advice_history` | `user_id` | 建议历史 ≤200 条（倒序） | |
 | `etfflow`（M11） | `days`≤20（默认 6） | 宽基族净申赎/规模/流入率/族内 ETF 明细 + 近 N 日逐日序列 + 连续天数 | **公开市场指标，免 user_id**；上交所份额 × 东财净值，三级缓存（§6.14） |
 | `market`（M13/M14） | – | `regime`（趋势市四档/分数/闸门）+ `indices[]` + `sectors[]`（18 板块趋势/拐点 + **`bw` 行业宽度小标**）+ `benchmark` + `universe` + **`breadth`**（申万一级 31 行业宽度：`market` 汇总 / `industries[]` / `sector_bw` / `hist`） | **公开市场指标，免 user_id**；趋势快照 10 分钟 + 宽度快照 15 分钟，两者并行取（§6.16 / §6.17） |
+| `watch`（M15） | `code`（须带 sh/sz/bj 前缀，默认 `sh000001`）、`scale`∈{1,5,15,30,60,240}（默认 5） | `name` + `quote`（实时快照）+ `candles[]`（240 根 OHLCV）+ `ma`（5/10/20 三条，与 candles 等长）+ `forecast`（1/5/10 分钟三档：`dir/dirLabel/score/probUp/votes[]` + `levels` 支撑压力 + `indicators` 指标快照 + `overall` + `disclaimer`）+ `market`（盘中/已收盘 + `as_of`）+ `sources`（数据源标记） | **公开行情，免 user_id**；一条请求并行取「目标周期分钟线 + 1 分钟 + 5 分钟 + 日线 + 实时快照」；盘中缓存 15 秒、收盘后 5 分钟（§6.18） |
+| `watchsearch`（M15） | `q`（可空，支持中文） | `results[]`（`code/name/kind/note`），预置指数 + 18 板块 ETF 代理 + smartbox 个股/ETF/指数，按 code 去重 | **免 user_id**；上游失败时退化成只返回本地预置清单（§6.18） |
 | `signals`（M12） | `user_id` | `market`（时段）+ `items[]`（现价/涨跌/量比/三策略状态/理由/指标/stance）+ `banner`（未读触发） | 持仓 stock/etf ∪ 自选 ≤30 只；触发按 `code+策略+方向+交易日` 去重落 `sig:v1:{userId}`（§6.15） |
 | `backtest`（M12） | `code`（须带 sh/sz/bj 前缀） | 近 300 根日线上三策略回测：笔数/胜率/均收益/均持有/最大回撤 + 同期买入持有基准 | **免 user_id**；结果缓存半天（`sig:bt:{code}`） |
 
@@ -909,6 +915,63 @@ ETF 代理 ≠ 行业全样本（个别行业 ETF 规模小、折溢价会污染
 
 ---
 
+### 6.18 实时看盘（M15，2026-11-26 用户提出「可以增加一个实时看盘的功能吗，可以搜索不同的板块或者公司，默认显示上证，可切换四大指数，可以看K线，然后可以实时预测K线大概走向，运用各种策略，预测未来1分钟，5分钟，10分钟，这样的，根据成交量，压力位，支撑位等等，只是建议」）
+
+**要解决的问题**：M12 的「信号」页是**日线级**买卖点（每天收盘看一次），M13/M14 的「市场」页是**大盘今天怎么样**。想在盘中盯某个指数、板块或个股的分钟走势时，这两个都不合用——既没有分钟 K 线，也没有短周期（1/5/10 分钟）的方向倾向。这一版补的正是这一层：一个纯读、无状态（不落库）的「看盘」页。
+
+**1) 取数（`GET ?action=watch&code=&scale=`）**
+
+- 分钟线：新浪 `CN_MarketDataService.getKLineData`，`scale=1/5/15/30/60`（`240` 即日线），`datalen≤1023`；腾讯 `mkline` 只做备源（开发机实测被 WAF 拦成 501，不能当唯一来源）。
+- 归一：两家的行都转成 `{ t: "YYYY-MM-DD HH:mm", open, close, high, low, volume, amount }`，腾讯的 `202611261335` 补成标准格式。
+- 一条请求并行取 5 路：目标周期分钟线 240 根 + **1 分钟 240 根** + **5 分钟 240 根** + 日线 240 根 + 一次实时快照（`fetchTencentRealtime`）。三档预测共用这些数据，不为 10 分钟再打一次接口。
+- 缓存：进程内 `Map`（键 `code|scale`），**盘中 15 秒、收盘后 5 分钟**。「盘中」= 周一~周五且 09:15–11:35 / 12:55–15:05（不认法定休市日，行情本身是停的，不影响读数）。15 秒正好是 1 分钟线的最小刷新粒度，再快只会重复拿同一根未完成的 bar。
+
+**2) 三档方向评分（`functions/watch.mjs`，纯函数）**
+
+- 周期映射：未来 1 分钟 → 1 分钟线；未来 5 分钟 → 5 分钟线；未来 10 分钟 → 5 分钟线**两两合并**（`aggregateBars(bars, 2)`）。
+- 8 个维度各投一票（−1~+1），加权平均后 ×100 映射到 −100~+100：
+
+  | 维度 | 权重 | 怎么算 |
+  | --- | --- | --- |
+  | 均线结构 | 0.21 | EMA5 vs EMA10、EMA10 vs EMA20、现价 vs EMA20 各占一部分 |
+  | 压力支撑 | 0.17 | 上方最近压力与下方最近支撑的剩余空间之比（空间大的一侧加分），突破再补一点 |
+  | MACD | 0.15 | 柱状零轴上下、柱体相对上一根放大/收敛、DIF vs DEA |
+  | 量价配合 | 0.14 | 量比（末根量 ÷ 近 20 根均量）与末根涨跌的四种组合 |
+  | RSI(14) | 0.11 | 70/80 以上减分、30/20 以下加分、其余按偏离 50 线性 |
+  | 短线动量 | 0.10 | 近 5 根 ROC ÷ (ATR×√n) 做归一 |
+  | 日均价偏离 | 0.05 | 现价与 VWAP 的偏离，偏离过大按均值回归反向 |
+  | 日线趋势 | 0.07 | 日线 MA20 vs MA60 定方向，现价在 MA20 上/下加成 |
+
+  （权重合计 1.0，e2e 里有断言；权重和公式都只在这里定义一次，前端不再算第二份。）
+- 判定：`|score| ≥ 18` 才给方向（偏多 / 偏空），否则「震荡」；`probUp = clamp(50 + |score| × 0.22, 50, 72)`——**这是「信心刻度」不是回测胜率**，接口里带 `disclaimer`、页面上也原样印出来。
+- 每档同时输出 8 条中文依据（「MACD 红柱放大」「量比 2.95 · 放量上涨」「EMA5>10>20 多头排列」…），前端按「权重 × 绝对值」取前三条展示：既能看见结论怎么来的，也能看见有哪几条在唱反调。
+
+**3) 支撑 / 压力（`supportResistance`）**
+
+分钟分形高低点（前后各 2 根的极值）+ 布林上/下轨 + 日内均价 VWAP + 日线近 60 根前高前低 + 昨日前高前低 → 候选价**按 0.35% 邻近合并**（同一价位被反复触碰累加 `hits`，界面显示「N 次触及」）→ 按现价分到上下两侧，各取最近 3 档并给 `distPct`。
+
+**4) 搜索（`GET ?action=watchsearch&q=`）**
+
+先出本地**预置指数 + 18 个板块（ETF 代理）**，再叠腾讯 smartbox（GBK 页面，支持中文）。按 code 去重，最多 14 条。上游挂了只影响远程那段（退化成只返回预置清单），页面不会白屏。
+> M12 的 `lookupSymbol` **明确拒绝非 ASCII 且丢掉 `zs` 指数**（它服务于持仓录入，行为不能改），所以看盘另开一条 `searchSymbols`：保留指数、场内基金、债券外的 `jj` 场外基金，中文查询直接透传。
+
+**5) 前端「看盘」Tab（第 3 个，紧跟市场）**
+
+- 搜索框（300ms 防抖，下拉出结果）+ 四大指数一键切换（**上证 / 深成 / 创业板 / 科创50，默认上证**）+「板块」展开 9 个常用板块（半导体/白酒/医药/银行/券商/新能源车/光伏/有色/黄金，均标「ETF 代理」）。
+- 周期：1 / 5 / 15 / 30 / 60 分 + 日 K。
+- K 线：**手绘 SVG**（`frontend/components/CandleChart.tsx`，不引图表库，bundle 不涨）：蜡烛 + 成交量副图 + MA5/10/20 + 支撑压力虚线（标签垫一层卡片底色，压在密集 K 线上也读得清）+ 日内均价虚线 + 悬停十字光标与读数；宽度靠 `ResizeObserver` 自适应；跨多个交易日的分钟线**按交易日标日期**，不画一排重复的 `09:35`。
+- 下方三张卡：未来 1 / 5 / 10 分钟的方向、评分、偏多概率、前三条依据、压力/支撑/量比/RSI；再下面是「最近价位」与「指标快照」（RSI / MACD 柱 / EMA5 / EMA20 / 布林上下轨 / 日线 MA20·MA60）。
+- 刷新：盘中 15 秒自动刷新（可关，默认开），页头显示「盘中 / 已收盘」与数据时间 `as_of`；各周期只画最近 N 根（1 分 180、5 分 120、15/30 分 96、60 分 80、日 K 120）——240 根压在 800px 里会糊成一片。
+- 手机端主 Tab 增加到 8 个后横向挤不下，Tab 条改成**横向可滚动 + 不换行不压缩**（大屏左侧栏不受影响）。
+
+**6) 不做的事**
+
+**不自动下单**、不改任何建议与趋势市闸门（与 M13/M14 完全一致）、不写 DDL。分钟数据不进 `run_state`：15 秒级缓存落库没有意义，进程内 `Map` 就够。
+
+**局限（页面上也写着）**：分钟级方向的可预测性本来就薄，评分是**启发式打分**、概率是**信心刻度**；只看量价，不含盘口/资金流/消息面；板块是 ETF 代理不是行业全样本；`market.open` 只按「周一到周五 + 时段」判断，法定休市日仍显示「盘中」；不构成投资建议。
+
+**验证**：`frontend/scripts/m15-watch-e2e.mjs` **87 条断言**（纯函数：序列工具/支撑压力/评分不变量/权重合计/复现性；HTTP：五个标的 × 五种周期、缓存命中、非法入参、搜索结果），全套 e2e 累计 **496 条**。
+
 ## 7. 存储层（mysql-supabase.mjs）
 
 - 仅实现 handler 用到的链式子集：`from().select/insert/update/delete + eq/in/order/limit/single/maybeSingle`，thenable 返回 `{data, error}`（supabase-js 语义）。
@@ -936,6 +999,7 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；**移动优先、≥10
 | --- | --- | --- |
 | 总览 | `dash` | 总资产/今日盈亏/累计浮动盈亏 + 资产配置饼图 + **趋势市说明条**（M13：空头时琥珀警示「补仓类建议已限流」，§6.16）+ 建议卡片（被闸门降级的显示「已限流」徽标）+ 持仓卡片（点击进持仓抽屉：K 线、盘中估算、定投、交易记录） |
 | 市场（M11/M13/M14） | `market` | **页内 4 个子 Tab**：趋势市 / 行业宽度 / 板块趋势 / 资金流（Tab 上带角标：趋势分、上涨占比、拐点数、当日净申赎；资金流首次切到才拉取）；原为同页纵向堆叠。**Tab 状态以 URL hash 为准（`#/market`、`#/market/breadth`）：刷新时浏览器把地址原样带回，不依赖 localStorage 是否被清、也不依赖 webview 的存储策略；localStorage 只当「URL 没带 tab 时」的兜底**，滚动位置在切 Tab 前与页面隐藏时快照进 sessionStorage（见附录 C 2026-11-25/26）；页脚还印了 `构建 <YYYY-MM-DD HH:mm>`，用来一眼确认线上跑的是哪一次构建（见附录 C 2026-11-26）。四个子 Tab 分别对应下面四块：**趋势市卡片**（0–100 分 + 多头/震荡/偏弱/空头四档 + 指数趋势分/板块广度/补仓闸门状态 + 三指数趋势行，§6.16）→ **板块趋势列表**（18 个行业/主题 ETF 代理：向上/修复中/震荡/向下 + ⚡拐点徽标与依据 + 20/60 日涨幅 + 相对沪深300 超额 + RSI + 距高，可筛「全部/向上/修复中/向下/拐点」）→ **行业宽度卡片**（M14：全市场上涨/下跌/平家数 + 宽度分与五档分布 + 31 个申万一级行业宽度条，可按「宽/中性/窄」筛选并展开全部，§6.17）→ 宽基 ETF 当日净申赎大数字 + 近5日累计/总规模/流入率 + 连续净流入天数 + 近 N 日柱状图 + 7 个宽基族明细（点开逐只 ETF 的净值/份额变化/规模）+ 口径与覆盖范围脚注（§6.14） |
+| 看盘（M15） | `watch` | **实时看盘**（§6.18）：搜索框（板块/指数/个股/ETF，支持中文）+ 四大指数一键（上证/深成/创业板/科创50，默认上证）+「板块」展开 9 个常用板块（ETF 代理）+ 周期 1/5/15/30/60 分与日 K + 实时快照（开高低/均价/量比/成交额/更新时刻）+ **手绘 SVG 蜡烛图**（成交量副图、MA5/10/20、支撑压力虚线带标签、日内均价、悬停十字光标读数）+ 三张方向卡（未来 1/5/10 分钟：方向、−100~100 评分条、偏多概率、前三条依据、压力支撑量比 RSI）+ 最近价位（含「N 次触及」）+ 指标快照（RSI/MACD 柱/EMA/布林/日线 MA20·MA60）+ 免责声明；盘中 15 秒自动刷新（可关） |
 | 信号（M12） | `signals` | **交易系统**：未读触发提示条（可一键已读）+ 监测状态（时段/数量/自动刷新节奏）+ 信号卡列表（卖点>买点>临近>观望，三策略徽标 + 触发理由 + 指标行 + 回测面板 + 按信号记交易）+ 趋势市提示行（M13，§6.16）（§6.15） |
 | 今日 | `today` | M6 今日收益：总览（金额/百分比）→ 四资产分组小计（实时/确认/估算分列）→ 行卡片（状态徽章 估算/待更新/无数据、当日金额、累计盈亏、持有天数、关联建议抽屉、QDII 提示、银行金渠道） |
 | 持仓 | `positions` | 持仓列表（现价来源 realtime/snapshot、当日涨跌、市值、累计盈亏、持有天数、**持有<7 天基金红色 fee_warning**）、总额/当日盈亏（当日盈亏=Σ(价−昨收)×量，仅交易所+黄金实时贡献）、建议卡片（紧急/建议/知悉 三级）、添加持仓（代码搜索、资产类型、成本/日期）、交易录入（含申购/赎回费展示：「赎回费 ¥x 到账约 ¥y」「申购费约 ¥z」） |
@@ -1136,6 +1200,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 宽基资金流（M11） | `functions/quotes.mjs` `BROAD_ETF_FAMILIES`/`fetchSseEtfShareMap()`；`functions/handler.mjs` `broadEtfFlow()`（§6.14） |
 | 趋势市判定与建议闸门（M13） | `functions/regime.mjs`（`trendOf/marketRegime/turningPoint/sectorTrend/gateAdvices` + `INDEX_UNIVERSE/SECTOR_UNIVERSE/GATE_CONFIG`，纯函数）；`functions/handler.mjs` `marketSnapshot()/cachedMarketBrief()/cachedBars()`（§6.16） |
 | 行业宽度（M14） | `functions/breadth.mjs`（`INDUSTRY_UNIVERSE/SECTOR_INDUSTRY_MAP/statsOf/scoreOf/zoneOf/industryBreadth/marketBreadth/mergeIndustries/sectorBreadthMap/withHistory`，纯函数）；`functions/handler.mjs` `breadthSnapshot()`；`functions/quotes.mjs` `fetchSw1Constituents()/fetchTradingDate()`（§6.17） |
+| 实时看盘（M15） | `functions/watch.mjs`（`HORIZONS/STRATEGY_WEIGHTS/INDEX_PRESETS/SECTOR_PROXIES/aggregateBars/emaSeries/macdSeries/atrSeries/bollingerSeries/swingPoints/supportResistance/buildForecast`，纯函数）；`functions/handler.mjs` `watchPayload()/watchPresetHits()/searchWatch()`；`functions/quotes.mjs` `fetchMinuteKline()/fetchMinuteKlineSina()/fetchMinuteKlineTencent()/searchSymbols()`（§6.18） |
 | 买卖点引擎与回测（M12） | `functions/signals.mjs`（STRATEGIES/SIGNAL_CONFIG/evaluateCode/backtestAll，纯函数）；`functions/handler.mjs` `computeSignals()/codeBacktest()/marketState()`（§6.15） |
 | 查询兼容层 | `mysql-supabase.mjs` |
 | 建表/迁移 | `schema.sql` / `migrate-m4.sql` / `migrate-m5.sql` |
@@ -1153,6 +1218,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 2026-10-13 · 金额显示精确到分 | `fmtMoney`/`fmtY2`（原 `fmtY0` 取整到元）统一两位小数；流水/费用预估文案金额显式两位；净值/价格/份额精度不变（行业口径 4 位/3 位）；纯前端，无 DDL |
 | 2026-10-22 · M11 宽基资金流 | §6.14：新 Tab「市场」+ `action=etfflow`，口径= ETF 总份额变化 × 净值（上交所官方历史份额，7 族 14 只）；三级 run_state 缓存；`frontend/scripts/m11-etfflow-e2e.mjs` 22 条断言；修「空结果跨日被当历史缓存」导致 as_of 卡在再前一天的缺陷；顺带修 m5-e2e 两条钟点敏感断言（收盘后误红）；无 DDL |
 | 2026-11-04 · M13 趋势市闸门 + 板块趋势 | §6.16：新 `action=market`（免 user_id），趋势市四档评分（3 指数 55% + 18 板块广度 45%）+ 18 个板块趋势与拐点（金叉/死叉/收复60日线/斜率翻转，最近 10 个交易日）；建议闸门：空头/偏弱（<40 分）时 F1/E1/G1 买入建议降级 watch/info 并 7 天冷却（卖出不动、同日重算幂等）；前端市场页趋势市卡片 + 板块趋势筛选、总览/信号趋势市提示、建议卡「已限流」徽标；`frontend/scripts/m13-market-e2e.mjs` 45 条 + 引擎冒烟 35 条；无 DDL |
+| 2026-11-26 · M15 实时看盘 | §6.18：新增 Tab「看盘」与 `GET action=watch`（分钟 K 线 + 1/5/10 分钟三档方向评分 + 支撑压力 + 指标快照）、`GET action=watchsearch`（中文搜板块/指数/个股/ETF）；分钟线走新浪 `scale=1/5/15/30/60/240`、腾讯 mkline 只做备源；8 维加权评分（权重合计 1.0）+ `|score|≥18` 才给方向 + 概率为信心刻度而非胜率；支撑压力=分钟分形/布林/日内均价/前高前低按 0.35% 合并后各取 3 档；进程内缓存盘中 15 秒、收盘 5 分钟；`lookupSymbol` 行为未改动（另开 `searchSymbols` 保留指数与中文）；前端新增手绘 SVG 蜡烛图组件与「看盘」页，手机端 Tab 条改为横向滚动；无 DDL |
 | 2026-11-25 · M14 行业宽度 | §6.17：`action=market` 增 `breadth`（申万一级 31 行业 × 全部成分股的当日涨跌结构：上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额，宽度分 60/25/15 加权 + 五档 + 12 日历史），18 个 ETF 板块挂 `bw` 行业宽度小标（三个无口径板块为 null）；趋势市评分与建议闸门**未改动**；前端市场页新增行业宽度卡片；`frontend/scripts/m14-breadth-e2e.mjs` 71 条 + 纯函数冒烟 `.diag/smoke-breadth.mjs` 124 条；口径收紧：北交所代码判定 `^(4|8|92)`、`chg:null` 不得因 `Number(null)===0` 混入分母、`scoreOf` 主指标缺失返回 null；无 DDL |
 | 2026-11-26 · Tab 位置进 URL + 构建标识 | ① Tab 状态改以 **URL hash** 为准（`#/dash`、`#/market`、`#/market/breadth`）：刷新时浏览器原样带回地址，不依赖 localStorage / webview 存储策略；localStorage 退化为「URL 没带 tab 时」的兜底，`hashchange` 监听让手改 URL 与前进后退也同步。② 页脚新增 `构建 <YYYY-MM-DD HH:mm>`（vite `define` 注入 `__BUILD_ID__`，构建时取当时刻；不印 sha——先构建后提交，印出来会落后一次）：线上是否为最新包的判断从「猜」变成「看一眼」。纯前端，无接口/DDL 变更 |
 | 2026-11-26 · 换肤（暖白 / 午夜蓝）+ 动效 | §8.6：默认浅色主题（暖象牙白底 #f7f4ed、白卡、墨字 #16191d、香槟金主色 #8d6428），深色主题（#0d1420 海军蓝 + 金 #d7ab63）改为用户主动切换并存 `localStorage["app:theme"]`；**删掉 `prefers-color-scheme: dark` 覆盖块**——正是它把配色压成纯黑 + 灰字；新增 `warn/info/success/danger` 语义色并替换掉 21 处 `text-*-300/-400`；图表色改走 `var(--up)/var(--down)`；动效：入场上浮、卡片悬停抬升、Tab 过渡与按压、数据条从 0 生长、数字滚动（rAF）、弹层 fade+pop、骨架屏扫光、侧栏金色导轨，全部尊重 `prefers-reduced-motion`。纯前端，无接口 / DDL / 产物结构变更 |

@@ -24,6 +24,8 @@ const MESSAGES: Readonly<Record<string, string>> = {
   fundinfo_unavailable: "基金档案服务暂时不可用，请稍后重试",
   holdings_unavailable: "持仓明细服务暂时不可用，请稍后重试",
   etfflow_unavailable: "宽基资金流数据暂时取不到（交易所接口偶发超时），请稍后重试",
+  watch_unavailable: "实时看盘的 K 线暂时取不到（行情接口偶发超时），请稍后重试",
+  invalid_scale: "K 线周期不正确",
   signals_unavailable: "买卖点数据暂时取不到（行情接口偶发超时），请稍后重试",
   backtest_unavailable: "回测数据暂时取不到（K 线接口偶发超时），请稍后重试",
   market_unavailable: "市场状态/板块趋势暂时取不到（K 线接口偶发超时），请稍后重试",

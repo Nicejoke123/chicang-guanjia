@@ -528,3 +528,101 @@ export interface BreadthData {
   };
   hist?: { d: string; m: number | null; ind: Record<string, number> }[];
 }
+
+// ---------- M15 实时看盘 ----------
+export type WatchBar = {
+  t: string;
+  open: number;
+  close: number;
+  high: number;
+  low: number;
+  volume: number | null;
+  amount?: number | null;
+};
+
+export type WatchLevel = {
+  price: number;
+  distPct?: number | null;
+  hits?: number;
+  tags?: string[];
+};
+
+export type WatchVote = {
+  key: string;
+  label: string;
+  score: number;
+  weight: number;
+  detail: string;
+};
+
+export type WatchHorizon = {
+  key: string;
+  label: string;
+  ok: boolean;
+  reason?: string;
+  dir: "up" | "down" | "flat";
+  dirLabel: string;
+  score: number;
+  probUp: number;
+  bars?: number;
+  price?: number | null;
+  atr?: number | null;
+  volRatio?: number | null;
+  rsi?: number | null;
+  support?: WatchLevel | null;
+  resistance?: WatchLevel | null;
+  votes: WatchVote[];
+};
+
+export type WatchQuote = {
+  price: number | null;
+  prevClose: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  pct: number | null;
+  avgPrice: number | null;
+  volumeRatio: number | null;
+  amount: number | null;
+  turnover: number | null;
+  quoteTime: string | null;
+};
+
+export type WatchData = {
+  ok: boolean;
+  code: string;
+  name: string | null;
+  scale: number;
+  market: { open: boolean; label: string; as_of: string };
+  quote: WatchQuote | null;
+  candles: WatchBar[];
+  ma: Record<string, (number | null)[]>;
+  forecast: {
+    ok: boolean;
+    price: number | null;
+    horizons: WatchHorizon[];
+    levels: { supports: WatchLevel[]; resistances: WatchLevel[]; vwap: number | null };
+    overall: { score: number; dir: "up" | "down" | "flat"; dirLabel: string };
+    indicators: {
+      rsi: number | null;
+      macdHist: number | null;
+      dif: number | null;
+      dea: number | null;
+      volRatio: number | null;
+      atr: number | null;
+      ema: { e5: number | null; e10: number | null; e20: number | null };
+      boll: { up: number | null; mid: number | null; low: number | null };
+      daily: { ma20: number | null; ma60: number | null } | null;
+    } | null;
+    vwap: number | null;
+    disclaimer: string;
+  };
+  sources: { candle: string | null; m1: string | null; m5: string | null };
+};
+
+export type WatchSearchResult = {
+  code: string;
+  name: string;
+  kind: string;
+  note?: string;
+};

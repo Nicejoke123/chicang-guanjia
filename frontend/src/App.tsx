@@ -6,6 +6,7 @@ import type { DashboardData, UserInfo } from "./types";
 import Entry from "./views/Entry";
 import Dashboard from "./views/Dashboard";
 import Market from "./views/Market";
+import Watch from "./views/Watch";
 import Signals from "./views/Signals";
 import Today from "./views/Today";
 import Positions from "./views/Positions";
@@ -16,6 +17,7 @@ const USER_KEY = "cc_user";
 const TABS = [
   { id: "dash", label: "总览" },
   { id: "market", label: "市场" },
+  { id: "watch", label: "看盘" },
   { id: "signals", label: "信号" },
   { id: "today", label: "今日" },
   { id: "positions", label: "持仓" },
@@ -56,7 +58,7 @@ function TabButtons({ tab, onPick, vertical }: {
     <>
       {TABS.map((t) => (
         <button key={t.id}
-          className={`${vertical ? "w-full px-3 text-left" : "flex-1 px-2"} tab-pill rounded-md py-1.5 text-sm ${
+          className={`${vertical ? "w-full px-3 text-left" : "shrink-0 whitespace-nowrap px-2.5"} tab-pill rounded-md py-1.5 text-sm ${
             tab === t.id
               ? `bg-primary/10 font-medium text-primary${vertical ? " nav-active" : ""}`
               : "text-muted-foreground hover:bg-secondary/60"
@@ -339,7 +341,7 @@ export default function App() {
             </button>
           </div>
         </div>
-        <nav className="flex gap-1 px-3 pb-2" aria-label="主菜单">
+        <nav className="scrollbar-none flex gap-1 overflow-x-auto px-3 pb-2" aria-label="主菜单">
           <TabButtons tab={tab} onPick={setTab} />
         </nav>
       </header>
@@ -367,6 +369,8 @@ export default function App() {
             onManualRefresh={() => refreshAll()} />
         ) : tab === "market" ? (
           <Market />
+        ) : tab === "watch" ? (
+          <Watch />
         ) : tab === "signals" ? (
           <Signals userId={user.id} notify={notify} onChanged={onChanged}
             onGotoPositions={() => { setTab("positions"); setAddSignal((n) => n + 1); }} />

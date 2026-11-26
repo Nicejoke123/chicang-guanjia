@@ -178,6 +178,114 @@ export async function fetchKlineSina(code, days = 300) {
     .filter((r) => r.date && r.close != null);
 }
 
+// ---- 分钟线（M15 实时看盘）：新浪主源 → 腾讯备源 ----
+// 新浪 scale 支持 1/5/15/30/60（还有 240=日线）；datalen 上限约 1023；带 amount（元）。
+// 腾讯 mkline 用 m1/m5/m15/m30/m60，无成交额，且该宿主会被腾讯 WAF 拦（501），只做备源。
+// 返回统一结构：{ t: "YYYY-MM-DD HH:mm", open, close, high, low, volume, amount }
+function normMinuteBar(t, o, c, h, l, v, a) {
+  const open = num(o), close = num(c);
+  if (open == null || close == null) return null;
+  const ts = String(t ?? "").trim();
+  const when = /^\d{12}$/.test(ts) // 腾讯 "202611261335"
+    ? `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)} ${ts.slice(8, 10)}:${ts.slice(10, 12)}`
+    : ts;
+  if (!when) return null;
+  return {
+    t: when,
+    open,
+    close,
+    high: num(h) ?? Math.max(open, close),
+    low: num(l) ?? Math.min(open, close),
+    volume: num(v),
+    amount: num(a),
+  };
+}
+
+export async function fetchMinuteKlineSina(code, scale = 5, n = 240) {
+  const k = Math.min(1023, Math.max(30, Number(n) || 240));
+  const res = await get(
+    `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${code}&scale=${scale}&ma=no&datalen=${k}`,
+    { Referer: "https://finance.sina.com.cn/" },
+  );
+  const text = await res.text();
+  let rows;
+  try {
+    rows = JSON.parse(text);
+  } catch {
+    throw new Error("sina_mkline_bad_json");
+  }
+  if (!Array.isArray(rows) || !rows.length) throw new Error("sina_mkline_empty");
+  const bars = rows
+    .map((r) => normMinuteBar(r.day, r.open, r.close, r.high, r.low, r.volume, r.amount))
+    .filter(Boolean);
+  if (!bars.length) throw new Error("sina_mkline_empty");
+  return bars.slice(-k);
+}
+
+export async function fetchMinuteKlineTencent(code, scale = 5, n = 320) {
+  const tag = `m${Math.max(1, Math.round(Number(scale) || 5))}`;
+  const res = await get(
+    `https://web.ifzq.gtimg.cn/appstock/app/kline/mkline?param=${code},${tag},,${n}`,
+    { Referer: "https://gu.qq.com/" },
+  );
+  const json = await res.json();
+  const rows = json?.data?.[code]?.[tag];
+  if (!Array.isArray(rows) || !rows.length) throw new Error("tencent_mkline_empty");
+  const bars = rows
+    .map((r) => normMinuteBar(r?.[0], r?.[1], r?.[2], r?.[3], r?.[4], r?.[5], null))
+    .filter(Boolean);
+  if (!bars.length) throw new Error("tencent_mkline_empty");
+  return bars.slice(-n);
+}
+
+export async function fetchMinuteKline(code, scale = 5, n = 240) {
+  let primaryErr = null;
+  try {
+    const bars = await fetchMinuteKlineSina(code, scale, n);
+    if (bars.length >= 12) return { bars, source: "sina" };
+    primaryErr = new Error("sina_mkline_short");
+  } catch (e) {
+    primaryErr = e;
+  }
+  try {
+    const bars = await fetchMinuteKlineTencent(code, scale, n);
+    return { bars, source: "tencent" };
+  } catch {
+    throw primaryErr ?? new Error("mkline_empty");
+  }
+}
+
+// ---- 看盘搜索（M15）：腾讯 smartbox，支持中文；指数/ETF/LOF/股票都返回 ----
+// smartbox 返回 GBK 页面：v_hint="sh~600519~\u8d35\u5dde\u8305\u53f0~gzmt~GP-A^..."
+// kind: GP-A 股票 / ZS 指数 / LOF 场内基金 / ETF 场内基金 / KJ 场外基金
+export async function searchSymbols(query, { limit = 12 } = {}) {
+  const q = String(query ?? "").trim();
+  if (!q || q.length > 20) return [];
+  const res = await get(`https://smartbox.gtimg.cn/s3/?v=2&q=${encodeURIComponent(q)}&t=all`);
+  const text = decodeGbk(await res.arrayBuffer());
+  const body = text.match(/v_hint="([^"]*)"/)?.[1] ?? "";
+  if (!body || body === "N;") return [];
+  const out = [];
+  for (const item of body.split("^")) {
+    const p = item.split("~");
+    if (p.length < 3) continue;
+    const market = p[0];
+    const pureCode = p[1] ?? "";
+    const kindRaw = (p[4] ?? "").toUpperCase();
+    let code = null;
+    if (["sh", "sz", "bj"].includes(market)) code = market + pureCode;
+    else if (market === "jj" && /^\d{6}$/.test(pureCode)) code = `f${pureCode}`;
+    if (!code) continue;
+    const kind = kindRaw === "ZS" ? "index"
+      : kindRaw === "ETF" || kindRaw === "LOF" ? "etf"
+        : kindRaw.startsWith("GP") ? "stock"
+          : market === "jj" ? "fund" : "stock";
+    out.push({ code, pureCode, name: unescapeUnicode(decodeURIComponent(p[2] ?? "")), kind });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 // ---- 申万一级行业成分股（M14 市场宽度）----
 // 新浪财经节点接口：num 上限 100，需要逐页翻；https 失败回落 http（同一接口，
 // 避免单协议抖动把整块宽度打死）。返回统一后的行，只保留宽度计算要用的字段。
