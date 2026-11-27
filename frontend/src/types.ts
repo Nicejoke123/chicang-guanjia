@@ -459,6 +459,40 @@ export interface IndustryBreadth {
   avg5?: number | null;
   chg5?: number | null;
   hist_days?: number;
+  /** 情绪度（当日截面，不用历史） */
+  sentiment?: SentimentBreadth | null;
+  /** 拥挤度（成交额占全市场比重的位置） */
+  crowding?: CrowdingBreadth | null;
+  /** 该行业成交额占全市场比重（%），拥挤度的原料 */
+  sharePct?: number | null;
+}
+
+// 情绪度（M16）：当日极值与龙头带动，0-100。亢奋 ≥70 / 偏暖 58-70 / 中性 45-58 / 偏冷 30-45 / 冰冷 <30
+export type SentimentZone = "hot" | "warm" | "neutral" | "cool" | "cold" | "unknown";
+export interface SentimentBreadth {
+  score: number;
+  zone: SentimentZone;
+  label: string;
+  limitUp?: number;
+  limitDown?: number;
+  strongPct?: number | null;
+  weakPct?: number | null;
+  /** 均值涨幅 − 中位涨幅：>0 龙头领涨，<0 被少数股票拖累 */
+  leadPct?: number | null;
+}
+
+// 拥挤度（M16）：行业成交额占全市场比重的位置，0-100。极度拥挤 ≥80 / 拥挤 65-80 / 正常 45-65 / 冷清 30-45 / 极度冷清 <30
+// basis="hist" 表示相对该行业自身近 N 日占比的 z 分位；basis="rank" 表示历史不足，退化成行业间横向分位。
+export type CrowdingZone = "extreme" | "crowded" | "normal" | "light" | "empty" | "unknown";
+export interface CrowdingBreadth {
+  score: number | null;
+  zone: CrowdingZone;
+  label: string;
+  basis: "hist" | "rank" | "none";
+  sharePct: number | null;
+  z?: number | null;
+  mean?: number | null;
+  days?: number;
 }
 
 // 全市场宽度（全部有效成分股直接统计，中位数精确）
@@ -490,6 +524,7 @@ export interface MarketBreadthSummary {
   avg5?: number | null;
   chg5?: number | null;
   hist_days?: number;
+  sentiment?: SentimentBreadth | null;
 }
 
 // ETF 板块挂的个股宽度小标（多行业合并：家数相加，中位/强弱按家数加权）
@@ -504,6 +539,7 @@ export interface SectorBreadth {
   count: number;
   adv: number;
   dec: number;
+  sentiment?: SentimentBreadth | null;
 }
 
 export interface BreadthData {
@@ -525,8 +561,12 @@ export interface BreadthData {
     strong_above: number;
     weak_below: number;
     cache_ttl_min: number;
+    sentiment_weights?: { limit: number; strong: number; lead: number };
+    crowding_min_hist?: number;
+    crowding_basis?: "hist" | "rank" | "none";
+    crowding_hist_days?: number;
   };
-  hist?: { d: string; m: number | null; ind: Record<string, number> }[];
+  hist?: { d: string; m: number | null; ind: Record<string, number>; shr?: Record<string, number> }[];
 }
 
 // ---------- M15 实时看盘 ----------

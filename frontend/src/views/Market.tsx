@@ -4,7 +4,10 @@ import { Button } from "@/components/ui/button";
 import { apiGet } from "../api";
 import { fmtMD, fmtNum, fmtPct, weekdayCN } from "../shared";
 import { useCountUp } from "../motion";
-import type { BreadthData, BreadthZone, EtfFlowData, EtfFlowFamily, IndexTrend, IndustryBreadth, MarketData, SectorTrend, TrendState } from "../types";
+import type {
+  BreadthData, BreadthZone, CrowdingBreadth, CrowdingZone, EtfFlowData, EtfFlowFamily, IndexTrend,
+  IndustryBreadth, MarketData, SectorTrend, SentimentBreadth, SentimentZone, TrendState,
+} from "../types";
 
 // 金额一律亿元、两位小数（与 design 6.14 的「金额精确到分」口径一致）
 const fmtYi = (n: number | null | undefined, sign = true) =>
@@ -52,6 +55,51 @@ const ZONE_STYLE: Record<BreadthZone, { label: string; cls: string }> = {
 function ZoneChip({ zone, label }: { zone?: BreadthZone | null; label?: string | null }) {
   const s = ZONE_STYLE[zone ?? "unknown"] ?? ZONE_STYLE.unknown;
   return <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${s.cls}`}>{label ?? s.label}</span>;
+}
+
+// 情绪度档位：亢奋/偏暖用红（追涨情绪热），中性灰，偏冷/冰冷用绿
+const SENT_STYLE: Record<SentimentZone, { label: string; cls: string }> = {
+  hot: { label: "亢奋", cls: "bg-red-500/15 text-up" },
+  warm: { label: "偏暖", cls: "bg-red-500/10 text-up" },
+  neutral: { label: "中性", cls: "bg-secondary text-muted-foreground" },
+  cool: { label: "偏冷", cls: "bg-emerald-500/10 text-down" },
+  cold: { label: "冰冷", cls: "bg-emerald-500/15 text-down" },
+  unknown: { label: "--", cls: "bg-secondary text-muted-foreground" },
+};
+
+// 拥挤度档位：挤 = 资金扎堆（琥珀/红），正常灰，冷清 = 没人玩（绿）
+const CROWD_STYLE: Record<CrowdingZone, { label: string; cls: string }> = {
+  extreme: { label: "极度拥挤", cls: "bg-amber-500/20 text-warn" },
+  crowded: { label: "拥挤", cls: "bg-amber-500/10 text-warn" },
+  normal: { label: "正常", cls: "bg-secondary text-muted-foreground" },
+  light: { label: "冷清", cls: "bg-emerald-500/10 text-down" },
+  empty: { label: "极度冷清", cls: "bg-emerald-500/15 text-down" },
+  unknown: { label: "--", cls: "bg-secondary text-muted-foreground" },
+};
+
+function SentChip({ s, withScore = true }: { s?: SentimentBreadth | null; withScore?: boolean }) {
+  if (!s) return null;
+  const st = SENT_STYLE[s.zone ?? "unknown"] ?? SENT_STYLE.unknown;
+  return (
+    <span className={`num shrink-0 rounded px-1.5 py-0.5 text-[10px] ${st.cls}`}
+      title={`情绪度 ${fmtNum(s.score, 1)} /100：涨停 ${s.limitUp ?? 0} 家 / 跌停 ${s.limitDown ?? 0} 家 · 强势 ${fmtNum(s.strongPct, 1)}% / 弱势 ${fmtNum(s.weakPct, 1)}% · 龙头带动 ${signedNum(s.leadPct, 2)}pct`}>
+      情绪{s.score == null ? "" : withScore ? ` ${fmtNum(s.score, 0)}` : ""} {s.label}
+    </span>
+  );
+}
+
+function CrowdChip({ c }: { c?: CrowdingBreadth | null }) {
+  if (!c || c.score == null) return null;
+  const st = CROWD_STYLE[c.zone ?? "unknown"] ?? CROWD_STYLE.unknown;
+  const basis = c.basis === "hist"
+    ? `自身近 ${c.days ?? 0} 日成交额占比 z=${fmtNum(c.z, 2)}`
+    : "历史不足，按 31 行业横向分位";
+  return (
+    <span className={`num shrink-0 rounded px-1.5 py-0.5 text-[10px] ${st.cls}`}
+      title={`拥挤度 ${fmtNum(c.score, 1)} /100：成交额占全市场 ${fmtNum(c.sharePct, 2)}% · ${basis}`}>
+      拥挤 {fmtNum(c.score, 0)}{c.zone === "extreme" ? " 极挤" : ""}
+    </span>
+  );
 }
 
 // 宽度分配色（阈值与筛选 chips 一致）：≥55 偏宽及以上红、≤45 偏窄及以下绿、中间 muted
@@ -170,18 +218,30 @@ function IndustryRow({ x }: { x: IndustryBreadth }) {
         <span className={`num ${clsOf(x.medChg)}`}>中位 {fmtPct(x.medChg)}</span>
         <ZoneChip zone={x.zone} label={x.label} />
         {(x.limitUp ?? 0) > 0 && <span className="num up">涨停 {x.limitUp}</span>}
+        {(x.limitDown ?? 0) > 0 && <span className="num down">跌停 {x.limitDown}</span>}
         {has5 && (
           <span className="num">
             5日 {fmtNum(x.avg5, 1)}% <span className={clsOf(x.chg5)}>{signedNum(x.chg5)}pct</span>
           </span>
         )}
       </div>
+      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+        <SentChip s={x.sentiment} />
+        <CrowdChip c={x.crowding} />
+        <span className="num text-[10px] text-muted-foreground" title="该行业成交额占全市场比重，拥挤度的原料">
+          占成交 {x.sharePct == null ? "--" : `${fmtNum(x.sharePct, 2)}%`}
+        </span>
+      </div>
     </div>
   );
 }
 
+type BreadthSort = "width" | "sentiment" | "crowding";
+const BREADTH_SORTS: [BreadthSort, string][] = [["width", "宽度"], ["sentiment", "情绪"], ["crowding", "拥挤"]];
+
 function BreadthCard({ bw }: { bw?: BreadthData | null }) {
   const [filter, setFilter] = useState<BreadthFilter>("all");
+  const [sort, setSort] = useState<BreadthSort>("width");
   const [expanded, setExpanded] = useState(false);
   const m = bw?.market ?? null;
   // 失败态（含整段缺失）：只留一张虚线小卡，绝不抛错、不留空白，页面其它部分不受影响
@@ -197,8 +257,16 @@ function BreadthCard({ bw }: { bw?: BreadthData | null }) {
   const okCount = bw.universe?.industries_ok ?? industries.filter((x) => x.ok).length;
   const list = industries
     .filter((x) => bwHit(x.score, filter))
-    // 按上涨占比（条长）降序，同宽时按宽度分兜底——排序与条形长度一致，避免「条变短但行序没变」的困惑
-    .sort((a, b) => (b.advRatio ?? -1) - (a.advRatio ?? -1) || (b.score ?? -1) - (a.score ?? -1));
+    .sort((a, b) => {
+      if (sort === "sentiment") return (b.sentiment?.score ?? -1) - (a.sentiment?.score ?? -1);
+      if (sort === "crowding") return (b.crowding?.score ?? -1) - (a.crowding?.score ?? -1);
+      // 默认按上涨占比（条长）降序，同宽时按宽度分兜底——排序与条形长度一致
+      return (b.advRatio ?? -1) - (a.advRatio ?? -1) || (b.score ?? -1) - (a.score ?? -1);
+    });
+  const sortLabel = BREADTH_SORTS.find(([k]) => k === sort)?.[1] ?? "宽度";
+  const crowdBasis = bw.universe?.crowding_basis ?? "none";
+  const crowdDays = bw.universe?.crowding_hist_days ?? 0;
+  const crowdMinHist = bw.universe?.crowding_min_hist ?? 8;
   const shown = expanded ? list : list.slice(0, BREADTH_ROW_LIMIT);
   const dist = m.distribution ?? { wide: 0, lean_wide: 0, neutral: 0, lean_narrow: 0, narrow: 0 };
   const histReady = (m.hist_days ?? 0) >= 2 && m.avg5 != null;
@@ -228,6 +296,7 @@ function BreadthCard({ bw }: { bw?: BreadthData | null }) {
         <span className="num rounded bg-secondary px-1.5 py-0.5 text-muted-foreground">
           <span className="up">涨停 {m.limitUp}</span> <span className="down">跌停 {m.limitDown}</span>
         </span>
+        <SentChip s={m.sentiment} />
       </div>
 
       <div className="relative mt-3 h-2 overflow-hidden rounded-full bg-secondary">
@@ -248,10 +317,17 @@ function BreadthCard({ bw }: { bw?: BreadthData | null }) {
         {" · "}<span className="down">极窄 {dist.narrow}</span>
       </p>
 
-      <div className="mt-2 flex flex-wrap gap-1.5">
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
         {BREADTH_FILTERS.map(([k, label]) => (
           <button key={k} onClick={() => setFilter(k)}
             className={`rounded px-2 py-1 text-[11px] transition-colors ${filter === k ? "bg-primary/15 font-medium text-primary" : "bg-secondary/60 text-muted-foreground"}`}>
+            {label}
+          </button>
+        ))}
+        <span className="ml-1 text-[10px] text-muted-foreground">排序</span>
+        {BREADTH_SORTS.map(([k, label]) => (
+          <button key={k} onClick={() => setSort(k)}
+            className={`rounded px-2 py-1 text-[11px] transition-colors ${sort === k ? "bg-primary/15 font-medium text-primary" : "bg-secondary/60 text-muted-foreground"}`}>
             {label}
           </button>
         ))}
@@ -271,7 +347,7 @@ function BreadthCard({ bw }: { bw?: BreadthData | null }) {
 
       <div className="mt-2 flex items-center justify-between gap-2">
         <span className="text-[10px] text-muted-foreground">
-          共 {total} 个行业{filter === "all" ? "" : `（筛选 ${list.length}）`} · 按上涨占比降序
+          共 {total} 个行业{filter === "all" ? "" : `（筛选 ${list.length}）`} · 按{sortLabel}降序
         </span>
         {list.length > BREADTH_ROW_LIMIT && (
           <button onClick={() => setExpanded((v) => !v)}
@@ -289,6 +365,16 @@ function BreadthCard({ bw }: { bw?: BreadthData | null }) {
         {histReady
           ? `5 日均宽 ${fmtNum(m.avg5, 1)}%（当日 ${signedNum(m.chg5)}pct）`
           : "5 日变化样本累积中：需连续 2 个交易日快照，明日再看"}
+      </p>
+      <p className="num mt-1 text-[10px] leading-relaxed text-muted-foreground">
+        情绪度 = 45% 涨跌停净家数 + 35% 强势/弱势差 + 20% 龙头带动（均值涨幅 − 中位涨幅），
+        五档：亢奋 ≥70 / 偏暖 58–70 / 中性 45–58 / 偏冷 30–45 / 冰冷 &lt;30；与宽度分互补（宽度看参与面，情绪看极值）。
+      </p>
+      <p className="num mt-1 text-[10px] leading-relaxed text-muted-foreground">
+        拥挤度 = 行业成交额占全市场比重的位置，五档：极度拥挤 ≥80 / 拥挤 65–80 / 正常 45–65 / 冷清 30–45 / 极度冷清 &lt;30。
+        {crowdBasis === "hist"
+          ? `当前口径：相对该行业自身近 ${crowdDays} 个交易日成交额占比的 z 分位（每 σ 15 分）。`
+          : `当前口径：自身历史仅 ${crowdDays} 天（需 ${crowdMinHist} 天），先用 31 个行业之间的横向分位兜底 —— 它只说明「今天谁更挤」，不能说「比它自己平时更挤」。`}
       </p>
       <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
         板块宽度按申万一级行业映射（半导体⊂科技、白酒⊂消费、医药=医疗），板块之间不可相加，全市场口径请看上方汇总。
@@ -311,6 +397,7 @@ function SectorRow({ s }: { s: SectorTrend }) {
             宽度 {fmtNum(s.bw.advRatio, 1)}%
           </span>
         )}
+        {s.bw?.sentiment && <SentChip s={s.bw.sentiment} />}
         {turn && (
           <span className={`rounded px-1.5 py-0.5 text-[10px] ${turn.type === "up" ? "bg-red-500/15 text-up" : "bg-emerald-500/15 text-down"}`}>
             ⚡{turn.type === "up" ? "向上" : "向下"}拐点 {turn.daysAgo === 0 ? "今日" : `${turn.daysAgo}日前`}
@@ -532,7 +619,7 @@ export default function Market() {
       <div className="flex gap-1 rounded-xl border border-border bg-card p-1" role="tablist" aria-label="市场模块">
         {MARKET_TABS.map(([k, label]) => (
           <button key={k} type="button" role="tab" aria-selected={tab === k} onClick={() => setTab(k)}
-            className={`flex flex-1 items-center justify-center rounded-lg px-2 py-1.5 text-xs transition-colors ${tab === k ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground hover:bg-secondary/60"}`}>
+            className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[11px] transition-colors sm:px-2 sm:text-xs ${tab === k ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground hover:bg-secondary/60"}`}>
             {label}
             {badgeOf(k)}
           </button>
@@ -675,6 +762,8 @@ export default function Market() {
         <p className="mt-1">行业宽度口径：当日涨跌家数结构（上涨家数占比 + 中位涨幅 + 强势/弱势占比），不是「站上 MA20 的均线宽度」；停牌与北交所无行情个股已剔除；分类为申万一级 31 行业。</p>
         <p className="mt-1">宽度分 = 60% 上涨占比 + 25% 中位涨幅 + 15% 强弱分化，分 5 档：宽 ≥70 / 偏宽 55–70 / 中性 45–55 / 偏窄 30–45 / 极窄 &lt;30；强势为涨幅 ≥+3%、弱势为跌幅 ≤−3%。</p>
         <p className="mt-1">行业宽度与 ETF 板块宽度都是当日截面，缓存 {mk?.breadth?.universe?.cache_ttl_min ?? 15} 分钟；5 日变化靠每日快照累积，刚上线时显示「样本累积中」。</p>
+        <p className="mt-1">行业情绪度：45% 涨跌停净家数（涨停减跌停占行业家数）+ 35% 强弱差（≥+3% 占比减 ≤−3% 占比）+ 20% 龙头带动（均值涨幅减中位涨幅），0–100；它衡量今天这个行业「有多亢奋」，不预测明天。</p>
+        <p className="mt-1">行业拥挤度：行业成交额占全市场比重，相对自身近 {mk?.breadth?.universe?.crowding_hist_days ?? 0} 个交易日的 z 分位（每 σ 15 分，至少 {mk?.breadth?.universe?.crowding_min_hist ?? 8} 天历史）；历史不足时退化成 31 个行业的横向分位并明确标注。拥挤只说明「钱是不是都挤在这里」，不代表要跌 —— 极端拥挤之后既可能继续涨也可能踩踏，需配合趋势与宽度一起看。</p>
         {data ? (
           <>
             <p className="mt-1">资金流口径：净申赎 =（当日总份额 − 上一交易日总份额）× 当日净值，与集思录/东财「ETF 资金流」一致；上涨日为红、净流出为绿。</p>

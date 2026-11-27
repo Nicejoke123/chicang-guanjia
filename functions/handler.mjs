@@ -14,7 +14,8 @@ import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeE
 import { evaluateCode, backtestAll, STRATEGIES } from "./signals.mjs";
 import { marketRegime, sectorTrend, trendOf, gateAdvices, INDEX_UNIVERSE, SECTOR_UNIVERSE, GATE_CONFIG } from "./regime.mjs";
 import {
-  INDUSTRY_UNIVERSE, BREADTH_CONFIG, industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
+  INDUSTRY_UNIVERSE, BREADTH_CONFIG, SENTIMENT_CONFIG, CROWDING_CONFIG,
+  industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
 import {
   buildForecast, buildTPoints, classifyCode, supportResistance, INDEX_PRESETS, SECTOR_PROXIES,
@@ -1430,7 +1431,10 @@ async function breadthSnapshot(supabase) {
     allRows.push(...rows);
   }
   const market = marketBreadth(industries, allRows);
-  const { industries: enriched, market: enrichedMarket, hist } = withHistory(industries, market, cached?.hist, today);
+  const {
+    industries: enriched, market: enrichedMarket, hist,
+    crowding_basis: crowdingBasis, crowding_hist_days: crowdingHistDays,
+  } = withHistory(industries, market, cached?.hist, today);
   const okCount = enriched.filter((x) => x.ok).length;
   const payload = {
     ok: true,
@@ -1449,6 +1453,10 @@ async function breadthSnapshot(supabase) {
       strong_above: BREADTH_CONFIG.strongAbove,
       weak_below: BREADTH_CONFIG.weakBelow,
       cache_ttl_min: Math.round(BREADTH_CONFIG.cacheTtlMs / 60000),
+      sentiment_weights: SENTIMENT_CONFIG.weights,
+      crowding_min_hist: CROWDING_CONFIG.minHist,
+      crowding_basis: crowdingBasis ?? "none",
+      crowding_hist_days: crowdingHistDays ?? 0,
     },
     hist,
   };

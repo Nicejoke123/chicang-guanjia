@@ -187,8 +187,11 @@ ok(dash.ok && Array.isArray(dash.positions), "dashboard still healthy after M6 c
   const ln = (fi.body.periods ?? []).find((p) => p.key === "LN");
   ok(!ln || (ln.avg == null && ln.hs300 == null && ln.rank == null), "成立来 blank cells stay null", JSON.stringify(ln));
   const p1n = (fi.body.periods ?? []).find((p) => p.key === "1N");
-  ok(p1n && typeof p1n.mine === "number" && typeof p1n.avg === "number" && p1n.total > p1n.rank,
-    "period 1N has mine/avg/rank<total", JSON.stringify(p1n));
+  // 名次落在 1..total 就是合法结果（垫底时 rank === total，不能写成 rank < total，
+  // 那等于要求用户永远不垫底 —— 用户真实收益是活的，这种断言会随行情随机变红）。
+  ok(p1n && typeof p1n.mine === "number" && typeof p1n.avg === "number"
+    && Number.isInteger(p1n.rank) && p1n.rank >= 1 && p1n.rank <= p1n.total,
+    "period 1N 名次落在 1..total", JSON.stringify(p1n));
   ok((fi.body.rows ?? []).some((r) => r.market === "美"), "fundinfo bundles top holdings (US)");
   ok(/^\d{4}-\d{2}-\d{2}$/.test(String(fi.body.disclosure_date)), "fundinfo disclosure_date");
   const bad = await get("fundinfo", { code: "sh600519" });

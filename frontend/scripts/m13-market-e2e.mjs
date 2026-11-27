@@ -112,8 +112,14 @@ const gatedOn = m.regime.gated;
 const buyRules = new Set(["F1", "E1", "G1"]);
 const buyAdvs = advices.filter((a) => buyRules.has(a.rule_id) && (a.action === "buy" || a.action === "watch"));
 if (gatedOn) {
+  // 当天是否有补仓类信号取决于行情：没有补仓建议时「有没有被降级」无从谈起，
+  // 所以断言写成「凡是补仓建议都必须被降级」，而不是要求当天一定有补仓建议（那是数据依赖，会随机红）。
   const gated = advices.filter((a) => a.detail?.gated);
-  ok(gated.length > 0, "闸门开启：确有补仓建议被降级", JSON.stringify(advices.map((a) => [a.rule_id, a.action])));
+  ok(buyAdvs.every((a) => a.detail?.gated && a.action === "watch"),
+    "闸门开启：补仓类建议全部被降级为 watch（无补仓信号时本条自然成立）",
+    JSON.stringify(advices.map((a) => [a.rule_id, a.action, !!a.detail?.gated])));
+  ok(advices.filter((a) => a.action === "buy").length === 0, "闸门开启：没有任何 buy 漏出闸门",
+    JSON.stringify(advices.filter((a) => a.action === "buy").map((a) => a.rule_id)));
   ok(gated.every((a) => a.action === "watch" && a.severity === "info"), "降级后 action=watch / severity=info",
     JSON.stringify(gated.map((a) => [a.rule_id, a.action, a.severity])));
   ok(gated.every((a) => a.reason.includes("已限流")), "降级文案写明限流", gated.map((a) => a.reason.slice(-40)).join(" | "));

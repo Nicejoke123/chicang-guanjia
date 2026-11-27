@@ -11,6 +11,13 @@
 // 4) 涨停/跌停家数（按板块涨跌幅限制近似：主板 10%、创业板/科创板 20%、北交所 30%，ST 主板 5%）；
 // 5) 宽度分 score = 60% 涨跌家数 + 25% 中位涨幅 + 15% 强弱分化，统一映射到 0-100。
 //
+// 情绪度（M16）与拥挤度（M16）是在同一份成分股快照上再算两个侧重不同的维度：
+// - 情绪度 = 当日「极值与龙头」：涨停/跌停净家数 + 强势弱势差 + (均值−中位) 的龙头带动，
+//   回答「这个行业今天有多亢奋/多恐慌」。跟宽度分不同：宽度分看参与面，情绪度看极端值与集中度。
+// - 拥挤度 = 资金在里面挤不挤：行业成交额占全市场的比重，跟**它自己的历史**比 z 分位；
+//   历史不足 8 个交易日时退化成「31 个行业之间的横向分位」，并在 basis 里标出来，
+//   界面上写清是横向还是自身历史，绝不把两个口径混成一个数。
+//
 // 宽度分与趋势分是两套东西，不要混：
 // - 趋势分（regime.trendOf）：价格在均线结构里的位置，中期方向；
 // - 宽度分（这里）：今天有多少股票在涨，短期参与度。
@@ -89,11 +96,42 @@ export const BREADTH_CONFIG = {
     { min: 30, zone: "lean_narrow", label: "偏窄" },
     { min: -1, zone: "narrow", label: "极窄" },
   ],
-  historyKeep: 12, // 宽度历史保留 12 个交易日
+  historyKeep: 30, // 宽度历史保留 30 个交易日（拥挤度要自身历史做分位，5 日均宽只用其中 5 天）
   avgWindow: 5, // 5 日均宽（不含当日）作为对照基线
   cacheTtlMs: 15 * 60 * 1000, // 宽度快照 15 分钟（成分股抓取比 K 线重）
   maxPagesPerNode: 8, // 单个行业最多翻 8 页（800 只，机械设备 570 只已够）
 };
+
+// 情绪度：看极值（涨跌停）与龙头带动，与宽度分（参与面）互补
+export const SENTIMENT_CONFIG = {
+  weights: { limit: 0.45, strong: 0.35, lead: 0.2 },
+  limitSpan: 6, // （涨停−跌停）家数占行业家数 ±6% 视为完整区间
+  spreadSpan: 20, // （强势% − 弱势%）±20 视为完整区间
+  leadSpan: 2, // （均值涨幅 − 中位涨幅）±2% 视为完整区间：正=龙头带，负=被少数拖累
+  zones: [
+    { min: 70, zone: "hot", label: "亢奋" },
+    { min: 58, zone: "warm", label: "偏暖" },
+    { min: 45, zone: "neutral", label: "中性" },
+    { min: 30, zone: "cool", label: "偏冷" },
+    { min: -1, zone: "cold", label: "冰冷" },
+  ],
+};
+
+// 拥挤度：行业成交额占全市场比重，相对自身历史的位置
+export const CROWDING_CONFIG = {
+  minHist: 8, // 自身历史不足 8 个交易日 → 退化成行业间横向分位（basis="rank"）
+  minSd: 0.05, // 占比标准差小于 0.05 个百分点说明这段历史没有离散度，z 分位不可用，同样退化成横向
+  zToScore: 15, // 每 1 个标准差 15 分：+2σ ≈ 80 分（很挤），−2σ ≈ 20 分（很冷清）
+  zones: [
+    { min: 80, zone: "extreme", label: "极度拥挤" },
+    { min: 65, zone: "crowded", label: "拥挤" },
+    { min: 45, zone: "normal", label: "正常" },
+    { min: 30, zone: "light", label: "冷清" },
+    { min: -1, zone: "empty", label: "极度冷清" },
+  ],
+};
+
+const r3 = (v) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 1000) / 1000);
 
 const r1 = (v) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 10) / 10);
 const r2 = (v) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 100) / 100);
@@ -174,6 +212,62 @@ export function countLimits(rows) {
   return { limitUp, limitDown };
 }
 
+// 情绪度 0-100：45% 涨跌停净家数 + 35% 强弱差 + 20% 龙头带动
+// 三项输入缺任一就返回 null（缺了用 0 兜底会凑出「中性」的分项，比没有更误导）
+export function sentimentOf(item) {
+  // ok 是可选的：全市场汇总与多行业合并结果没有这个字段，只有 ok===false 才算取数失败
+  if (!item || item.ok === false || !item.count) return null;
+  if (item.strongPct == null || item.weakPct == null) return null;
+  const { weights, limitSpan, spreadSpan, leadSpan } = SENTIMENT_CONFIG;
+  const up = Number(item.limitUp) || 0;
+  const down = Number(item.limitDown) || 0;
+  const leadPct = r2((Number(item.avgChg) || 0) - (Number(item.medChg) || 0));
+  const limit = clamp((((up - down) / item.count) * 100 + limitSpan) / (limitSpan * 2), 0, 1);
+  const spread = clamp((((item.strongPct ?? 0) - (item.weakPct ?? 0)) + spreadSpan) / (spreadSpan * 2), 0, 1);
+  // 均值−中位：>0 说明大市值龙头领涨，<0 说明少数股票拖累（-3% 的票拉低均值，中位还稳）
+  const lead = clamp((leadPct + leadSpan) / (leadSpan * 2), 0, 1);
+  const score = r1(100 * (weights.limit * limit + weights.strong * spread + weights.lead * lead));
+  const z = SENTIMENT_CONFIG.zones.find((x) => score >= x.min) ?? SENTIMENT_CONFIG.zones[SENTIMENT_CONFIG.zones.length - 1];
+  return {
+    score,
+    zone: z.zone,
+    label: z.label,
+    limitUp: up,
+    limitDown: down,
+    strongPct: item.strongPct,
+    weakPct: item.weakPct,
+    leadPct,
+  };
+}
+
+// 拥挤度：有自身历史（>= minHist 天）用 z 分位；否则用行业间横向分位（basis="rank"）
+// sharePct = 该行业成交额占全市场的百分比；rankPct = 横向分位（0-100，越大越挤）
+export function crowdingOf(sharePct, pastShares, rankPct = null) {
+  if (sharePct == null || !Number.isFinite(sharePct)) return null;
+  const hist = (pastShares ?? []).filter((v) => Number.isFinite(v));
+  let score = null;
+  let basis = "rank";
+  let z = null;
+  let mean = null;
+  if (hist.length >= CROWDING_CONFIG.minHist) {
+    mean = hist.reduce((a, b) => a + b, 0) / hist.length;
+    const sd = Math.sqrt(hist.reduce((a, b) => a + (b - mean) ** 2, 0) / hist.length);
+    // 历史占比几乎不动（sd≈0）时 z 分位会被放大成离谱的极值，宁可退回横向口径也不编一个数
+    if (sd >= CROWDING_CONFIG.minSd) {
+      z = r2((sharePct - mean) / sd);
+      score = r1(clamp(50 + z * CROWDING_CONFIG.zToScore, 0, 100));
+      basis = "hist";
+    }
+  }
+  if (score == null && rankPct != null && Number.isFinite(rankPct)) {
+    score = r1(clamp(rankPct, 0, 100));
+  }
+  // 一个分都算不出来时口径标记为 none，别把「没用过的 rank」当成用过的口径带出去
+  if (score == null) return { score: null, zone: "unknown", label: "--", basis: "none", sharePct, z, mean, days: hist.length };
+  const zone = CROWDING_CONFIG.zones.find((x) => score >= x.min) ?? CROWDING_CONFIG.zones[CROWDING_CONFIG.zones.length - 1];
+  return { score, zone: zone.zone, label: zone.label, basis, sharePct, z, mean: mean == null ? null : r3(mean), days: hist.length };
+}
+
 // 单行业宽度：stats + 宽度分 + 档位 + 涨停家数 + 成交额
 export function industryBreadth(meta, rows) {
   const list = Array.isArray(rows) ? rows : [];
@@ -183,18 +277,19 @@ export function industryBreadth(meta, rows) {
   const score = scoreOf(stats);
   const { zone, label } = zoneOf(score);
   const amount = active.reduce((a, x) => a + (Number(x.amount) || 0), 0);
+  const lim = countLimits(active);
+  const base = { ok: stats.count > 0, ...stats, ...lim };
   return {
     code: meta.code,
     name: meta.name,
     node: meta.node,
-    ok: stats.count > 0,
-    ...stats,
-    ...countLimits(active),
+    ...base,
     amount: r2(amount / 1e8), // 成交额（亿元）
     noquote: list.length - active.length,
     score,
     zone,
     label,
+    sentiment: sentimentOf(base),
   };
 }
 
@@ -282,7 +377,10 @@ export function sectorBreadthMap(industries) {
     const picked = codes.map((c) => byCode.get(c)).filter(Boolean);
     const merged = mergeIndustries(picked);
     out[sectorKey] = merged
-      ? { score: merged.score, label: merged.label, zone: merged.zone, advRatio: merged.advRatio, medChg: merged.medChg, count: merged.count, adv: merged.adv, dec: merged.dec }
+      ? {
+        score: merged.score, label: merged.label, zone: merged.zone, advRatio: merged.advRatio, medChg: merged.medChg,
+        count: merged.count, adv: merged.adv, dec: merged.dec, sentiment: sentimentOf(merged),
+      }
       : null;
   }
   return out;
@@ -295,7 +393,20 @@ export function withHistory(industries, market, prevHist, today) {
   const prev = Array.isArray(prevHist) ? prevHist.filter((h) => h?.d && h.d !== today) : [];
   const ind = {};
   for (const x of industries ?? []) if (x?.ok && x.advRatio != null) ind[x.code] = x.advRatio;
-  const entry = { d: today, m: market?.advRatio ?? null, ind };
+
+  // 成交额占全市场比重（%）：拥挤度的原料。市场总额缺失就整段留空，不硬凑
+  const marketAmount = Number(market?.amount) > 0 ? Number(market.amount) : null;
+  const shr = {};
+  if (marketAmount) {
+    for (const x of industries ?? []) {
+      if (x?.ok && Number(x.amount) > 0) shr[x.code] = r3((Number(x.amount) / marketAmount) * 100);
+    }
+  }
+  // 横向分位：今天是拿不到自身历史时的兜底口径（越大越挤）
+  const shrSorted = Object.entries(shr).sort((a, b) => a[1] - b[1]);
+  const rankOf = new Map(shrSorted.map(([code], i) => [code, shrSorted.length > 1 ? (i / (shrSorted.length - 1)) * 100 : 50]));
+
+  const entry = { d: today, m: market?.advRatio ?? null, ind, shr };
   const hist = [...prev, entry].sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : 0)).slice(-keep);
 
   const avgOver = (pick, n) => {
@@ -309,9 +420,29 @@ export function withHistory(industries, market, prevHist, today) {
     if (base == null || item.advRatio == null) return { ...item, avg5: null, chg5: null, hist_days: hist.length };
     return { ...item, avg5: r1(base), chg5: r1(item.advRatio - base), hist_days: hist.length };
   };
+  // 行业：宽度 5 日对照 + 成交额占比 + 拥挤度（自身历史优先，不足用横向分位）
+  const industriesOut = (industries ?? []).map((x) => {
+    if (!x?.ok) return { ...x, avg5: null, chg5: null, hist_days: hist.length, sentiment: null, crowding: null, sharePct: null };
+    const sharePct = shr[x.code] ?? null;
+    const past = sharePct == null ? [] : hist.slice(0, -1).map((h) => (h.shr ? h.shr[x.code] : null)).filter((v) => Number.isFinite(v));
+    return {
+      ...enrich(x, true),
+      sentiment: x.sentiment ?? sentimentOf(x),
+      sharePct,
+      crowding: crowdingOf(sharePct, past, rankOf.get(x.code) ?? null),
+    };
+  });
+  // 口径说明必须反映**实际用到的口径**：历史够长但占比没有离散度时会整体退回横向，
+  // 这时不能因为天数够就对外宣称「按自身历史算」。
+  const histUsed = industriesOut.filter((x) => x?.crowding?.basis === "hist").length;
+  const basisCount = industriesOut.filter((x) => x?.crowding && x.crowding.basis !== "none").length;
+  const crowdingBasis = !basisCount ? "none" : histUsed * 2 >= basisCount ? "hist" : "rank";
   return {
-    industries: (industries ?? []).map((x) => (x?.ok ? enrich(x, true) : { ...x, avg5: null, chg5: null, hist_days: hist.length })),
-    market: market ? enrich(market, false) : market,
+    industries: industriesOut,
+    market: market ? { ...enrich(market, false), sentiment: sentimentOf(market) } : market,
+    crowding_basis: crowdingBasis,
+    crowding_hist_industries: histUsed,
+    crowding_hist_days: Math.max(0, hist.length - 1),
     hist,
   };
 }
