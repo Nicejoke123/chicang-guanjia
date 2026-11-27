@@ -1,6 +1,7 @@
 // 蜡烛图（M15 看盘）：纯 SVG 手绘，不引第三方图表库。
 // 结构：价格区（蜡烛 + MA + 支撑压力虚线 + 日内均价 + T 点 + 我的买卖点）+ 成交量区 + 右侧价格轴 + 底部时间轴 + 悬停十字光标。
 // 场外基金只有每日净值，没有开高低 → lineMode 画折线，不画蜡烛。
+// 缩放：按住滚轮上下拖（或 Ctrl/⌘+滚轮、或右上角 ＋/－）放大缩小；放大后按住左键左右拖翻历史。
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { WatchBar, WatchLevel } from "../src/types";
 
@@ -27,6 +28,8 @@ type Props = {
   markers?: ChartMarker[];
   /** 我的买入均价（虚线） */
   costLine?: number | null;
+  /** 换标的 / 换周期时清掉缩放（如 "sh600519|1"） */
+  resetKey?: string;
 };
 
 const MA_COLORS: Record<string, string> = {
@@ -45,6 +48,10 @@ const labelW = (text: string) => {
   return Math.ceil(w) + 6;
 };
 
+const MIN_VISIBLE = 12;             // 最多放大到只剩 12 根，再往里就没形状了
+const ZOOM_STEP = 1.18;             // 每一格滚轮的缩放倍率
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
 const fmtVol = (v: number | null | undefined) => {
   if (v == null || !Number.isFinite(v)) return "--";
   if (v >= 1e8) return `${(v / 1e8).toFixed(2)} 亿`;
@@ -54,11 +61,15 @@ const fmtVol = (v: number | null | undefined) => {
 
 export function CandleChart({
   bars, ma, supports = [], resistances = [], vwap, height = 320, decimals = 2,
-  lineMode = false, tpoints = null, markers = [], costLine = null,
+  lineMode = false, tpoints = null, markers = [], costLine = null, resetKey,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
+  // 缩放：可见根数（null = 全览）；panEnd = 视野右端离最后一根的根数，用来左右翻历史
+  const [zoomN, setZoomN] = useState<number | null>(null);
+  const [panEnd, setPanEnd] = useState(0);
+  const drag = useRef<{ mode: "mid" | "pan"; x: number; y: number; zoom0: number; pan0: number } | null>(null);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -72,12 +83,34 @@ export function CandleChart({
     return () => ro.disconnect();
   }, []);
 
+  // 换标的/换周期 → 回到全览
+  useEffect(() => {
+    setZoomN(null);
+    setPanEnd(0);
+  }, [resetKey]);
+
+  // 可见窗口（尾部对齐；放大后可以用 panEnd 往回翻）
+  const total = bars.length;
+  const viewN = total ? clamp(Math.round(zoomN ?? total), MIN_VISIBLE, total) : 0;
+  const end = total ? clamp(total - panEnd, viewN, total) : 0;
+  const start = Math.max(0, end - viewN);
+  const vb = useMemo(() => bars.slice(start, end), [bars, start, end]);
+  const vma = useMemo(() => {
+    const out: Record<string, (number | null)[]> = {};
+    for (const [k, arr] of Object.entries(ma ?? {})) out[k] = (arr ?? []).slice(start, end);
+    return out;
+  }, [ma, start, end]);
+  const vmarkers = useMemo(
+    () => markers.map((m) => ({ ...m, i: m.i - start })).filter((m) => m.i >= 0 && m.i < vb.length),
+    [markers, start, vb.length],
+  );
+
   const tpLow = tpoints?.low != null && Number.isFinite(tpoints.low) ? tpoints.low : null;
   const tpHigh = tpoints?.high != null && Number.isFinite(tpoints.high) ? tpoints.high : null;
   const cost = costLine != null && Number.isFinite(costLine) && costLine > 0 ? costLine : null;
 
   const geo = useMemo(() => {
-    const n = bars.length;
+    const n = vb.length;
     if (!n || width < 80) return null;
     const pad = { l: 4, r: 54, t: 8, b: 18 };
     const innerW = Math.max(10, width - pad.l - pad.r);
@@ -88,7 +121,7 @@ export function CandleChart({
     const step = innerW / n;
 
     // 纵轴按 K 线本身定；离得超过 ±3% 的支撑压力既不画也不参与定标（否则 K 线会被压成一条线）
-    const candlePool = bars.flatMap((b) => [b.high, b.low]).filter((p) => Number.isFinite(p));
+    const candlePool = vb.flatMap((b) => [b.high, b.low]).filter((p) => Number.isFinite(p));
     const rawMin = Math.min(...candlePool);
     const rawMax = Math.max(...candlePool);
     const limitLo = rawMin * 0.97;
@@ -105,7 +138,7 @@ export function CandleChart({
     const shownTpLow = wide(tpLow) ? tpLow : null;
     const shownTpHigh = wide(tpHigh) ? tpHigh : null;
     const shownCost = wide(cost) ? cost : null;
-    const markerPrices = markers.map((m) => m.price).filter((p) => wide(p));
+    const markerPrices = vmarkers.map((m) => m.price).filter((p) => wide(p));
     const pool = [...candlePool, ...shownSupports.map((l) => l.price), ...shownResistances.map((l) => l.price),
       ...(shownVwap ? [shownVwap] : []),
       ...(shownTpLow ? [shownTpLow] : []), ...(shownTpHigh ? [shownTpHigh] : []),
@@ -117,7 +150,7 @@ export function CandleChart({
     minP -= padP;
     maxP += padP;
 
-    const vols = bars.map((b) => b.volume ?? 0);
+    const vols = vb.map((b) => b.volume ?? 0);
     const maxVol = Math.max(1, ...vols);
 
     const x = (i: number) => pad.l + (i + 0.5) * step;
@@ -125,10 +158,10 @@ export function CandleChart({
     const yVol = (v: number) => volTop + volH - (v / maxVol) * Math.max(1, volH);
     const candleW = Math.max(1, Math.min(10, step * 0.62));
 
-    const maPaths = Object.entries(ma ?? {}).map(([n2, arr]) => {
+    const maPaths = Object.entries(vma).map(([n2, arr]) => {
       let d = "";
       let open = false;
-      for (let i = 0; i < Math.min(arr.length, bars.length); i++) {
+      for (let i = 0; i < Math.min(arr.length, n); i++) {
         const v = arr[i];
         if (v == null || !Number.isFinite(v)) { open = false; continue; }
         d += `${open ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
@@ -142,7 +175,7 @@ export function CandleChart({
     if (lineMode) {
       let open = false;
       for (let i = 0; i < n; i++) {
-        const v = bars[i].close;
+        const v = vb[i].close;
         if (v == null || !Number.isFinite(v)) { open = false; continue; }
         navPath += `${open ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
         open = true;
@@ -158,7 +191,7 @@ export function CandleChart({
     const dayOf = (t: string) => String(t ?? "").slice(0, 10);
     const days: number[] = []; // 每个交易日的首根下标
     for (let i = 0; i < n; i++) {
-      if (i === 0 || dayOf(bars[i].t) !== dayOf(bars[i - 1].t)) days.push(i);
+      if (i === 0 || dayOf(vb[i].t) !== dayOf(vb[i - 1].t)) days.push(i);
     }
     const multiDay = days.length > 1;
     let timeIdx: number[];
@@ -166,11 +199,11 @@ export function CandleChart({
     if (multiDay && days.length <= 6) {
       // 每个交易日一根标签（首日 + 各日开盘处），日期写在轴上最不容易误读
       timeIdx = days;
-      labels = days.map((i) => bars[i].t.slice(5, 10));
+      labels = days.map((i) => vb[i].t.slice(5, 10));
     } else {
       const labelCount = Math.min(6, n);
       timeIdx = Array.from({ length: labelCount }, (_, k) => Math.round((k * (n - 1)) / Math.max(1, labelCount - 1)));
-      labels = timeIdx.map((i) => (multiDay ? bars[i].t.slice(5, 10) : bars[i].t.slice(11, 16) || bars[i].t.slice(5)));
+      labels = timeIdx.map((i) => (multiDay ? vb[i].t.slice(5, 10) : vb[i].t.slice(11, 16) || vb[i].t.slice(5)));
     }
 
     // 标签防重叠：从上往下扫，与前一个已画标签不足 11px 的档位只留虚线不画字
@@ -201,9 +234,85 @@ export function CandleChart({
     return { n, pad, innerW, innerH, volH, priceH, volTop, step, x, y, yVol, candleW, minP, maxP,
       maPaths, navPath, ticks, timeIdx, labels, shownSupports, shownResistances, shownVwap,
       resLabels, supLabels, shownTpLow, shownTpHigh, shownCost, guardLow, guardHigh, guardCost };
-  }, [bars, ma, supports, resistances, vwap, width, height, lineMode, tpLow, tpHigh, cost, markers]);
+  }, [vb, vma, vmarkers, supports, resistances, vwap, width, height, lineMode, tpLow, tpHigh, cost]);
 
-  const active = geo && hover != null ? bars[Math.min(bars.length - 1, Math.max(0, hover))] : null;
+  // 缩放：锚定光标所在的 K 线（不传 clientX 就锚在右端）
+  const zoomBy = (factor: number, clientX?: number) => {
+    if (!total || !geo) return;
+    const next = clamp(Math.round(viewN * factor), MIN_VISIBLE, total);
+    if (next === viewN) return;
+    let anchorI = end - 1;
+    let frac = 1;
+    if (clientX != null) {
+      const rect = wrapRef.current?.getBoundingClientRect();
+      if (rect) {
+        frac = clamp((clientX - rect.left - geo.pad.l) / geo.innerW, 0, 1);
+        anchorI = start + frac * viewN;
+      }
+    }
+    const newStart = clamp(anchorI - frac * next, 0, Math.max(0, total - next));
+    setZoomN(next);
+    setPanEnd(Math.max(0, total - (newStart + next)));
+  };
+
+  const resetZoom = () => { setZoomN(null); setPanEnd(0); };
+
+  // 滚轮缩放：按住滚轮（中键按下）时的滚动、或 Ctrl/⌘ + 滚轮；普通滚轮照旧滚页面
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const zoomIntent = e.ctrlKey || e.metaKey || (e.buttons & 4) === 4;
+      if (!zoomIntent) return;
+      e.preventDefault();
+      zoomBy(e.deltaY > 0 ? ZOOM_STEP : 1 / ZOOM_STEP, e.clientX);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  });
+
+  // 中键按下别触发浏览器的自动滚动
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const stop = (e: MouseEvent) => { if (e.button === 1) e.preventDefault(); };
+    el.addEventListener("mousedown", stop);
+    el.addEventListener("auxclick", stop);
+    return () => {
+      el.removeEventListener("mousedown", stop);
+      el.removeEventListener("auxclick", stop);
+    };
+  });
+
+  const onDown = (e: React.MouseEvent) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      drag.current = { mode: "mid", x: e.clientX, y: e.clientY, zoom0: viewN, pan0: panEnd };
+      return;
+    }
+    if (e.button === 0 && viewN < total) {
+      drag.current = { mode: "pan", x: e.clientX, y: e.clientY, zoom0: viewN, pan0: panEnd };
+    }
+  };
+
+  const onMove = (e: React.MouseEvent) => {
+    const d = drag.current;
+    if (!d) return;
+    if (d.mode === "mid") {
+      // 按住滚轮上拖放大、下拖缩小
+      const next = clamp(Math.round(d.zoom0 * Math.exp((d.y - e.clientY) / 160)), MIN_VISIBLE, total);
+      setZoomN(next);
+      setPanEnd(clamp(d.pan0, 0, Math.max(0, total - next)));
+      return;
+    }
+    if ((e.buttons & 1) !== 1) { drag.current = null; return; }
+    const perBar = geo?.step ?? 6;
+    setPanEnd(clamp(d.pan0 + Math.round((e.clientX - d.x) / perBar), 0, Math.max(0, total - viewN)));
+  };
+
+  const onUp = () => { drag.current = null; };
+
+  const active = geo && hover != null ? vb[Math.min(vb.length - 1, Math.max(0, hover))] : null;
   const shownSupports = geo?.shownSupports ?? [];
   const shownResistances = geo?.shownResistances ?? [];
   const shownVwap = geo?.shownVwap ?? null;
@@ -231,9 +340,12 @@ export function CandleChart({
   };
 
   return (
-    <div ref={wrapRef} className="relative w-full select-none" style={{ height }}>
+    <div ref={wrapRef} className="relative w-full select-none" style={{ height }}
+      onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp}
+      onMouseLeave={() => { onUp(); setHover(null); }}>
       {geo && (
-        <svg width={width} height={height} role="img" aria-label={lineMode ? "净值走势图" : "K 线图"}>
+        <svg width={width} height={height} role="img" aria-label={lineMode ? "净值走势图" : "K 线图"}
+          className={viewN < total ? "cursor-grab active:cursor-grabbing" : undefined}>
           {/* 价格网格 */}
           {geo.ticks.map((t, i) => (
             <g key={`g${i}`}>
@@ -252,13 +364,13 @@ export function CandleChart({
             <>
               <path d={geo.navPath} fill="none" stroke="var(--primary)" strokeWidth={1.7}
                 strokeLinejoin="round" strokeLinecap="round" />
-              {bars.length > 0 && (
-                <circle cx={geo.x(bars.length - 1)} cy={geo.y(bars[bars.length - 1].close)} r={2.6}
+              {vb.length > 0 && (
+                <circle cx={geo.x(vb.length - 1)} cy={geo.y(vb[vb.length - 1].close)} r={2.6}
                   fill="var(--primary)" stroke="var(--card)" strokeWidth={1.2} />
               )}
             </>
           ) : (
-            bars.map((b, i) => {
+            vb.map((b, i) => {
               const up = b.close >= b.open;
               const color = up ? "var(--up)" : "var(--down)";
               const cx = geo.x(i);
@@ -276,7 +388,7 @@ export function CandleChart({
             })
           )}
           {/* 成交量柱（基金净值没有成交量，不画） */}
-          {!lineMode && bars.map((b, i) => {
+          {!lineMode && vb.map((b, i) => {
             const v = b.volume ?? 0;
             if (!v) return null;
             const up = b.close >= b.open;
@@ -351,9 +463,9 @@ export function CandleChart({
           {/* 我的买卖点：买 ▲ 绿、卖 ▼ 红，画在 K 线上/下沿之外，不压实体 */}
           {(() => {
             const drawnMarkY: number[] = [];
-            return markers.map((m, k) => {
-              const i = Math.max(0, Math.min(bars.length - 1, m.i));
-              const b = bars[i];
+            return vmarkers.map((m, k) => {
+              const i = Math.max(0, Math.min(vb.length - 1, m.i));
+              const b = vb[i];
               if (!b) return null;
               const isBuy = m.side === "buy";
               const color = isBuy ? "var(--down)" : "var(--up)";
@@ -393,11 +505,11 @@ export function CandleChart({
             );
           })}
           {/* 十字光标 */}
-          {hover != null && bars[hover] && (
+          {hover != null && vb[hover] && (
             <g pointerEvents="none">
               <line x1={geo.x(hover)} x2={geo.x(hover)} y1={geo.pad.t} y2={geo.volTop + geo.volH}
                 stroke="var(--foreground)" strokeWidth={0.7} strokeDasharray="3 3" opacity={0.45} />
-              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(bars[hover].close)} y2={geo.y(bars[hover].close)}
+              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(vb[hover].close)} y2={geo.y(vb[hover].close)}
                 stroke="var(--foreground)" strokeWidth={0.7} strokeDasharray="3 3" opacity={0.45} />
             </g>
           )}
@@ -406,10 +518,29 @@ export function CandleChart({
             onMouseMove={(e) => {
               const rect = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
               const px = e.clientX - rect.left - geo.pad.l;
-              setHover(Math.max(0, Math.min(bars.length - 1, Math.round(px / geo.step - 0.5))));
+              setHover(clamp(Math.round(px / geo.step - 0.5), 0, vb.length - 1));
             }}
             onMouseLeave={() => setHover(null)} />
         </svg>
+      )}
+      {/* 缩放控制：＋/－/全览，手机或不想用滚轮时也能缩放 */}
+      {total > MIN_VISIBLE && (
+        <div className="absolute right-[58px] top-1 z-10 flex items-center gap-0.5 rounded-md border border-border bg-card/90 px-1 py-0.5 text-[10px] text-muted-foreground shadow-sm backdrop-blur">
+          <button type="button" onClick={() => zoomBy(1 / 1.4)} className="px-1 leading-5 hover:text-foreground"
+            title="放大（也可按住滚轮上拖 / Ctrl+滚轮）" aria-label="放大">＋</button>
+          <span className="num min-w-10 text-center">{vb.length} 根</span>
+          <button type="button" onClick={() => zoomBy(1.4)} className="px-1 leading-5 hover:text-foreground"
+            title="缩小（也可按住滚轮下拖 / Ctrl+滚轮）" aria-label="缩小">－</button>
+          {viewN < total && (
+            <>
+              <span className="ml-0.5 select-none text-[9px] text-muted-foreground/70" title="放大后按住左键左右拖可以翻历史">⇠⇢</span>
+              <button type="button" onClick={resetZoom} className="rounded px-1 leading-5 text-primary hover:underline"
+                title="回到全览（也可按住滚轮向下拖）">
+                全览
+              </button>
+            </>
+          )}
+        </div>
       )}
       {/* 悬停读数 */}
       {active && (

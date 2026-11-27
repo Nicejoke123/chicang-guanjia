@@ -391,5 +391,40 @@ ok(rows9[0]?.position_code === "sh510300", "trades 带 position_code（图上的
   String(rows9[0]?.position_code));
 ok(rows9[0]?.side === "buy" && Number(rows9[0]?.price) > 0, "流水方向与价格齐备");
 
+
+// ============ 10) 1 分钟：够拼出一个完整交易日（前端只画当天） ============
+const m1x = await get("watch", { code: "sh000001", scale: "1" });
+ok((m1x.body.candles ?? []).length >= 200, "1 分钟返回 >= 200 根（够覆盖一个交易日 240 分钟）",
+  String((m1x.body.candles ?? []).length));
+ok(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(m1x.body.candles?.[0]?.t ?? ""), "1 分钟的 t 带日期+时刻",
+  String(m1x.body.candles?.[0]?.t));
+const m1lastX = String(m1x.body.candles?.[m1x.body.candles.length - 1]?.t ?? "").slice(0, 10);
+const m1ofDayX = (m1x.body.candles ?? []).filter((b) => String(b.t).slice(0, 10) === m1lastX);
+ok(m1ofDayX.length >= 1 && m1ofDayX.length <= 240, "最后一天的分时不超过 240 根", String(m1ofDayX.length));
+ok(m1ofDayX[m1ofDayX.length - 1].t === m1x.body.candles[m1x.body.candles.length - 1].t, "最后一天的分时在末尾（尾部切片对齐）");
+
+// ============ 11) 自选（看盘 ☆ 写入的就是 settings.watchlist） ============
+const u11 = await post("create_user", { name: `自选${Date.now()}` });
+const uid11 = u11.body.user.id;
+await post("set_settings", {
+  user_id: uid11,
+  data: { watchlist: [{ code: "sh600519", name: "贵州茅台" }, { code: "510300", name: "无前缀" }, { code: "f110022", name: "场外基金" }] },
+});
+const st11 = await get("settings", { user_id: uid11 });
+const wl11 = st11.body.settings?.watchlist ?? [];
+ok(wl11.length === 1 && wl11[0].code === "sh600519", "自选只收 sh/sz/bj 前缀的场内代码（基金/无前缀被丢）", JSON.stringify(wl11));
+
+const many11 = Array.from({ length: 25 }, (_, i) => ({ code: `sh6000${String(i).padStart(2, "0")}`, name: `t${i}` }));
+await post("set_settings", { user_id: uid11, data: { watchlist: many11 } });
+const st11b = await get("settings", { user_id: uid11 });
+ok((st11b.body.settings?.watchlist ?? []).length === 20, "自选最多 20 只（超出截断）",
+  String((st11b.body.settings?.watchlist ?? []).length));
+
+// 前端是「读整份 settings → 改 watchlist → 整份写回」，这里验证这个策略不会丢别的字段
+await post("set_settings", { user_id: uid11, data: { targetGoldPct: 12, watchlist: [{ code: "sh510300", name: "300ETF" }] } });
+const st11c = await get("settings", { user_id: uid11 });
+ok(st11c.body.settings?.targetGoldPct === 12 && st11c.body.settings?.watchlist?.[0]?.code === "sh510300",
+  "整份写回时 watchlist 与其它设置共存", JSON.stringify(st11c.body.settings));
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

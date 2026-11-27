@@ -7,13 +7,15 @@
 // - 只是建议，不自动下单，不构成投资建议。
 // - 图上会标三样东西：支撑/压力（细虚线）、日内 T 点（粗虚线 + 右列价签）、我自己的买卖点
 //   （买 ▲ / 卖 ▼，来自 trades；有买入记录的还会画一条买入均价虚线）。
+// - 1 分钟级别只看当天（日内就该只画今天）；K 线可缩放：按住滚轮上/下拖、Ctrl+滚轮、或右上角 ＋/－。
+// - 搜索结果右侧的 ☆ 可以把 ETF / 股票加进「自选」（= 信号页买卖点监测范围），看盘顶部也会显示自选 chip。
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { apiGet } from "../api";
+import { apiGet, apiPost } from "../api";
 import { CandleChart, type ChartMarker } from "@/components/CandleChart";
 import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
-import type { WatchData, WatchHorizon, WatchSearchResult, WatchTPoint, WatchTPoints } from "../types";
+import type { WatchData, WatchHorizon, WatchSearchResult, WatchTPoint, WatchTPoints, WatchlistEntry } from "../types";
 
 const SCALES = [
   { value: 1, label: "1 分" },
@@ -262,7 +264,9 @@ type TradeRow = {
   source?: string | null;
 };
 
-export default function Watch({ initialCode, userId }: { initialCode?: string; userId?: string }) {
+export default function Watch({ initialCode, userId, notify }: {
+  initialCode?: string; userId?: string; notify?: (m: string, k?: "ok" | "err") => void;
+}) {
   const [code, setCode] = useState<string>(() => {
     if (initialCode) return initialCode;
     try { return localStorage.getItem(CODE_KEY) || "sh000001"; } catch { return "sh000001"; }
@@ -279,6 +283,8 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
   const [searchOpen, setSearchOpen] = useState(false);
   const [sectorOpen, setSectorOpen] = useState(false);
   const [trades, setTrades] = useState<TradeRow[]>([]);
+  const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
+  const [settingsRaw, setSettingsRaw] = useState<Record<string, unknown> | null>(null);
   const reqId = useRef(0);
 
   const load = useCallback(async (silent = false) => {
@@ -301,6 +307,49 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  // 自选（= 设置 → 自选股，也是信号页买卖点监测范围）：取不到就当空，不打扰
+  useEffect(() => {
+    if (!userId) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const r = (await apiGet("settings", { user_id: userId })) as unknown as { settings?: Record<string, unknown> };
+        if (!alive) return;
+        const st = r?.settings ?? {};
+        setSettingsRaw(st);
+        setWatchlist(Array.isArray(st.watchlist) ? (st.watchlist as WatchlistEntry[]) : []);
+      } catch {
+        if (alive) setWatchlist([]);
+      }
+    })();
+    return () => { alive = false; };
+  }, [userId]);
+
+  const inWatch = useCallback((c: string) => watchlist.some((w) => w.code === c), [watchlist]);
+
+  // 加/取消自选：乐观更新，失败回滚（后端 set_settings 是整份覆盖，所以带上原 settings 一起提交）
+  const toggleWatch = useCallback(async (c: string, name?: string | null) => {
+    if (!userId) return;
+    const has = watchlist.some((w) => w.code === c);
+    if (!has && watchlist.length >= 20) {
+      notify?.("自选最多 20 只，先在下面 × 掉一个再加", "err");
+      return;
+    }
+    const next: WatchlistEntry[] = has
+      ? watchlist.filter((w) => w.code !== c)
+      : [...watchlist, { code: c, name: String(name ?? c).trim().slice(0, 24) || c }];
+    const prev = watchlist;
+    setWatchlist(next);
+    try {
+      await apiPost("set_settings", { user_id: userId, data: { ...(settingsRaw ?? {}), watchlist: next } });
+      setSettingsRaw((v) => ({ ...(v ?? {}), watchlist: next }));
+      notify?.(has ? `已从自选移除 ${c}` : `已加入自选 ${name ?? c}`, "ok");
+    } catch (e) {
+      setWatchlist(prev);
+      notify?.(e instanceof Error ? e.message : "自选保存失败", "err");
+    }
+  }, [userId, watchlist, settingsRaw, notify]);
 
   // 我的买卖记录：只用来在图上打点，取不到就当没登录/没交易，不报错
   useEffect(() => {
@@ -375,10 +424,16 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
   const decimals = decimalsFor(price);
   const overall = data?.forecast?.overall;
   const levels = data?.forecast?.levels;
-  const kd = useMemo(
-    () => (data?.candles ?? []).slice(-(DISPLAY_COUNT[scale] ?? 120)),
-    [data, scale],
-  );
+  // 1 分钟级别只画当天：日内走势就该是一个交易日的一段，跨日拼在一起反而误导
+  const kd = useMemo(() => {
+    const all = data?.candles ?? [];
+    if (scale === 1 && all.length) {
+      const lastDay = String(all[all.length - 1]?.t ?? "").slice(0, 10);
+      const today = all.filter((b) => String(b.t).slice(0, 10) === lastDay);
+      if (today.length >= 2) return today;
+    }
+    return all.slice(-(DISPLAY_COUNT[scale] ?? 120));
+  }, [data, scale]);
   const maShown = useMemo(() => {
     const src = data?.ma ?? {};
     const out: Record<string, (number | null)[]> = {};
@@ -460,15 +515,30 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
             {searchOpen && results.length > 0 && (
               <div className="anim-fade absolute left-0 right-0 top-full z-40 mt-1 max-h-72 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-xl">
                 {results.map((r) => (
-                  <button key={r.code} type="button" onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => pick(r.code)}
-                    className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors hover:bg-secondary/70">
-                    <span className="truncate">
-                      {r.name}
-                      <span className="ml-1.5 text-[10px] text-muted-foreground">{r.note ?? r.kind}</span>
-                    </span>
-                    <span className="num shrink-0 text-[11px] text-muted-foreground">{r.code}</span>
-                  </button>
+                  <div key={r.code} className="flex w-full items-center gap-1 rounded-md pr-1 transition-colors hover:bg-secondary/70">
+                    <button type="button" onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => pick(r.code)}
+                      className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm">
+                      <span className="truncate">
+                        {r.name}
+                        <span className="ml-1.5 text-[10px] text-muted-foreground">{r.note ?? r.kind}</span>
+                      </span>
+                      <span className="num shrink-0 text-[11px] text-muted-foreground">{r.code}</span>
+                    </button>
+                    {/^(sh|sz|bj)\d{6}$/.test(r.code) ? (
+                      <button type="button" onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void toggleWatch(r.code, r.name)}
+                        title={inWatch(r.code) ? "已在自选，点击移除" : "加入自选（信号页买卖点也会监测）"}
+                        className={`shrink-0 rounded px-1.5 py-1 text-sm leading-none transition-colors ${
+                          inWatch(r.code) ? "text-primary" : "text-muted-foreground hover:text-foreground"
+                        }`}>
+                        {inWatch(r.code) ? "★" : "☆"}
+                      </button>
+                    ) : (
+                      <span className="shrink-0 px-1.5 py-1 text-[9px] leading-none text-muted-foreground/50"
+                        title="场外基金暂不支持自选（买卖点监测只覆盖场内 ETF / 股票）">—</span>
+                    )}
+                  </div>
                 ))}
               </div>
             )}
@@ -510,6 +580,34 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
             <span className="self-center text-[10px] text-muted-foreground">板块用对应行业 ETF 代理</span>
           </div>
         )}
+
+        {/* 我的自选：搜索结果里点 ☆ 加进来，点 chip 直接看盘 */}
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
+          <span className="text-[10px] text-muted-foreground">我的自选</span>
+          {watchlist.length === 0 ? (
+            <span className="text-[10px] text-muted-foreground/75">
+              还没有 —— 搜索后点结果右侧的 ☆ 就能把 ETF / 股票加进来（最多 20 只，也是「信号」页买卖点监测范围）
+            </span>
+          ) : (
+            <>
+              {watchlist.map((w) => (
+                <span key={w.code}
+                  className={`inline-flex items-center rounded-full border ${
+                    code === w.code ? "border-primary/50 bg-primary/10 text-primary" : "border-border text-muted-foreground"
+                  }`}>
+                  <button type="button" onClick={() => pick(w.code)}
+                    className="py-1 pl-2.5 text-xs hover:text-foreground" title={w.code}>
+                    {w.name && w.name !== w.code ? w.name : w.code}
+                  </button>
+                  <button type="button" onClick={() => void toggleWatch(w.code, w.name)}
+                    className="py-1 pl-0.5 pr-1.5 text-[10px] leading-none text-muted-foreground/60 hover:text-destructive"
+                    title="从自选移除">×</button>
+                </span>
+              ))}
+              <span className="text-[10px] text-muted-foreground/60">{watchlist.length}/20</span>
+            </>
+          )}
+        </div>
       </div>
 
       {/* 行情头 + K 线 */}
@@ -519,6 +617,15 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
             <div className="flex items-center gap-2">
               <h2 className="truncate text-sm font-medium">{nameOf}</h2>
               <span className="num rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">{code}</span>
+              {/^(sh|sz|bj)\d{6}$/.test(code) && (
+                <button type="button" onClick={() => void toggleWatch(code, nameOf)}
+                  title={inWatch(code) ? "已在自选，点击移除" : "加入自选（信号页买卖点也会监测）"}
+                  className={`rounded px-1 py-0.5 text-[10px] transition-colors ${
+                    inWatch(code) ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground"
+                  }`}>
+                  {inWatch(code) ? "★ 自选" : "☆ 自选"}
+                </button>
+              )}
               {data?.market && (
                 <span className={`rounded px-1.5 py-0.5 text-[10px] ${
                   data.market.open ? "bg-emerald-500/15 text-success" : "bg-secondary text-muted-foreground"
@@ -600,7 +707,7 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
               resistances={levels?.resistances ?? []} vwap={data?.forecast?.vwap ?? null}
               height={340} decimals={decimals} lineMode={isFund}
               tpoints={tp ? { low: tp.low.price, high: tp.high.price } : null}
-              markers={markers} costLine={costLine} />
+              markers={markers} costLine={costLine} resetKey={`${code}|${scale}`} />
           )}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
@@ -632,7 +739,7 @@ export default function Watch({ initialCode, userId }: { initialCode?: string; u
             <span className="flex items-center gap-1">成本线 {fmtNum(costLine, decimals)}</span>
           )}
           {isFund && <span>净值日线 · 场外基金没有分钟行情</span>}
-          <span>{kd.length} 根 · 源 {data?.sources?.candle ?? "--"}{data?.sources?.m1 ? ` / ${data.sources.m1}` : ""}</span>
+          <span>共 {kd.length} 根 · 源 {data?.sources?.candle ?? "--"}{data?.sources?.m1 ? ` / ${data.sources.m1}` : ""}</span>
         </div>
         {myTrades.length > 0 && markers.length === 0 && (
           <p className="mt-1 text-[10px] text-muted-foreground">
