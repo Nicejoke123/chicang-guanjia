@@ -370,7 +370,7 @@ export default function App() {
         ) : tab === "market" ? (
           <Market />
         ) : tab === "watch" ? (
-          <Watch userId={user.id} notify={notify} />
+          <Watch userId={user.id} notify={notify} positions={annotatedPositions} onChanged={onChanged} />
         ) : tab === "signals" ? (
           <Signals userId={user.id} notify={notify} onChanged={onChanged}
             onGotoPositions={() => { setTab("positions"); setAddSignal((n) => n + 1); }} />
