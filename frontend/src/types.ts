@@ -587,6 +587,23 @@ export type WatchLevel = {
   tags?: string[];
 };
 
+export type WatchSwingPoint = {
+  i: number;
+  t: string;
+  price: number;
+  kind: "high" | "low";
+  confirmed: boolean;
+};
+
+export type WatchSwingLine = {
+  ok: boolean;
+  reason?: string;
+  scale: number;
+  points: WatchSwingPoint[];
+  thresholdPct: number | null;
+  note: string;
+};
+
 export type WatchVote = {
   key: string;
   label: string;
@@ -672,6 +689,7 @@ export type WatchData = {
   quote: WatchQuote | null;
   candles: WatchBar[];
   ma: Record<string, (number | null)[]>;
+  swing?: WatchSwingLine | null;
   tpoints?: WatchTPoints | null;
   forecast: {
     ok: boolean;

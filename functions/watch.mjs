@@ -126,6 +126,73 @@ export function swingPoints(bars, w = 2) {
   return { highs, lows };
 }
 
+// ---------- 波段线（已确认的高低拐点） ----------
+// 与支撑压力的分形点不同：这里不把每个局部极值都画出来，而是等价格反向走够
+// max(1.15×ATR, 周期最小百分比) 才确认拐点，滤掉分钟图上的微小抖动。
+export const SWING_CONFIG = {
+  minBars: 20,
+  atrK: 1.15,
+  minPct: { 1: 0.002, 5: 0.003, 15: 0.0045, 30: 0.0045, 60: 0.006, 240: 0.02 },
+};
+
+export function buildSwingLine({ bars = [], scale = 5, startIndex = 0 } = {}) {
+  const offset = Number.isInteger(startIndex) && startIndex >= 0 ? startIndex : 0;
+  const clean = bars.map((b, i) => ({ b, i })).filter(({ b }) =>
+    b && Number.isFinite(b.high) && Number.isFinite(b.low) && Number.isFinite(b.close)
+    && b.high > 0 && b.low > 0 && b.close > 0);
+  const fail = (reason) => ({
+    ok: false, scale, points: [], thresholdPct: null,
+    note: "波段线按历史极值确认，会随新 K 线回改未确认段；不构成投资建议。", reason,
+  });
+  if (clean.length < SWING_CONFIG.minBars) return fail("样本不足（至少需要 20 根 K 线）");
+  const atr = atrSeries(clean.map(({ b }) => b), 14);
+  if (!atr.every(Number.isFinite) || !(atr[atr.length - 1] > 0)) return fail("波动幅度不可用，暂不画波段线");
+
+  const pct = SWING_CONFIG.minPct[scale] ?? SWING_CONFIG.minPct[5];
+  const point = (i, price, kind, confirmed) => ({
+    i: offset + i, t: String(clean[i].b.t ?? ""), price: Number(price.toFixed(4)), kind, confirmed,
+  });
+  // 第一根的真实方向未知，用第二根收盘相对第一根的方向作为初始跟踪方向；
+  // 不把窗口左边界硬说成一个已确认低点/高点。
+  let dir = clean[1].b.close >= clean[0].b.close ? 1 : -1;
+  let extreme = { i: 0, price: dir > 0 ? clean[0].b.high : clean[0].b.low };
+  const confirmed = [];
+  let thresholdPct = null;
+
+  for (let i = 1; i < clean.length; i++) {
+    const b = clean[i].b;
+    const threshold = Math.max(atr[i] * SWING_CONFIG.atrK, b.close * pct);
+    thresholdPct = threshold / b.close * 100;
+    // 先判断反向是否成立，再更新同方向极值：避免同一根长上下影线同时确认两个拐点。
+    if (dir > 0 && extreme.price - b.low >= threshold) {
+      confirmed.push(point(extreme.i, extreme.price, "high", true));
+      dir = -1;
+      extreme = { i, price: b.low };
+    } else if (dir < 0 && b.high - extreme.price >= threshold) {
+      confirmed.push(point(extreme.i, extreme.price, "low", true));
+      dir = 1;
+      extreme = { i, price: b.high };
+    } else if (dir > 0 && b.high > extreme.price) {
+      extreme = { i, price: b.high };
+    } else if (dir < 0 && b.low < extreme.price) {
+      extreme = { i, price: b.low };
+    }
+  }
+
+  const points = confirmed.slice();
+  const tail = point(extreme.i, extreme.price, dir > 0 ? "high" : "low", false);
+  const tailI = offset + extreme.i;
+  if (!points.length || points[points.length - 1].i !== tailI) points.push(tail);
+  if (points.length < 2) return { ...fail("还没有确认出波段拐点"), thresholdPct: round(thresholdPct, 2) };
+  return {
+    ok: true,
+    scale,
+    points,
+    thresholdPct: round(thresholdPct, 2),
+    note: "波段线按历史极值确认，会随新 K 线回改未确认段；不构成投资建议。",
+  };
+}
+
 // 把候选价位按邻近度合并（0.35% 内算同一档），保留被触及次数
 function cluster(list, tol = 0.0035) {
   const sorted = [...list].sort((a, b) => a.price - b.price);

@@ -7,6 +7,7 @@
 // - 只是建议，不自动下单，不构成投资建议。
 // - 图上会标三样东西：支撑/压力（细虚线）、日内 T 点（粗虚线 + 右列价签）、我自己的买卖点
 //   （买 ▲ / 卖 ▼，来自 trades；有买入记录的还会画一条买入均价虚线）。
+// - 紫色波段线连接当前周期已确认的高低拐点；最新一段是虚线，表示还可能被后续价格改写。
 // - 1 分钟级别只看当天（日内就该只画今天）；K 线可缩放：按住滚轮上/下拖、Ctrl+滚轮、或右上角 ＋/－。
 // - 搜索结果右侧的 ☆ 可以把 ETF / 股票加进「自选」（= 信号页买卖点监测范围），看盘顶部也会显示自选 chip。
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -663,6 +664,21 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
     return out;
   }, [data, kd.length]);
 
+  // 接口的拐点下标对齐完整 candles；页面截尾/1 分钟只留当天后，要按时间映射到当前 kd。
+  // 同时保留 kd 前最后一个拐点（负下标），让第一段波段从图左边界外接进来。
+  const swingShown = useMemo(() => {
+    const points = data?.swing?.points ?? [];
+    if (!points.length || !kd.length) return [];
+    const idxByTime = new Map(kd.map((b, i) => [b.t, i]));
+    const mapped = points.flatMap((p) => {
+      const i = idxByTime.get(p.t);
+      return i == null ? [] : [{ ...p, i }];
+    });
+    const firstT = kd[0].t;
+    const before = points.filter((p) => p.t < firstT).at(-1);
+    return before ? [{ ...before, i: -1 }, ...mapped] : mapped;
+  }, [data, kd]);
+
   const isFund = data?.kind === "fund";
   const tp = data?.tpoints?.ok ? data.tpoints : null;
 
@@ -1029,7 +1045,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
               resistances={levels?.resistances ?? []} vwap={data?.forecast?.vwap ?? null}
               height={340} decimals={decimals} lineMode={isFund}
               tpoints={tp ? { low: tp.low.price, high: tp.high.price } : null}
-              markers={markers} costLine={costLine} resetKey={`${code}|${scale}`} />
+              markers={markers} costLine={costLine} swing={swingShown} resetKey={`${code}|${scale}`} />
           )}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
@@ -1044,6 +1060,12 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
               <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t-2 border-dashed" style={{ borderColor: "var(--down)" }} /> 低吸 T 点</span>
               <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t-2 border-dashed" style={{ borderColor: "var(--up)" }} /> 高抛 T 点</span>
             </>
+          )}
+          {data?.swing?.ok && swingShown.length > 1 && (
+            <span className="flex items-center gap-1" title={data.swing.note}>
+              <i className="inline-block h-0.5 w-3" style={{ background: "var(--swing)" }} /> 波段 · {SCALES.find((s) => s.value === scale)?.label ?? "日 K"}
+              <i className="ml-1 inline-block h-0.5 w-3 border-t border-dashed" style={{ borderColor: "var(--swing)" }} /> 未确认段
+            </span>
           )}
           {markers.length > 0 && (
             <span className="flex items-center gap-1 text-success">
@@ -1061,6 +1083,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
             <span className="flex items-center gap-1">成本线 {fmtNum(costLine, decimals)}</span>
           )}
           {isFund && <span>净值日线 · 场外基金没有分钟行情</span>}
+          {data?.swing?.ok && <span title={data.swing.note}>波段按 {data.swing.thresholdPct?.toFixed(2) ?? "--"}% 反转阈值确认 · 虚线末段会回改</span>}
           <span>共 {kd.length} 根 · 源 {data?.sources?.candle ?? "--"}{data?.sources?.m1 ? ` / ${data.sources.m1}` : ""}</span>
         </div>
         {myTrades.length > 0 && markers.length === 0 && (

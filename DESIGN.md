@@ -39,6 +39,7 @@
 | M13（2026-11-04） | 趋势市判定 + 建议闸门：空头/偏弱市场里补仓类建议降级限流；新「市场」页趋势市卡片 + 18 个板块趋势与拐点（§6.16） | 无 DDL；run_state 增 `mkt:v1`（快照 10 分钟）、`mkt:k:{code}`（21 码 K 线 40 分钟） |
 | M14（2026-11-25） | 行业宽度：申万一级 31 行业 × 全部成分股的当日涨跌结构（上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额）+ 全市场宽度分五档；18 个 ETF 板块挂行业宽度小标（§6.17） | 无 DDL；run_state 增 `mkt:bw:v1`（宽度快照 15 分钟 + 12 日历史） |
 | M16（2026-11-27） | 行业情绪度 + 拥挤度：申万一级 31 行业各加两个维度（§6.19） | 无 DDL（`run_state` 多存一组 `shr` 占比序列；缓存 key 不变） |
+| M15+++++（2026-11-27） | 看盘增加波段线：按当前周期用 ATR + 最小反转百分比识别高低拐点，已确认波段实线、最新未确认波段虚线（§6.18-11） | 无 DDL；复用当前 K 线，不新增行情请求 |
 | M15++++（2026-11-27） | 做 T 助手：底仓（份数/成本/浮盈）→ 触点后问真实买卖并写 `add_trade` → 按底仓推价差收益；指数/无底仓/场外基金各给对应口径（§6.18-10） | 无 DDL（复用 `add_trade` / `add_position`；「没做」只存 localStorage） |
 | M15+++（2026-11-27） | 1 分钟只画当天 + K 线缩放平移（滚轮中键拖 / Ctrl+滚轮 / ＋－）+ 看盘搜索结果的 ☆ 自选（写入 `settings.watchlist`，「我的自选」chip 一栏）（§6.18-9） | 无 DDL |
 | M15++（2026-11-27） | 图上标注：T 点粗虚线 + 我的买卖点（买 ▲ / 卖 ▼，来自 `trades`）+ 买入均价线；场外基金 `f` 代码进看盘走净值折线（明确不给 T 点与分钟评分）；刷新节奏改为「盘中 15 秒 / 收盘 3 分钟 / 后台不刷」（§6.18-7） | 无 DDL；基金净值 10 分钟缓存 |
@@ -296,7 +297,7 @@ snapshots（按 code 全局共享，跨用户）
 | `advice_history` | `user_id` | 建议历史 ≤200 条（倒序） | |
 | `etfflow`（M11） | `days`≤20（默认 6） | 宽基族净申赎/规模/流入率/族内 ETF 明细 + 近 N 日逐日序列 + 连续天数 | **公开市场指标，免 user_id**；上交所份额 × 东财净值，三级缓存（§6.14） |
 | `market`（M13/M14） | – | `regime`（趋势市四档/分数/闸门）+ `indices[]` + `sectors[]`（18 板块趋势/拐点 + **`bw` 行业宽度小标**）+ `benchmark` + `universe` + **`breadth`**（申万一级 31 行业宽度：`market` 汇总 / `industries[]` / `sector_bw` / `hist`） | **公开市场指标，免 user_id**；趋势快照 10 分钟 + 宽度快照 15 分钟，两者并行取（§6.16 / §6.17） |
-| `watch`（M15） | `code`（须带 sh/sz/bj 前缀，默认 `sh000001`）、`scale`∈{1,5,15,30,60,240}（默认 5） | `name` + `quote`（实时快照）+ `candles[]`（240 根 OHLCV）+ `ma`（5/10/20 三条，与 candles 等长）+ `forecast`（1/5/10 分钟三档：`dir/dirLabel/score/probUp/votes[]` + `levels` 支撑压力 + `indicators` 指标快照 + `overall` + `disclaimer`）+ `market`（盘中/已收盘 + `as_of`）+ `sources`（数据源标记） | **公开行情，免 user_id**；一条请求并行取「目标周期分钟线 + 1 分钟 + 5 分钟 + 日线 + 实时快照」；盘中缓存 15 秒、收盘后 5 分钟（§6.18） |
+| `watch`（M15） | `code`（须带 sh/sz/bj 前缀，默认 `sh000001`）、`scale`∈{1,5,15,30,60,240}（默认 5） | `name` + `quote`（实时快照）+ `candles[]`（240 根 OHLCV）+ `ma`（5/10/20 三条，与 candles 等长）+ `swing`（当前周期波段拐点 `points[]` + 阈值 + 免责声明）+ `forecast`（1/5/10 分钟三档：`dir/dirLabel/score/probUp/votes[]` + `levels` 支撑压力 + `indicators` 指标快照 + `overall` + `disclaimer`）+ `market`（盘中/已收盘 + `as_of`）+ `sources`（数据源标记） | **公开行情，免 user_id**；一条请求并行取「目标周期分钟线 + 1 分钟 + 5 分钟 + 日线 + 实时快照」；盘中缓存 15 秒、收盘后 5 分钟（§6.18） |
 | `watchsearch`（M15） | `q`（可空，支持中文） | `results[]`（`code/name/kind/note`），预置指数 + 18 板块 ETF 代理 + smartbox 个股/ETF/指数，按 code 去重 | **免 user_id**；上游失败时退化成只返回本地预置清单（§6.18） |
 | `signals`（M12） | `user_id` | `market`（时段）+ `items[]`（现价/涨跌/量比/三策略状态/理由/指标/stance）+ `banner`（未读触发） | 持仓 stock/etf ∪ 自选 ≤30 只；触发按 `code+策略+方向+交易日` 去重落 `sig:v1:{userId}`（§6.15） |
 | `backtest`（M12） | `code`（须带 sh/sz/bj 前缀） | 近 300 根日线上三策略回测：笔数/胜率/均收益/均持有/最大回撤 + 同期买入持有基准 | **免 user_id**；结果缓存半天（`sig:bt:{code}`） |
@@ -1023,13 +1024,26 @@ ETF 代理 ≠ 行业全样本（个别行业 ETF 规模小、折溢价会污染
 - **写回的效果**：`add_trade` 落库后，**图上的买卖点、持仓成本、今日 T 记录**会一起更新（`onChanged({refresh:true})`），形成「建议 → 真实成交 → 图上可见」的闭环，而不是只停在建议。
 - **不适用分支**：指数 → 卡片直接说「指数不能直接买卖、没有底仓，想做 T 换成对应 ETF」；场外基金 → T 点本来就不给（份额 T+1 确认），这里同样只讲口径不给操作；没底仓的个股/ETF → 「没底仓就做不了 T」+【我有底仓，记一下】（写 `add_position`，当天建仓的份额下一交易日才可卖）。
 
-**11) 不做的事**
+**11) 波段线：把已确认的涨跌拐点连起来（2026-11-27 用户提出「帮我在看盘上，加上波段的线」）**
+
+波段线不是把每一根分钟 K 线的高低点都连起来，也不是给一条未来方向 prediction，而是把**当前周期里达到最小反转幅度的高低拐点**串成一条路径，用来看已经走出的波段结构。
+
+- **按当前周期识别，不拿 1 分钟噪声冒充波段**：1 分钟图用较小的反转阈值，日 K 用较大的阈值；切换周期就重新识别，图例写清「波段 · 1 分」等。**1 分钟波段只在当天 K 线内确认**，隔夜跳空不算日内反转，接口下标仍映射回完整 `candles`。分钟线与日 K 都适用；场外基金净值折线也可显示，但只代表净值波段。
+- **双阈值过滤**：反转幅度必须同时达到 `max(1.15 × ATR14, 现价 × 周期最小百分比)`。周期最小百分比暂定：1 分 0.20%、5 分 0.30%、15/30 分 0.45%、60 分 0.60%、日 K 2.00%。ATR 会随波动自适应，百分比下限避免低波动时把微小抖动连成波段。
+- **拐点需要反向确认**：上涨段只跟踪最高价，从最高点回落达到阈值才确认高点，随后改跟踪最低点；下跌段对称。没有达到阈值就只更新极值，不提前画拐点。因此拐点带有自然的右侧确认延迟，这是过滤噪音的代价。
+- **实线与虚线分开**：已确认的高低点之间用**紫色实线 + 小圆点**；最后一个已确认拐点到当前极值的路径是**紫色虚线 + 空心点**，表示这一段还可能被后续价格改写。悬停显示时间、价格、高点/低点、是否已确认。
+- **只画当前可见窗口**：算法基于接口返回的完整 K 线计算，再按当前缩放/平移窗口裁剪。窗口左边界外、但与窗口内首个波段点相连的拐点保留，并裁到绘图区，避免放大后每段线都凭空断掉；波段价格本来来自 K 线极值，不参与纵轴扩标。
+- **与现有元素的关系**：波段线是**斜向路径**，T 点是**当前可执行水平价位**，支撑压力是**历史密集价位横线**，三者含义不同，可以同时显示。波段线不改 M15 的方向评分、T 点、支撑压力或任何交易建议。
+- **接口与存储**：`watch` 响应新增 `swing: { ok, scale, points[], thresholdPct, note }`；点字段为 `{ i, t, price, kind: "high"|"low", confirmed }`，`i` 对齐 `candles`。计算放在 `functions/watch.mjs` 的纯函数 `buildSwingLine()`，与评分/T 点同一份代码口径；缓存沿用 `watch` 原有 TTL，无 DDL、无新外部请求、不落库。
+- **样本不足**：少于 20 根或 ATR 不可用时返回 `ok:false` 与中文原因，前端不画线也不拿 0 凑阈值。说明固定写清「波段线按历史极值确认，会随新 K 线回改未确认段；不构成投资建议」。
+
+**12) 不做的事**
 
 **不自动下单**、不改任何建议与趋势市闸门（与 M13/M14 完全一致）、不写 DDL。分钟数据不进 `run_state`：15 秒级缓存落库没有意义，进程内 `Map` 就够。
 
 **局限（页面上也写着）**：分钟级方向的可预测性本来就薄，评分是**启发式打分**、概率是**信心刻度**；只看量价，不含盘口/资金流/消息面；板块是 ETF 代理不是行业全样本；`market.open` 只按「周一到周五 + 时段」判断，法定休市日仍显示「盘中」；不构成投资建议。
 
-**验证**：`frontend/scripts/m15-watch-e2e.mjs` **156 条断言**（纯函数：序列工具/支撑压力/评分不变量/权重合计/复现性/T 点过滤与兜底/品种分类/成本口径；HTTP：五个标的 × 五种周期、缓存命中、非法入参、搜索结果、`tpoints` 三种品种口径、场外基金净值线、`trades` 的 `position_code`、1 分钟当天口径、自选写入与上限），全套 e2e 累计 **565 条**。
+**验证**：`frontend/scripts/m15-watch-e2e.mjs` **177 条断言**（纯函数：序列工具/支撑压力/评分不变量/权重合计/复现性/T 点过滤与兜底/品种分类/成本口径/波段双阈值与反向确认；HTTP：五个标的 × 五种周期、缓存命中、非法入参、搜索结果、`tpoints` 三种品种口径、场外基金净值线、`trades` 的 `position_code`、1 分钟当天口径、波段下标映射与基金波段、自选写入与上限），全套 e2e 累计 **658 条**。
 
 ### 6.19 行业情绪度与拥挤度（M16，2026-11-27 用户提出「可以给每个行业加上情绪度和拥挤度吗」）
 
@@ -1305,7 +1319,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 宽基资金流（M11） | `functions/quotes.mjs` `BROAD_ETF_FAMILIES`/`fetchSseEtfShareMap()`；`functions/handler.mjs` `broadEtfFlow()`（§6.14） |
 | 趋势市判定与建议闸门（M13） | `functions/regime.mjs`（`trendOf/marketRegime/turningPoint/sectorTrend/gateAdvices` + `INDEX_UNIVERSE/SECTOR_UNIVERSE/GATE_CONFIG`，纯函数）；`functions/handler.mjs` `marketSnapshot()/cachedMarketBrief()/cachedBars()`（§6.16） |
 | 行业宽度（M14） | `functions/breadth.mjs`（`INDUSTRY_UNIVERSE/SECTOR_INDUSTRY_MAP/statsOf/scoreOf/zoneOf/industryBreadth/marketBreadth/mergeIndustries/sectorBreadthMap/withHistory`，纯函数）；`functions/handler.mjs` `breadthSnapshot()`；`functions/quotes.mjs` `fetchSw1Constituents()/fetchTradingDate()`（§6.17） |
-| 实时看盘（M15） | `functions/watch.mjs`（`HORIZONS/STRATEGY_WEIGHTS/INDEX_PRESETS/SECTOR_PROXIES/aggregateBars/emaSeries/macdSeries/atrSeries/bollingerSeries/swingPoints/supportResistance/buildForecast`，纯函数）；`functions/handler.mjs` `watchPayload()/watchPresetHits()/searchWatch()`；`functions/quotes.mjs` `fetchMinuteKline()/fetchMinuteKlineSina()/fetchMinuteKlineTencent()/searchSymbols()`（§6.18） |
+| 实时看盘（M15） | `functions/watch.mjs`（`HORIZONS/STRATEGY_WEIGHTS/INDEX_PRESETS/SECTOR_PROXIES/aggregateBars/emaSeries/macdSeries/atrSeries/bollingerSeries/swingPoints/supportResistance/buildForecast/SWING_CONFIG/buildSwingLine`，纯函数）；`functions/handler.mjs` `watchPayload()/watchPresetHits()/searchWatch()`；`functions/quotes.mjs` `fetchMinuteKline()/fetchMinuteKlineSina()/fetchMinuteKlineTencent()/searchSymbols()`（§6.18） |
 | 买卖点引擎与回测（M12） | `functions/signals.mjs`（STRATEGIES/SIGNAL_CONFIG/evaluateCode/backtestAll，纯函数）；`functions/handler.mjs` `computeSignals()/codeBacktest()/marketState()`（§6.15） |
 | 查询兼容层 | `mysql-supabase.mjs` |
 | 建表/迁移 | `schema.sql` / `migrate-m4.sql` / `migrate-m5.sql` |
@@ -1323,6 +1337,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 2026-10-13 · 金额显示精确到分 | `fmtMoney`/`fmtY2`（原 `fmtY0` 取整到元）统一两位小数；流水/费用预估文案金额显式两位；净值/价格/份额精度不变（行业口径 4 位/3 位）；纯前端，无 DDL |
 | 2026-10-22 · M11 宽基资金流 | §6.14：新 Tab「市场」+ `action=etfflow`，口径= ETF 总份额变化 × 净值（上交所官方历史份额，7 族 14 只）；三级 run_state 缓存；`frontend/scripts/m11-etfflow-e2e.mjs` 22 条断言；修「空结果跨日被当历史缓存」导致 as_of 卡在再前一天的缺陷；顺带修 m5-e2e 两条钟点敏感断言（收盘后误红）；无 DDL |
 | 2026-11-04 · M13 趋势市闸门 + 板块趋势 | §6.16：新 `action=market`（免 user_id），趋势市四档评分（3 指数 55% + 18 板块广度 45%）+ 18 个板块趋势与拐点（金叉/死叉/收复60日线/斜率翻转，最近 10 个交易日）；建议闸门：空头/偏弱（<40 分）时 F1/E1/G1 买入建议降级 watch/info 并 7 天冷却（卖出不动、同日重算幂等）；前端市场页趋势市卡片 + 板块趋势筛选、总览/信号趋势市提示、建议卡「已限流」徽标；`frontend/scripts/m13-market-e2e.mjs` 45 条 + 引擎冒烟 35 条；无 DDL |
+| 2026-11-27 · M15+++++ 看盘波段线 | §6.18-11：当前周期用 `max(1.15×ATR14, 现价×周期最小反转百分比)` 反向确认高低拐点，已确认段紫色实线、最新未确认段虚线；支持 1/5/15/30/60 分钟与日 K，1 分钟只在当天确认，场外基金按日净值识别。缩放/平移保留窗口相邻拐点并裁到价格区；图例、阈值脚注与悬停读数说明确认状态。`watch` 新增 `swing`，纯函数 `buildSwingLine()`，不新增请求/DDL/存储，不改评分、T 点与建议。`m15-watch-e2e.mjs` 156 → 177 条，全套 658 条 |
 | 2026-11-27 · M16 行业情绪度 + 拥挤度 | §6.19：申万一级 31 行业各加两个维度——**情绪度**（45% 涨跌停净家数 + 35% 强势弱势差 + 20% 均值−中位龙头带动，五档 亢奋≥70…冰冷<30）与**拥挤度**（行业成交额占全市场比重，相对自身近 N 日 z 分位，每 σ 15 分；历史不足 8 天或占比无离散度时退回 31 行业横向分位并在 `crowding_basis` 标明，绝不混用两种口径）。`run_state` 快照多存 `shr`（各行业占比），`historyKeep` 12 → 30；缓存 key 不变、旧快照无 `shr` 也不崩。前端：汇总行全市场情绪 chip、行内情绪/拥挤/占比、新增「宽度/情绪/拥挤」排序、板块卡片挂情绪度、口径脚注与底部说明、窄屏分段 Tab 不折行。`frontend/scripts/m16-temp-e2e.mjs` 71 条，全套 637 条；顺带修 m6/m13 两条数据依赖型脆弱断言。无 DDL |
 | 2026-11-27 · M15++ 图上标注 + 基金净值线 + 刷新节奏 | §6.18-7：① K 线图叠三类标注——T 点粗虚线（右列价签）、我的买卖点（买 ▲ 绿 / 卖 ▼ 红，来自 `trades` 的新字段 `position_code`，按 `trade_date` 落到对应 K 线）、买入均价灰色虚线；T 点/成本线/买卖点只按 ±8% 兜底过滤，避免 1 分钟图上偏一点就消失，和 T 点同价的支撑压力不再重复标字。② 场外基金 `f######` 进看盘：`kind="fund"` 折线模式（不画蜡烛/成交量），`tpoints.ok=false` 明说份额 T+1 确认做不了日内 T，分钟评分整块隐藏；基金净值 10 分钟缓存。③ 刷新节奏：盘中 15 秒、收盘/休市 3 分钟静默校对（开盘自动切回 15 秒）、页面后台不拉，状态胶囊收盘时显示「已收盘 · 不自动刷新 15s」。`m15-watch-e2e.mjs` 132 → 149 条，全套 558 条；无 DDL |
 | 2026-11-27 · M15+ 日内 T 点 | §6.18-6：看盘的支撑压力 + 5 分钟 ATR 换算成「低吸 / 高抛」两个可执行价位（各自带可挂单区间、距现价、触及次数、方向化标签依据）。过滤：离现价至少 `max(0.15%, 0.35×ATR)`、不超过 ±3%，附近没有合格档位用 0.8×ATR 兜底；`spreadPct` 对比双边成本粗估（指数 0.02% / ETF 0.06% / 股票 0.16% / 场外 1%）判「值得做 / 勉强 / 太窄」；`touched` 用**今日最高最低**判断（T 点由现价推出，不可能被现价自己穿过），四种组合四套措辞；指数 `tradeable=false` 并提示用 ETF / 成分股。`watch` 响应新增 `tpoints`，`frontend/scripts/m15-watch-e2e.mjs` 由 87 条加到 132 条；无 DDL、不新增外部请求 |

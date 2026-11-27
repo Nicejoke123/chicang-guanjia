@@ -4,7 +4,7 @@
 import {
   HORIZONS, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
-  supportResistance, buildForecast, buildTPoints, classifyCode,
+  supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -86,7 +86,46 @@ const swV = swingPoints(vBars, 2);
 ok(swV.lows.some((l) => near(l.price, 9.5 * 0.999, 1e-6)), "swingPoints 抓到 V 形底低点",
   JSON.stringify(swV.lows));
 
-// ============ 2) 支撑 / 压力 ============
+// ============ 2) 波段线：双阈值 + 反向确认 ============
+const swingBar = (i, close, high = close + 0.05, low = close - 0.05) => ({
+  t: `2026-11-26 10:${String(i).padStart(2, "0")}:00`,
+  open: close, close, high, low, volume: 1000, amount: close * 1000,
+});
+// 100 → 110 → 90 → 105：足够大的波段，中间没有噪音拐点
+const waveCloses = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+  109, 108, 107, 106, 105, 104, 103, 102, 101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90,
+  91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105];
+const waveBars = waveCloses.map((c, i) => swingBar(i, c, c + 0.1, c - 0.1));
+const wave = buildSwingLine({ bars: waveBars, scale: 5 });
+ok(wave.ok === true && wave.points.length >= 3, "波段线识别出多段涨跌", JSON.stringify(wave.points));
+ok(wave.points.some((p) => p.kind === "high" && p.confirmed && near(p.price, 110.1)), "确认上涨波段高点");
+ok(wave.points.some((p) => p.kind === "low" && p.confirmed && near(p.price, 89.9)), "确认下跌波段低点");
+ok(wave.points[wave.points.length - 1].confirmed === false, "最后一个波段点明确标为未确认");
+ok(wave.points.slice(0, -1).every((p) => p.confirmed), "除最新点外都已确认");
+ok(wave.points.every((p, i) => i === 0 || p.i > wave.points[i - 1].i), "波段点下标严格递增");
+ok(wave.points.every((p, i) => i === 0 || p.kind !== wave.points[i - 1].kind), "高低拐点交替");
+ok(wave.points.every((p) => p.kind === "high" ? near(p.price, waveBars[p.i].high) : near(p.price, waveBars[p.i].low)),
+  "拐点价格落在对应 K 线高低沿");
+const waveOffset = buildSwingLine({ bars: waveBars.slice(20), scale: 5, startIndex: 20 });
+ok(waveOffset.points.every((p) => p.i >= 20 && p.i < waveBars.length), "切片识别时拐点下标仍映射完整 K 线");
+ok(wave.thresholdPct > 0 && typeof wave.note === "string" && wave.note.includes("不构成投资建议"), "带阈值与免责声明");
+const waveSame = buildSwingLine({ bars: waveBars, scale: 5 });
+ok(JSON.stringify(waveSame) === JSON.stringify(wave), "同一输入波段线可复现");
+const waveShort = buildSwingLine({ bars: waveBars.slice(0, 19), scale: 5 });
+ok(waveShort.ok === false && waveShort.points.length === 0 && waveShort.reason.includes("20"), "少于 20 根不硬画波段");
+const waveFlat = buildSwingLine({ bars: Array.from({ length: 30 }, (_, i) => swingBar(i, 100)), scale: 5 });
+ok(waveFlat.ok === false, "零波动不编波段线");
+const waveNoise = buildSwingLine({
+  bars: Array.from({ length: 40 }, (_, i) => swingBar(i, 100 + (i % 2) * 0.02, 100.03, 99.97)), scale: 1,
+});
+ok(waveNoise.ok === false, "微小噪音达不到反转阈值，不连成波段");
+const thresholdBars = Array.from({ length: 100 }, (_, i) => swingBar(i, 100 + i * 0.1, 100.05 + i * 0.1, 99.95 + i * 0.1));
+const wave1 = buildSwingLine({ bars: thresholdBars, scale: 1 });
+const waveDaily = buildSwingLine({ bars: thresholdBars, scale: 240 });
+ok(SWING_CONFIG.minPct[240] > SWING_CONFIG.minPct[1] && waveDaily.thresholdPct > wave1.thresholdPct,
+  "日 K 的最小反转百分比高于 1 分钟", `${wave1.thresholdPct} → ${waveDaily.thresholdPct}`);
+
+// ============ 3) 支撑 / 压力 ============
 const upBars = synth(Array.from({ length: 80 }, (_, i) => 10 + i * 0.05));
 const lvUp = supportResistance({ bars: upBars, dailyBars: [], vwap: null, price: upBars.at(-1).close });
 ok(lvUp.resistances.every((l) => l.price > upBars.at(-1).close), "压力位都在现价之上");
@@ -162,12 +201,19 @@ ok(wb.forecast.horizons.every((h) => typeof h.dirLabel === "string"), "每档有
 ok(Array.isArray(wb.forecast.levels?.supports) && Array.isArray(wb.forecast.levels?.resistances), "带支撑/压力结构");
 ok(typeof wb.forecast.indicators?.rsi === "number", "带 RSI 指标");
 ok(typeof wb.sources?.candle === "string", "回包标数据源", JSON.stringify(wb.sources));
+ok(wb.swing && wb.swing.scale === 5 && typeof wb.swing.ok === "boolean", "watch 回包带当前周期波段线");
+ok(Array.isArray(wb.swing.points) && wb.swing.points.every((p) =>
+  Number.isInteger(p.i) && p.i >= 0 && p.i < wb.candles.length && ["high", "low"].includes(p.kind)
+  && typeof p.confirmed === "boolean" && near(p.price, p.kind === "high" ? wb.candles[p.i].high : wb.candles[p.i].low, 0.011)),
+  "波段点下标、方向、确认标记与 K 线高低沿对齐");
+if (wb.swing.ok) ok(wb.swing.points.at(-1)?.confirmed === false, "HTTP 波段线末段为未确认");
 
 const d = await get("watch", { code: "sh000001", scale: "240" });
 ok(d.status === 200 && d.body.ok === true, "GET watch scale=240 200 ok");
 ok(d.body.candles.length >= 60, "日 K ≥ 60 根", String(d.body.candles?.length));
 ok(d.body.candles[0].t.length === 10, "日 K 时间字段是日期", d.body.candles?.[0]?.t);
 ok(d.body.sources.candle === "daily", "日 K 标源为 daily");
+ok(d.body.swing?.scale === 240, "日 K 波段线使用日线周期阈值");
 
 const m1 = await get("watch", { code: "sz399001", scale: "1" });
 ok(m1.status === 200 && m1.body.ok === true, "GET watch 深成 1 分钟 200 ok");
@@ -358,6 +404,7 @@ ok(fw.body.tpoints?.ok === false && String(fw.body.tpoints?.reason ?? "").includ
   "场外基金不给 T 点，并说明份额 T+1 确认", String(fw.body.tpoints?.reason));
 ok((fw.body.forecast?.horizons ?? []).length === 0, "场外基金没有 1/5/10 分钟评分");
 ok(fw.body.quote?.volumeRatio === null && fw.body.quote?.amount === null, "基金快照没有量比/成交额（不编）");
+ok(fw.body.swing?.scale === 240 && Array.isArray(fw.body.swing?.points), "基金净值折线也带日线波段结构");
 ok(String(fw.body.name ?? "").length > 0, "基金名称取到了", String(fw.body.name));
 
 const badFund = await get("watch", { code: "f12345", scale: "5" });
@@ -402,6 +449,8 @@ const m1lastX = String(m1x.body.candles?.[m1x.body.candles.length - 1]?.t ?? "")
 const m1ofDayX = (m1x.body.candles ?? []).filter((b) => String(b.t).slice(0, 10) === m1lastX);
 ok(m1ofDayX.length >= 1 && m1ofDayX.length <= 240, "最后一天的分时不超过 240 根", String(m1ofDayX.length));
 ok(m1ofDayX[m1ofDayX.length - 1].t === m1x.body.candles[m1x.body.candles.length - 1].t, "最后一天的分时在末尾（尾部切片对齐）");
+ok((m1x.body.swing?.points ?? []).every((p) => String(m1x.body.candles[p.i]?.t ?? "").slice(0, 10) === m1lastX),
+  "1 分钟波段拐点只属于当天，不跨隔夜确认");
 
 // ============ 11) 自选（看盘 ☆ 写入的就是 settings.watchlist） ============
 const u11 = await post("create_user", { name: `自选${Date.now()}` });
