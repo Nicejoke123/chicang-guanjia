@@ -6,6 +6,7 @@ import {
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
   buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
+  buildSwingRead, SWING_READ_NOTE,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -355,6 +356,47 @@ ok(typeof gBare.headline === "string" && gBare.headline.length > 0, "闸门：�
 ok(T_GUARD_CONFIG.marketPausePct < T_GUARD_CONFIG.marketCautionPct, "闸门：大盘阈值顺序正确（暂停比谨慎更严）");
 ok(T_GUARD_CONFIG.volPause < T_GUARD_CONFIG.volCaution, "闸门：量能阈值顺序正确");
 
+// ============ 3e) 波段解读：结构 / 位置 / 关键位 / 波幅 ============
+const swOf = (points, thresholdPct = 1.2) => ({ ok: true, points, thresholdPct });
+const P3 = (i, price, kind, confirmed = true) => ({ i, t: `2026-11-30 10:${String(i).padStart(2, "0")}:00`, price, kind, confirmed });
+
+// 上升结构：高点抬高 + 低点抬高
+const swUp = swOf([P3(0, 100, "low"), P3(12, 112, "high"), P3(24, 104, "low"), P3(36, 120, "high"), P3(48, 108, "low"), P3(60, 124, "high", false)]);
+const rUp = buildSwingRead({ swing: swUp, bars: [], price: 118 });
+ok(rUp.ok === true, "波段解读：拐点够就能读出结构");
+ok(rUp.trend === "up" && rUp.trendLabel === "上升波段", "波段解读：高点抬高 + 低点抬高 → 上升波段", rUp.trend);
+ok(rUp.levels.support?.price === 108, "波段解读：波段支撑取最近一个低点", String(rUp.levels.support?.price));
+ok(rUp.levels.resistance?.price === 124, "波段解读：波段压力取最近一个高点");
+ok(rUp.current.retracePct === 38, "波段解读：回撤比例 =（高点-现价）/（高点-起点）", String(rUp.current.retracePct));
+ok(rUp.advice.includes("108.00") && rUp.advice.includes("不破"), "波段解读：上升结构直接说「哪个价不破就还在上升」", rUp.advice);
+ok(rUp.headline.includes("回撤"), "波段解读：结论里带上回撤比例", rUp.headline);
+ok(typeof rUp.amplitudeNote === "string" && rUp.amplitudeNote.includes("平均"), "波段解读：这一段波幅和历史平均做对比", String(rUp.amplitudeNote));
+ok(rUp.stats.confirmedLegs === 4 && rUp.stats.upLegs >= 1 && rUp.stats.downLegs >= 1, "波段解读：只把已确认的段计入统计", JSON.stringify(rUp.stats));
+ok(rUp.legs.length === 4 && rUp.legs[0].current === true, "波段解读：最近 4 段，最新一段标记为「进行中」");
+
+// 下降结构：高点压低 + 低点下移
+const swDown = swOf([P3(0, 120, "high"), P3(12, 108, "low"), P3(24, 112, "high"), P3(36, 100, "low"), P3(48, 104, "high", false)]);
+const rDown = buildSwingRead({ swing: swDown, bars: [], price: 102 });
+ok(rDown.trend === "down" && rDown.trendLabel === "下降波段", "波段解读：高点压低 + 低点下移 → 下降波段", rDown.trend);
+ok(rDown.advice.includes("别") && rDown.advice.includes("接刀"), "波段解读：下降结构明确说别接刀", rDown.advice);
+ok(rDown.headline.includes("距低点"), "波段解读：下降结构看「距低点反弹多少」而不是「回撤」", rDown.headline);
+ok(rDown.current.reboundPct === 50, "波段解读：反弹位置 =（现价-低点）/区间", String(rDown.current.reboundPct));
+
+// 震荡：微幅新高不算结构抬高
+const swRange = swOf([P3(0, 100, "low"), P3(12, 120, "high"), P3(24, 101, "low"), P3(36, 120.3, "high", false)]);
+const rRange = buildSwingRead({ swing: swRange, bars: [], price: 110 });
+ok(rRange.trend === "range" && rRange.trendLabel === "震荡区间", "波段解读：只比前高一点点 → 震荡，不硬说成上升", rRange.trend);
+ok(rRange.advice.includes("下沿") && rRange.advice.includes("上沿"), "波段解读：震荡结构给「靠下沿低吸、靠上沿高抛」", rRange.advice);
+ok(rRange.current.positionPct != null && rRange.current.positionPct > 40 && rRange.current.positionPct < 60,
+  "波段解读：算出此刻在区间的百分位", String(rRange.current.positionPct));
+
+// 数据不够 / 没现价
+const rThin = buildSwingRead({ swing: swOf([P3(0, 100, "low"), P3(12, 110, "high")]), bars: [], price: 105 });
+ok(rThin.ok === false && typeof rThin.reason === "string", "波段解读：拐点少于 3 个时明确说读不出来", String(rThin.reason));
+const rNoPx = buildSwingRead({ swing: swUp, bars: [], price: null });
+ok(rNoPx.ok === false, "波段解读：没有现价时不瞎给结构");
+ok(SWING_READ_NOTE.includes("不构成投资建议"), "波段解读带免责说明");
+
 // ============ 4) HTTP：action=watch ============
 let w = await get("watch", { code: "sh000001", scale: "5" });
 if (w.status !== 200 || w.body.ok !== true) {
@@ -389,6 +431,10 @@ ok(typeof wb.signals.stance.advice === "string" && wb.signals.stance.advice.leng
 ok(typeof wb.signals.volume.ratio === "number", "播报带量能倍数");
 ok(typeof wb.signals.flow.available === "boolean", "播报标明资金口径是否可用");
 ok(wb.tguard && ["ok", "caution", "pause"].includes(wb.tguard.level), "HTTP 回包带做 T 闸门", String(wb.tguard?.level));
+ok(wb.swingRead && ["up", "down", "range"].includes(wb.swingRead.trend), "HTTP 回包带波段解读（结构三态之一）", String(wb.swingRead?.trend));
+ok(Array.isArray(wb.swingRead?.legs), "波段解读带分段列表");
+ok(typeof wb.swingRead?.advice === "string" && wb.swingRead.advice.length > 5, "波段解读带一句怎么用");
+ok(wb.swingRead?.levels && "support" in wb.swingRead.levels && "resistance" in wb.swingRead.levels, "波段解读给波段支撑/压力");
 ok(typeof wb.tguard.buyAllowed === "boolean", "闸门标明买侧是否允许");
 ok(Array.isArray(wb.tguard.reasons), "闸门带拦阻理由列表");
 ok(typeof wb.tguard.advice === "string" && wb.tguard.advice.length > 5, "闸门带一句做法建议");

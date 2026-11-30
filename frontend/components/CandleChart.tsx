@@ -186,18 +186,24 @@ export function CandleChart({
       return { n: n2, d };
     });
 
+    // 波段点的 i 是「整段 K 线」里的绝对下标，而 x() 吃的是当前可见窗口内的下标：
+    // 放大后 start > 0，之前直接喂绝对下标会让整条波段线往右错位（用户反馈「一放大就乱了」）。
     const swingSegments = [];
     for (let i = 1; i < vswing.length; i++) {
       const a = vswing[i - 1];
       const b = vswing[i];
       if (!Number.isFinite(a.price) || !Number.isFinite(b.price)) continue;
+      const ai = a.i - start;
+      const bi = b.i - start;
       swingSegments.push({
         key: `${a.i}-${b.i}`,
-        d: `M${x(a.i).toFixed(1)},${y(a.price).toFixed(1)} L${x(b.i).toFixed(1)},${y(b.price).toFixed(1)}`,
+        d: `M${x(ai).toFixed(1)},${y(a.price).toFixed(1)} L${x(bi).toFixed(1)},${y(b.price).toFixed(1)}`,
         confirmed: a.confirmed && b.confirmed,
       });
     }
-    const swingDots = vswing.filter((p) => p.i >= 0 && p.i < n);
+    const swingDots = vswing
+      .filter((p) => p.i - start >= 0 && p.i - start < n)
+      .map((p) => ({ ...p, vi: p.i - start }));
 
     // 折线模式的净值曲线
     let navPath = "";
@@ -293,7 +299,7 @@ export function CandleChart({
       maPaths, navPath, ticks, timeIdx, labels, shownSupports, shownResistances, shownVwap,
       resLabels, supLabels, shownTpLow, shownTpHigh, shownCost, guardLow, guardHigh, guardCost,
       tpTouch, swingSegments, swingDots };
-  }, [vb, vma, vmarkers, vswing, supports, resistances, vwap, width, height, lineMode, tpLow, tpHigh, cost]);
+  }, [vb, vma, vmarkers, vswing, supports, resistances, vwap, width, height, lineMode, tpLow, tpHigh, cost, start]);
 
   // 缩放：锚定光标所在的 K 线（不传 clientX 就锚在右端）
   const zoomBy = (factor: number, clientX?: number) => {
@@ -373,7 +379,7 @@ export function CandleChart({
 
   const active = geo && hover != null ? vb[Math.min(vb.length - 1, Math.max(0, hover))] : null;
   // 波段拐点并进现有读数：不会被 SVG 标题或透明热区挡住，点按/悬停 K 线都能看到。
-  const activeSwing = geo && hover != null ? geo.swingDots.find((p) => p.i === hover) ?? null : null;
+  const activeSwing = geo && hover != null ? geo.swingDots.find((p) => p.vi === hover) ?? null : null;
   const shownSupports = geo?.shownSupports ?? [];
   const shownResistances = geo?.shownResistances ?? [];
   const shownVwap = geo?.shownVwap ?? null;
@@ -477,7 +483,7 @@ export function CandleChart({
                 opacity={s.confirmed ? 0.95 : 0.8} />
             ))}
             {geo.swingDots.map((p) => (
-              <circle key={`sw${p.i}`} cx={geo.x(p.i)} cy={geo.y(p.price)} r={p.confirmed ? 2.7 : 2.5}
+              <circle key={`sw${p.i}`} cx={geo.x(p.vi)} cy={geo.y(p.price)} r={p.confirmed ? 2.7 : 2.5}
                 fill={p.confirmed ? "var(--swing)" : "var(--card)"} stroke="var(--swing)" strokeWidth={1.3}>
                 <title>{`${p.t} · ${p.kind === "high" ? "波段高点" : "波段低点"} ${fmt(p.price, decimals)} · ${p.confirmed ? "已确认" : "未确认"}`}</title>
               </circle>

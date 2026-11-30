@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
 import type {
-  PositionView, TGuard, WatchData, WatchHorizon, WatchSearchResult, WatchSignalAlert, WatchSignals,
+  PositionView, TGuard, WatchData, WatchHorizon, WatchSearchResult, WatchSignalAlert, WatchSignals, WatchSwingRead,
   WatchTPoint, WatchTPoints, WatchlistEntry,
 } from "../types";
 
@@ -59,7 +59,7 @@ const SCALE_KEY = "watch:scale";
 const NOTIFY_KEY = "watch:alert-toast"; // 「播报提醒」开关（只是页面内提示，不推送）
 const CARD_TAB_KEY = "watch:card-tab"; // K 线下方四块内容记住上次看的那块
 
-type CardTabKey = "signal" | "forecast" | "tpoint" | "tassist";
+type CardTabKey = "signal" | "forecast" | "tpoint" | "swing";
 type CardTabMeta = { key: CardTabKey; label: string; badge: string | null; tone: string; show: boolean };
 
 const dirCls = (dir: string) =>
@@ -248,137 +248,110 @@ function TPointsCard({ tp, price, decimals, guard }: {
   );
 }
 
-function TAssistant({
-  tp, kind, code, decimals, pos, baseQty, planN, setPlan, suggestQty, guard,
-  baseForm, setBaseForm, busy, onSubmitBase,
-}: {
-  tp: WatchTPoints | null;
-  kind: "index" | "etf" | "stock" | "fund" | null;
-  code: string;
-  decimals: number;
-  pos: PositionView | null;
-  baseQty: number;
-  planN: number;
-  setPlan: (v: string) => void;
-  suggestQty: number;
-  guard: TGuard | null;
-  baseForm: { qty: string; cost: string } | null;
-  setBaseForm: (v: { qty: string; cost: string } | null) => void;
-  busy: boolean;
-  onSubmitBase: () => void;
-}) {
-  if (!tp || !tp.ok) return null;
-  if (!tp.tradeable) {
+const SWING_TONE: Record<"up" | "down" | "range", { chip: string; arrow: string }> = {
+  up: { chip: "bg-red-500/15 text-up", arrow: "text-up" },
+  down: { chip: "bg-emerald-500/15 text-down", arrow: "text-down" },
+  range: { chip: "bg-secondary text-muted-foreground", arrow: "text-muted-foreground" },
+};
+
+/** 波段解读：结构（上升/下降/震荡）+ 现价位置 + 关键位 + 历史波幅 */
+function SwingCard({ read, decimals }: { read: WatchSwingRead | null; decimals: number }) {
+  if (!read?.ok) {
     return (
       <div className="anim-rise d3 rounded-xl border border-border bg-card p-3 lg:p-4">
-        <h3 className="text-sm font-medium">做 T 助手（底仓 / 价差）</h3>
+        <h3 className="text-sm font-medium">波段结构</h3>
         <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-          指数不能直接买卖，也没有「底仓」这回事 —— 想做 T 请换成对应的 ETF（比如沪深300 → sh510300），
-          那里才谈得上先卖后买、摊薄成本。
+          {read?.reason ?? "这根 K 线的拐点还不够，暂时读不出波段结构。"}
         </p>
       </div>
     );
   }
-  const isFund = kind === "fund";
-  // T+1：先卖后买需要底仓；买回来之前得先有一份可卖的
-  const canSell = baseQty > 0;
-  const spread = Math.max(0, tp.high.price - tp.low.price);
-  const qty = Math.max(0, planN);
-  const feePct = tp.costPct / 100;
-  const grossDiff = spread * qty;
-  const feeBoth = (tp.low.price + tp.high.price) * qty * feePct;
-  const netDiff = grossDiff - feeBoth;
-  const sellCash = tp.high.price * qty;
-  const buyCash = tp.low.price * qty;
+  const tone = SWING_TONE[read.trend];
+  const sup = read.levels.support;
+  const res = read.levels.resistance;
+  const px = read.price ?? null;
+  const gap = (v: number | null) => (px != null && v != null && v > 0 ? ((v - px) / px) * 100 : null);
   return (
-    <div className="anim-rise d3 rounded-xl border border-primary/25 bg-primary/[0.04] p-3 lg:p-4">
-      <TGuardBanner guard={guard} />
+    <div className="anim-rise d3 rounded-xl border border-border bg-card p-3 lg:p-4">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">做 T 助手（先看底仓，再看价差）</h3>
-        <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground">
-          {isFund ? "场外基金份额 T+1 确认，做不了日内 T" : "T+1：有底仓才能先卖后买"}
+        <h3 className="text-sm font-medium">波段结构（这根 K 线在走什么结构）</h3>
+        <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground"
+          title={read.note}>
+          {SCALES.find((x) => x.value === read.scale)?.label ?? "日 K"} · 反转阈值 {read.thresholdPct?.toFixed(2) ?? "--"}% · 共 {read.stats.legs} 段
         </span>
       </div>
 
-      {/* 1) 底仓：有没有、多少 */}
-      <div className="rounded-lg border border-border bg-card/70 p-2.5">
-        <p className="text-[11px] font-medium">① 你现在有多少底仓？</p>
-        {canSell ? (
-          <>
-            <p className="num mt-1 text-[11px] text-muted-foreground">
-              持仓里有 <span className="text-foreground">{baseQty}</span> 份
-              {Number(pos?.cost_price) > 0 && <> · 成本 {nf(Number(pos?.cost_price), decimalsOf(Number(pos?.cost_price), decimals))}</>}
-              {pos?.pnl_pct != null && (
-                <> · 浮盈 <span className={pos.pnl_pct >= 0 ? "text-up" : "text-down"}>{fmtPct(pos.pnl_pct)}</span></>
-              )}
-              <span className="ml-1 text-muted-foreground/80">
-                （可卖上限 = 底仓。A 股 T+1 只能「先卖后买」：卖的是昨天及以前买的份额，当天买回来不受限制；
-                反过来「先买后卖」不行 —— 今天买的份额明天才可卖）
-              </span>
-            </p>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
-              <label className="flex items-center gap-1.5">
-                <span className="text-muted-foreground">这次做 T 用</span>
-                <input
-                  value={planN === suggestQty ? "" : String(planN)}
-                  onChange={(e) => setPlan(e.target.value)}
-                  placeholder={String(suggestQty)}
-                  inputMode="numeric"
-                  className="num w-20 rounded border border-input bg-background px-1.5 py-0.5 text-right text-[11px] outline-none focus:border-primary/50"
-                />
-                <span className="text-muted-foreground">份（默认 1/3 底仓 = {suggestQty}）</span>
-              </label>
-            </div>
-          </>
-        ) : baseForm ? (
-          <div className="mt-1.5 flex flex-wrap items-end gap-1.5 text-[11px]">
-            <label className="flex items-center gap-1">
-              <span className="text-muted-foreground">份数</span>
-              <input value={baseForm.qty} inputMode="numeric"
-                onChange={(e) => setBaseForm({ ...baseForm, qty: e.target.value })}
-                className="num w-20 rounded border border-input bg-background px-1.5 py-0.5 text-right outline-none focus:border-primary/50" />
-            </label>
-            <label className="flex items-center gap-1">
-              <span className="text-muted-foreground">成本价</span>
-              <input value={baseForm.cost} inputMode="decimal"
-                onChange={(e) => setBaseForm({ ...baseForm, cost: e.target.value })}
-                className="num w-20 rounded border border-input bg-background px-1.5 py-0.5 text-right outline-none focus:border-primary/50" />
-            </label>
-            <Button size="sm" onClick={onSubmitBase} disabled={busy}>{busy ? "记录中" : "记入持仓"}</Button>
-            <button type="button" onClick={() => setBaseForm(null)} className="text-muted-foreground hover:text-foreground">取消</button>
-          </div>
-        ) : (
-          <>
-            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              这只不在你的持仓里 —— <span className="text-foreground">没底仓就做不了 T</span>：T+1 想「先卖后买」，
-              得先有一份能卖的。要么先建仓（下一交易日才有可卖份额），要么这次就当纯观察。
-            </p>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" onClick={() => setBaseForm({ qty: "", cost: "" })}>我有底仓，记一下</Button>
-              <span className="text-[10px] text-muted-foreground">（记入持仓后，这里的价位和收益都按你的实际份数算）</span>
-            </div>
-          </>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${tone.chip}`}>{read.trendLabel}</span>
+        <span className="text-[11px]">{read.headline}</span>
+        {read.amplitudeNote && (
+          <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">{read.amplitudeNote}</span>
         )}
+      </div>
+      <p className="mt-1.5 text-[11px] leading-relaxed">
+        <span className="mr-1 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">怎么用</span>
+        {read.advice}
+      </p>
+
+      {/* 关键位：波段支撑 / 波段压力，带距现价多少 */}
+      <div className="mt-2 grid gap-2 sm:grid-cols-2">
+        {[
+          { label: "波段支撑", lv: sup, cls: "border-emerald-500/30 bg-emerald-500/[0.06]", val: "text-down" },
+          { label: "波段压力", lv: res, cls: "border-red-500/30 bg-red-500/[0.06]", val: "text-up" },
+        ].map(({ label, lv, cls, val }) => (
+          <div key={label} className={`rounded-lg border p-2 ${cls}`}>
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-[11px] text-muted-foreground">{label}</span>
+              <span className={`num text-sm font-semibold ${val}`}>{lv ? fmtNum(lv.price, decimals) : "--"}</span>
+            </div>
+            <div className="mt-0.5 flex items-baseline justify-between gap-2 text-[10px] text-muted-foreground">
+              <span>{lv ? `拐点时间 ${lv.t.slice(5, 16)}` : "还没确认出这个拐点"}</span>
+              {lv && gap(lv.price) != null && (
+                <span className={`num ${(gap(lv.price) ?? 0) < 0 ? "text-down" : "text-up"}`}>
+                  距现价 {(gap(lv.price) ?? 0) > 0 ? "+" : ""}{(gap(lv.price) ?? 0).toFixed(2)}%
+                </span>
+              )}
+            </div>
+          </div>
+        ))}
       </div>
 
-      {/* 2) 按底仓推算：这一趟能赚多少 */}
-      <div className="mt-2 rounded-lg border border-border bg-card/70 p-2.5">
-        <p className="text-[11px] font-medium">② 按 {qty > 0 ? `${qty} 份` : "你的份数"}推算</p>
-        {qty > 0 ? (
-          <p className="num mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            高抛 {qty} 份 ≈ 到手 <span className="text-foreground">{sellCash.toFixed(2)}</span> 元 ·
-            低吸 {qty} 份 ≈ 支出 <span className="text-foreground">{buyCash.toFixed(2)}</span> 元 ·
-            一次完整 T 的价差 <span className={netDiff > 0 ? "text-success" : "text-muted-foreground"}>{netDiff.toFixed(2)}</span> 元
-            （毛 {nf(grossDiff, 2)} − 双边成本约 {nf(feeBoth, 2)}，费率 {(tp.costPct).toFixed(2)}%{tp.costBasis ? "（ETF 代理）" : ""}）
-          </p>
-        ) : (
-          <p className="mt-1 text-[11px] text-muted-foreground">先在上面填底仓/份数，这里才谈得上金额。</p>
-        )}
-        <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
-          T 点价位来自支撑压力 + ATR 换算（不是方向预测）；上面只是价差×份数的手算，不含滑点、不含税费差异，
-          也不代表一定能成交。{code.startsWith("f") ? "" : "卖出前请确认底仓是「可卖」状态（当日买入的份额 T+1 才可卖）。"}
-        </p>
+      {/* 最近几段：方向、幅度、几根 K 线、是否已确认 */}
+      <div className="mt-2 overflow-hidden rounded-lg border border-border">
+        <div className="flex items-center justify-between bg-secondary/40 px-2 py-1 text-[10px] text-muted-foreground">
+          <span>最近 {read.legs.length} 段（从新到旧）</span>
+          <span>
+            {read.current.positionPct != null && `现价在区间 ${read.current.positionPct}% 位置`}
+            {read.current.retracePct != null && read.trend !== "down" && ` · 回撤 ${read.current.retracePct}%`}
+          </span>
+        </div>
+        <ul className="divide-y divide-border">
+          {read.legs.map((l, k) => (
+            <li key={`${l.i0}-${l.i1}`} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2 py-1 text-[11px]">
+              <span className={`w-4 text-center ${l.dir === "up" ? "text-up" : "text-down"}`}>{l.dir === "up" ? "▲" : "▼"}</span>
+              <span className="num text-muted-foreground">
+                {fmtNum(l.from, decimals)} → {fmtNum(l.to, decimals)}
+              </span>
+              <span className={`num ${l.dir === "up" ? "text-up" : "text-down"}`}>
+                {(l.pct ?? 0) > 0 ? "+" : ""}{l.pct?.toFixed(2) ?? "--"}%
+              </span>
+              <span className="text-[10px] text-muted-foreground">{l.bars} 根</span>
+              {l.current && <span className="rounded bg-primary/10 px-1 py-0.5 text-[9px] text-primary">进行中</span>}
+              {!l.confirmed && !l.current && <span className="rounded bg-secondary px-1 py-0.5 text-[9px] text-muted-foreground">未确认</span>}
+              {k === 0 && <span className="ml-auto text-[9px] text-muted-foreground">最新</span>}
+            </li>
+          ))}
+        </ul>
       </div>
+
+      {/* 历史波幅：判断这一波是不是走得比平常大 */}
+      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+        <span>已确认 {read.stats.confirmedLegs} 段（涨 {read.stats.upLegs} / 跌 {read.stats.downLegs}）</span>
+        <span>平均波幅 {read.stats.avgAmpPct?.toFixed(2) ?? "--"}%</span>
+        <span>最大 {read.stats.maxAmpPct?.toFixed(2) ?? "--"}% / 最小 {read.stats.minAmpPct?.toFixed(2) ?? "--"}%</span>
+        <span>平均 {read.stats.avgBars ?? "--"} 根 K 线一段</span>
+      </div>
+      <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">{read.note}</p>
     </div>
   );
 }
@@ -604,7 +577,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const [cardTab, setCardTab] = useState<CardTabKey>(() => {
     try {
       const v = localStorage.getItem(CARD_TAB_KEY);
-      return v === "forecast" || v === "tpoint" || v === "tassist" ? v : "signal";
+      return v === "forecast" || v === "tpoint" || v === "swing" ? v : "signal";
     } catch { return "signal"; }
   });
   const pickTab = useCallback((k: CardTabKey) => {
@@ -837,64 +810,12 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
     return qty > 0 ? amt / qty : null;
   }, [myTrades]);
 
-  // ---------- 做 T 助手：先问底仓，再问真实成交，再按底仓推收益 ----------
   // 东八区今天的日期（与后端 trades.trade_date 同口径）
   const today = useMemo(() => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10), []);
-  const myPos = useMemo(() => (positions ?? []).find((p) => p.code === code) ?? null, [positions, code]);
-  const baseQty = myPos ? Math.floor(Number(myPos.quantity)) : 0;
-  // ETF/股票一手 100 股；底仓不足一手就按实际份数
-  const lotOf = (q: number) => (q >= 100 ? Math.floor(q / 100) * 100 : q);
-  const suggestQty = baseQty > 0 ? Math.max(lotOf(Math.round(baseQty / 3)), Math.min(lotOf(baseQty), 100) || 1) : 0;
-
-  const [planQty, setPlanQty] = useState<string>("");
-  const [tBusy, setTBusy] = useState(false);
-  const [baseForm, setBaseForm] = useState<{ qty: string; cost: string } | null>(null);
-
-  // 换标的：恢复「这次做 T 打算用多少份」（只存本地，不占 DDL）
-  useEffect(() => {
-    let q = "";
-    try { q = localStorage.getItem(`watch:tqty:${code}`) ?? ""; } catch { /* 隐私模式忽略 */ }
-    setPlanQty(q);
-  }, [code]);
-
-  const planN = useMemo(() => {
-    const raw = Number(planQty);
-    if (Number.isFinite(raw) && raw > 0) return Math.floor(raw);
-    return suggestQty;
-  }, [planQty, suggestQty]);
-
-  const setPlan = (v: string) => {
-    setPlanQty(v);
-    try { localStorage.setItem(`watch:tqty:${code}`, v); } catch { /* 忽略 */ }
-  };
-
-  // 没有底仓时先补底仓（写 positions），再谈做 T
-  const submitBase = useCallback(async () => {
-    if (!baseForm || !userId || tBusy) return;
-    const qty = Number(baseForm.qty);
-    const cost = Number(baseForm.cost);
-    if (!Number.isFinite(qty) || qty <= 0 || !Number.isInteger(qty)) { notify?.("底仓份数要填正整数", "err"); return; }
-    if (!Number.isFinite(cost) || cost <= 0) { notify?.("底仓成本价要大于 0", "err"); return; }
-    const kind = data?.kind ?? "stock";
-    if (kind === "index") { notify?.("指数没有持仓，做 T 请用对应的 ETF", "err"); return; }
-    setTBusy(true);
-    try {
-      await apiPost("add_position", {
-        user_id: userId, code, asset_type: kind === "fund" ? "fund" : kind === "etf" ? "etf" : "stock",
-        name: data?.name ?? undefined, quantity: String(qty), cost_price: String(cost), opened_date: today,
-      });
-      notify?.(`已记入持仓：${qty} 份 @ ${cost}`, "ok");
-      setBaseForm(null);
-      onChanged?.({ refresh: true });
-    } catch (e) {
-      notify?.(e instanceof Error ? e.message : "底仓记录失败", "err");
-    } finally {
-      setTBusy(false);
-    }
-  }, [baseForm, userId, tBusy, data?.kind, data?.name, code, notify, onChanged, today]);
 
   // K 线下方四块内容的 tab 徽标（一眼看出哪块有情况）
   const guard = data?.tguard ?? null;
+  const swingRead = data?.swingRead ?? null;
   const sigHits = (data?.signals?.alerts ?? []).filter((a) => a.level === "alert" || a.level === "warn").length;
   const allTabs: CardTabMeta[] = [
     {
@@ -919,11 +840,11 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
       show: !!data?.tpoints,
     },
     {
-      key: "tassist", label: "做 T 助手",
-      badge: guard ? (guard.level === "pause" ? "已暂停低吸" : guard.level === "caution" ? "低吸谨慎" : null) : null,
-      tone: guard?.level === "pause" ? "bg-red-500/15 text-red-500"
-        : guard?.level === "caution" ? "bg-amber-500/15 text-amber-600" : "bg-secondary text-muted-foreground",
-      show: !!data?.tpoints,
+      key: "swing", label: "波段",
+      badge: swingRead?.ok ? swingRead.trendLabel : null,
+      tone: swingRead?.trend === "up" ? "bg-red-500/15 text-up"
+        : swingRead?.trend === "down" ? "bg-emerald-500/15 text-down" : "bg-secondary text-muted-foreground",
+      show: !!data?.swing?.ok,
     },
   ];
   const cardTabs = allTabs.filter((t) => t.show);
@@ -1292,14 +1213,8 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
           tp={data?.tpoints ?? null} price={data?.quote?.price ?? null} decimals={decimals} guard={guard} />
       )}
 
-      {/* 做 T 助手：先确认底仓 → 触点了问真实成交 → 按底仓推收益 */}
-      {tab === "tassist" && (
-        <TAssistant
-          tp={data?.tpoints ?? null} kind={data?.kind ?? null} code={code} decimals={decimals} guard={guard}
-          pos={myPos} baseQty={baseQty} planN={planN} setPlan={setPlan} suggestQty={suggestQty}
-          baseForm={baseForm} setBaseForm={setBaseForm} busy={tBusy}
-          onSubmitBase={() => void submitBase()} />
-      )}
+      {/* 波段：这根 K 线在走什么结构、现在处在哪、关键位在哪 */}
+      {tab === "swing" && <SwingCard read={swingRead} decimals={decimals} />}
     </div>
   );
 }

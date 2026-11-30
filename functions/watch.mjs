@@ -172,19 +172,20 @@ export function buildSwingLine({ bars = [], scale = 5, startIndex = 0 } = {}) {
     const b = clean[i].b;
     const threshold = Math.max(atr[i] * SWING_CONFIG.atrK, b.close * pct);
     thresholdPct = threshold / b.close * 100;
-    // 先判断反向是否成立，再更新同方向极值：避免同一根长上下影线同时确认两个拐点。
-    if (dir > 0 && extreme.price - b.low >= threshold) {
+    // 顺序很重要：先把同方向的极值更新到这一根（冲高回落/插针那根本身就是真拐点），
+    // 再判断反向够不够阈值。拐点必须记在「更早的那根」上（extreme.i < i），
+    // 这样同一根长影线不会同时确认两个拐点，波段点下标也严格递增。
+    if (dir > 0 && b.high > extreme.price) extreme = { i, price: b.high };
+    else if (dir < 0 && b.low < extreme.price) extreme = { i, price: b.low };
+
+    if (dir > 0 && extreme.i < i && extreme.price - b.low >= threshold) {
       confirmed.push(point(extreme.i, extreme.price, "high", true));
       dir = -1;
       extreme = { i, price: b.low };
-    } else if (dir < 0 && b.high - extreme.price >= threshold) {
+    } else if (dir < 0 && extreme.i < i && b.high - extreme.price >= threshold) {
       confirmed.push(point(extreme.i, extreme.price, "low", true));
       dir = 1;
       extreme = { i, price: b.high };
-    } else if (dir > 0 && b.high > extreme.price) {
-      extreme = { i, price: b.high };
-    } else if (dir < 0 && b.low < extreme.price) {
-      extreme = { i, price: b.low };
     }
   }
 
@@ -199,6 +200,145 @@ export function buildSwingLine({ bars = [], scale = 5, startIndex = 0 } = {}) {
     points,
     thresholdPct: round(thresholdPct, 2),
     note: "波段线按历史极值确认，会随新 K 线回改未确认段；不构成投资建议。",
+  };
+}
+
+// ---------- 波段解读 ----------
+// 输入就是 buildSwingLine 的拐点，把「结构 + 位置 + 关键位 + 历史波幅」翻译成人话。
+export const SWING_READ_NOTE = "波段结构按历史拐点读，末段未确认会随新 K 线回改；不构成投资建议。";
+
+const pctOf = (a, b) => (a == null || b == null || !a ? null : ((b - a) / a) * 100);
+
+export function buildSwingRead({ swing = null, bars = [], price = null, scale = 5 } = {}) {
+  const fail = (reason) => ({ ok: false, reason, scale, note: SWING_READ_NOTE });
+  const pts = (swing?.points ?? []).filter((p) =>
+    p && Number.isFinite(p.price) && Number.isInteger(p.i) && (p.kind === "high" || p.kind === "low"));
+  if (!swing?.ok || pts.length < 3) return fail("拐点还不够（至少 3 个）才能读出波段结构");
+  const lastBar = bars[bars.length - 1];
+  const px = Number.isFinite(price) ? price : (Number.isFinite(lastBar?.close) ? lastBar.close : null);
+  if (px == null || !(px > 0)) return fail("没有现价，读不出当前位置");
+
+  // 段：相邻拐点之间。最后一根拐点是「未确认的当前极值」，所以最后一段用现价当终点重算。
+  const legs = [];
+  for (let k = 1; k < pts.length; k++) {
+    const a = pts[k - 1];
+    const b = pts[k];
+    const isTail = k === pts.length - 1 && !b.confirmed;
+    const to = isTail ? px : b.price;
+    legs.push({
+      from: a.price,
+      to,
+      fromKind: a.kind,
+      toKind: b.kind,
+      t0: a.t,
+      t1: b.t,
+      i0: a.i,
+      i1: b.i,
+      pct: round(pctOf(a.price, to), 2),
+      bars: Math.max(1, b.i - a.i),
+      dir: to >= a.price ? "up" : "down",
+      confirmed: b.confirmed && !isTail,
+      current: isTail,
+    });
+  }
+  // 已确认的段才用来做统计（末段会回改，算平均波幅会飘）
+  const done = legs.filter((l) => l.confirmed);
+  const amps = done.map((l) => Math.abs(l.pct));
+  const stats = {
+    legs: legs.length,
+    confirmedLegs: done.length,
+    upLegs: done.filter((l) => l.dir === "up").length,
+    downLegs: done.filter((l) => l.dir === "down").length,
+    avgAmpPct: amps.length ? round(amps.reduce((a, b) => a + b, 0) / amps.length, 2) : null,
+    maxAmpPct: amps.length ? round(Math.max(...amps), 2) : null,
+    minAmpPct: amps.length ? round(Math.min(...amps), 2) : null,
+    avgBars: done.length ? Math.round(done.reduce((a, b) => a + b.bars, 0) / done.length) : null,
+  };
+
+  const highs = pts.filter((p) => p.kind === "high");
+  const lows = pts.filter((p) => p.kind === "low");
+  const lastHigh = highs[highs.length - 1] ?? null;
+  const prevHigh = highs[highs.length - 2] ?? null;
+  const lastLow = lows[lows.length - 1] ?? null;
+  const prevLow = lows[lows.length - 2] ?? null;
+
+  let trend = "range";
+  if (lastHigh && prevHigh && lastLow && prevLow) {
+    // 0.4% 容差：只比上一个小高点高一点点，本质还是震荡，别硬说成「结构抬高」
+    const tol = 0.004;
+    const higher = lastHigh.price > prevHigh.price * (1 + tol) && lastLow.price > prevLow.price * (1 + tol);
+    const lower = lastHigh.price < prevHigh.price * (1 - tol) && lastLow.price < prevLow.price * (1 - tol);
+    if (higher) trend = "up";
+    else if (lower) trend = "down";
+  } else {
+    const dirs = legs.map((l) => l.dir);
+    if (dirs.length >= 2 && dirs[dirs.length - 1] === "up" && dirs[dirs.length - 2] === "up") trend = "up";
+    else if (dirs.length >= 2 && dirs[dirs.length - 1] === "down" && dirs[dirs.length - 2] === "down") trend = "down";
+  }
+  const trendLabel = trend === "up" ? "上升波段" : trend === "down" ? "下降波段" : "震荡区间";
+
+  // 现价在「最近一个低点—高点」之间的位置，以及上一段被回吐了多少
+  const hi = lastHigh ? lastHigh.price : null;
+  const lo = lastLow ? lastLow.price : null;
+  const span = hi != null && lo != null && hi > lo ? hi - lo : null;
+  const positionPct = span ? round(clamp1((px - lo) / span) * 100, 0) : null;
+  const lastUpLeg = [...legs].reverse().find((l) => l.dir === "up" && hi != null);
+  const upFrom = lastUpLeg ? lastUpLeg.from : lo;
+  const retracePct = hi != null && upFrom != null && hi > upFrom
+    ? round(clamp1((hi - px) / (hi - upFrom)) * 100, 0) : null;
+  // 下降结构里该看「从低点反弹了多少」，而不是「从高点回撤多少」
+  const reboundPct = span ? round(clamp1((px - lo) / span) * 100, 0) : null;
+  const current = {
+    dir: legs[legs.length - 1]?.dir ?? null,
+    pct: legs[legs.length - 1]?.pct ?? null,
+    bars: legs[legs.length - 1]?.bars ?? null,
+    current: true,
+    positionPct,
+    retracePct,
+    reboundPct,
+  };
+
+  const f = (v) => (v == null ? "--" : Number(v).toFixed(2));
+  let headline;
+  let advice;
+  if (trend === "up") {
+    headline = `上升波段 · 高点${lastHigh && prevHigh ? (lastHigh.price > prevHigh.price ? "抬高" : "走平") : "待定"}` +
+      `${lastLow && prevLow ? (lastLow.price > prevLow.price ? "、低点抬高" : "、低点未抬高") : ""}` +
+      `${retracePct != null ? ` · 回撤 ${retracePct}%` : ""}`;
+    advice = retracePct != null && retracePct <= 50
+      ? `回撤${retracePct <= 20 ? "很小" : "不到一半"}，结构没坏：${f(lo)} 一带是这段的支撑，不破就还是上升波段；跌破才按走坏处理。`
+      : `已经回吐 ${retracePct ?? "--"}%，快到 ${f(lo)} 了：先看这个低点能不能站住，站不住就按震荡/下降处理，别急着补。`;
+  } else if (trend === "down") {
+    headline = `下降波段 · 高点压低、低点下移${reboundPct != null ? ` · 现价距低点 +${reboundPct}%` : ""}`;
+    advice = `反弹到 ${f(hi)} 附近先减，别在下降结构里接刀；跌破 ${f(lo)} 说明还在往下走，站上 ${f(hi)} 才谈结构转强。`;
+  } else {
+    headline = `震荡区间 ${f(lo)}—${f(hi)}${positionPct != null ? ` · 现价在区间 ${positionPct}% 位置` : ""}`;
+    advice = `在 ${f(lo)}—${f(hi)} 之间来回：靠下沿低吸、靠上沿高抛，别在中间追。`;
+  }
+  // 这一波和历史平均比，是大是小
+  const lastAmp = Math.abs(legs[legs.length - 1]?.pct ?? 0);
+  const amplitudeNote = stats.avgAmpPct && lastAmp > 0
+    ? `这一段走了 ${round(lastAmp, 2)}%，是平均波段（${stats.avgAmpPct}%）的 ${round(lastAmp / stats.avgAmpPct, 2)} 倍`
+    : null;
+
+  return {
+    ok: true,
+    scale,
+    price: px,
+    trend,
+    trendLabel,
+    headline,
+    advice,
+    amplitudeNote,
+    levels: {
+      support: lastLow ? { price: lastLow.price, i: lastLow.i, t: lastLow.t } : null,
+      resistance: lastHigh ? { price: lastHigh.price, i: lastHigh.i, t: lastHigh.t } : null,
+    },
+    current,
+    legs: legs.slice(-4).reverse(),
+    stats,
+    thresholdPct: swing.thresholdPct ?? null,
+    note: SWING_READ_NOTE,
   };
 }
 

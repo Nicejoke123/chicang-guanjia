@@ -18,7 +18,7 @@ import {
   industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
 import {
-  buildForecast, buildTPoints, buildSwingLine, buildWatchSignals, buildTGuard, classifyCode,
+  buildForecast, buildTPoints, buildSwingLine, buildSwingRead, buildWatchSignals, buildTGuard, classifyCode,
   supportResistance, INDEX_PRESETS, SECTOR_PROXIES,
 } from "./watch.mjs";
 
@@ -125,6 +125,7 @@ async function watchPayload(code, scale) {
     atr: forecast.indicators?.atr ?? null,
     kind,
   });
+  const swing = buildSwingLine({ bars: swingBars, scale, startIndex: swingStart });
   const signals = buildWatchSignals({
     bars,
     quote: q,
@@ -158,7 +159,8 @@ async function watchPayload(code, scale) {
     },
     candles: bars,
     ma: maLines(bars),
-    swing: buildSwingLine({ bars: swingBars, scale, startIndex: swingStart }),
+    swing,
+    swingRead: buildSwingRead({ swing, bars: swingBars, price: q?.price ?? null, scale }),
     forecast,
     tpoints,
     signals,
@@ -208,6 +210,7 @@ async function fundWatchPayload(code) {
   const price = q?.price ?? lastBar.close;
   const prevClose = q?.prevClose ?? (bars.length > 1 ? bars[bars.length - 2].close : price);
   const levels = supportResistance({ bars: bars.slice(-120), dailyBars: bars, vwap: null, price });
+  const swing = buildSwingLine({ bars, scale: 240 });
   const payload = {
     ok: true,
     code,
@@ -235,7 +238,8 @@ async function fundWatchPayload(code) {
     },
     candles: bars,
     ma: maLines(bars),
-    swing: buildSwingLine({ bars, scale: 240 }),
+    swing,
+    swingRead: buildSwingRead({ swing, bars, price, scale: 240 }),
     forecast: {
       ok: false,
       price,

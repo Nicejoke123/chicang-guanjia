@@ -604,6 +604,61 @@ export type WatchSwingLine = {
   note: string;
 };
 
+/** 波段一段（相邻拐点之间） */
+export type WatchSwingLeg = {
+  from: number;
+  to: number;
+  fromKind: "high" | "low";
+  toKind: "high" | "low";
+  t0: string;
+  t1: string;
+  i0: number;
+  i1: number;
+  pct: number | null;
+  bars: number;
+  dir: "up" | "down";
+  confirmed: boolean;
+  current: boolean;
+};
+
+export type WatchSwingLevel = { price: number; i: number; t: string } | null;
+
+/** 波段解读：这根 K 线在走什么结构、现价处在哪、关键位在哪 */
+export type WatchSwingRead = {
+  ok: boolean;
+  reason?: string;
+  scale: number;
+  price?: number;
+  trend: "up" | "down" | "range";
+  trendLabel: string;
+  headline: string;
+  advice: string;
+  amplitudeNote?: string | null;
+  levels: { support: WatchSwingLevel; resistance: WatchSwingLevel };
+  current: {
+    dir: "up" | "down" | null;
+    pct: number | null;
+    bars: number | null;
+    positionPct: number | null;
+    retracePct: number | null;
+    reboundPct: number | null;
+  };
+  legs: WatchSwingLeg[];
+  stats: {
+    legs: number;
+    confirmedLegs: number;
+    upLegs: number;
+    downLegs: number;
+    avgAmpPct: number | null;
+    maxAmpPct: number | null;
+    minAmpPct: number | null;
+    avgBars: number | null;
+  };
+  thresholdPct: number | null;
+  note: string;
+};
+
+/** 波段一段（相邻拐点之间） */
 export type WatchVote = {
   key: string;
   label: string;
@@ -690,6 +745,9 @@ export type WatchData = {
   candles: WatchBar[];
   ma: Record<string, (number | null)[]>;
   swing?: WatchSwingLine | null;
+  /** 波段解读（人话版：结构 / 位置 / 关键位 / 历史波幅） */
+  swingRead?: WatchSwingRead | null;
+  /** 波段解读（人话版：结构 / 位置 / 关键位 / 历史波幅） */
   tpoints?: WatchTPoints | null;
   forecast: {
     ok: boolean;
