@@ -5,11 +5,34 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { timingSafeEqual } from "node:crypto";
 import { createMysqlSupabase } from "./mysql-supabase.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 80);
 const MAX_BODY = 1024 * 1024;
+
+// 访问口令（可选）：设了 APP_PASSWORD 才启用 HTTP Basic 鉴权；不设则行为与以前完全一致。
+// 用 Basic 而不是自己写登录页：浏览器弹原生登录框、前端零改动、API 与静态资源一起挡住。
+// 用户名不校验（随便填），只比对密码；/healthz 永远放行，方便探活与部署自检。
+const APP_PASSWORD = process.env.APP_PASSWORD || "";
+const AUTH_DISABLED_PATHS = new Set(["/healthz"]);
+
+function passwordOk(req) {
+  const raw = req.headers.authorization || "";
+  if (!raw.toLowerCase().startsWith("basic ")) return false;
+  let decoded = "";
+  try {
+    decoded = Buffer.from(raw.slice(6).trim(), "base64").toString("utf8");
+  } catch {
+    return false;
+  }
+  const sep = decoded.indexOf(":");
+  if (sep < 0) return false;
+  const given = Buffer.from(decoded.slice(sep + 1), "utf8");
+  const want = Buffer.from(APP_PASSWORD, "utf8");
+  return given.length === want.length && timingSafeEqual(given, want);
+}
 
 function resolveFirst(candidates) {
   for (const c of candidates) {
@@ -159,6 +182,15 @@ const MAIN = (async () => {
       if (u.pathname === "/healthz") {
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
         res.end(JSON.stringify({ ok: true, mode }));
+        return;
+      }
+      if (APP_PASSWORD && !AUTH_DISABLED_PATHS.has(u.pathname) && !passwordOk(req)) {
+        res.writeHead(401, {
+          "www-authenticate": 'Basic realm="chicang-guanjia", charset="UTF-8"',
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end("需要访问口令\n");
         return;
       }
       if (u.pathname === "/functions/v1/app") {
