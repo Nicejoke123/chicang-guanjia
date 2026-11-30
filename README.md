@@ -167,6 +167,6 @@ curl -s http://127.0.0.1:8082/healthz    # {"ok":true,"mode":"mysql"}
   1) `cd frontend && pnpm exec tsc --noEmit && pnpm exec vite build --mode production`；
   2) `rm -rf ../dist && cp -r dist ../dist`（根 `dist/` 是唯一部署产物，必须一起提交）；
   3) `git push origin main` → GitHub Actions 自动 SSH 到 ECS 执行 `docker build` + 重建容器（约 20 秒，期间会短暂中断）；
-  4) 部署完成后强刷页面（Ctrl+Shift+R），页脚「构建 YYYY-MM-DD HH:mm」可核对版本。
+  4) 部署完成后强刷页面（Ctrl+Shift+R）；页脚「构建 YYYY-MM-DD HH:mm」是**线上镜像的构建时间**（取自 `GET /version`，`curl http://120.26.36.114:8082/version` 可直接看），格式对得上就说明这次 push 真的生效了。
   5) 想确认是否成功：`workbench exec --command "cd /root/chicang && git log --oneline -1"` 应等于本地 `HEAD`；或看 GitHub 仓库的 Actions 页。
 - `DB_DEV=memory` 只是本地冒烟测试模式（node:sqlite），线上请不要设置。

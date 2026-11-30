@@ -1204,6 +1204,19 @@ docker run -d --name chicang --restart unless-stopped --network cc-net -p 8082:8
 - **回滚**：`cd /root/chicang && git reset --hard <旧 sha> && bash /root/auto-deploy.sh chicang-guanjia`；
 - **备份**：`docker exec cc-mysql mysqldump -uroot -p*** --single-transaction chicang | gzip > /root/backups/chicang-$(date +%Y%m%d-%H%M%S).sql.gz`（首次已做：`chicang-20261130-095704.sql.gz`，8 张表）。
 
+#### 9.1.1 构建时间戳：页脚「构建 YYYY-MM-DD HH:mm」到底是谁的时间
+
+以前页脚读的是 `__BUILD_ID__`（Vite `define` 注入），**是「前端源码打包那一刻」的本地时间**——不重建 `dist/` 就永远不变，push 后容易误判成「没部署」。
+
+现在改成**线上镜像的构建时间**：
+
+- `Dockerfile` 在 `COPY dist/` **之后**执行 `RUN node -e … > /app/build-time.txt`（`+08:00` 硬编码：alpine 镜像无 tzdata，中国无夏令时），所以「dist 变了才重新生成」；内容没变时该层命中缓存，时间保持上次构建时刻（这本身就是事实）。
+- `server.mjs` 顺序取值：`BUILD_TIME` 环境变量 → `/app/build-time.txt` → 进程启动时间（本地直跑兜底）。
+- 新增 `GET /version` → `{ok, build_time, started_at, mode}`，与 `/healthz` 一样免口令（口令开启时也能用来核对线上版本）。
+- 前端 `App.tsx` 启动时 `fetch("/version")`，取到就覆盖页脚两处「构建 …」（桌面侧栏 + 页面底部）；取不到（本地 vite dev / 旧版服务）保持常量，不影响使用。
+
+判读方式：把页脚的「构建」时间和现在时间对比——`10:06` 就是 2026-11-30 10:06 那次镜像构建；若你刚 push 完页面还显示旧时间，先强刷，再 `curl http://120.26.36.114:8082/version` 确认服务端值。
+
 **域名**：ECS 在大陆，域名须 ICP 备案（要求包年包月实例 + 主体证件，审核 7–20 个工作日）；当前是 `ecs: trial` 按量实例，不具备案资格，因此先用 `IP:8082` 访问。若要上域名/HTTPS，需先换可备案实例或改用香港节点。
 
 ### 9.2 环境变量
