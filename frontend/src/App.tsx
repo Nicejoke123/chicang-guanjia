@@ -198,6 +198,23 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [addSignal, setAddSignal] = useState(0);
   const [theme, setTheme] = useState<Theme>(readTheme);
+  // 页脚构建时间：优先用线上镜像的构建时间（/version），拿不到才退回前端打包时的常量
+  const [buildStamp, setBuildStamp] = useState<string>(__BUILD_ID__);
+
+  useEffect(() => {
+    let alive = true;
+    fetch("/version", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((v: { build_time?: string } | null) => {
+        if (alive && v && typeof v.build_time === "string" && v.build_time) setBuildStamp(v.build_time);
+      })
+      .catch(() => {
+        /* 本地 vite dev 或旧版本服务没有该接口：保持常量，不打扰用户 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // 主题落到 <html data-theme>，顺带更新移动端浏览器地址栏颜色
   useEffect(() => {
@@ -315,7 +332,7 @@ export default function App() {
         </nav>
         <p className="mt-auto text-[10px] leading-relaxed text-muted-foreground">
           规则引擎基于公开行情计算，仅供参考
-          <span className="mt-1 block opacity-70">构建 {__BUILD_ID__}</span>
+          <span className="mt-1 block opacity-70">构建 {buildStamp}</span>
         </p>
       </aside>
 
@@ -390,7 +407,7 @@ export default function App() {
 
       <footer className="mx-auto w-full max-w-lg px-4 pb-5 pt-3 text-center text-[10px] leading-relaxed text-muted-foreground md:max-w-2xl lg:max-w-5xl lg:pb-8 2xl:max-w-7xl">
         建议由规则引擎基于公开行情计算，仅供参考，不构成投资建议；场外基金净值为 T+1 确认价，积存金基准价与银行成交价存在价差
-        <span className="mt-1 block text-muted-foreground/75">构建 {__BUILD_ID__}</span>
+        <span className="mt-1 block text-muted-foreground/75">构建 {buildStamp}</span>
       </footer>
       </div>
       <Toaster position="top-center" theme={theme} />

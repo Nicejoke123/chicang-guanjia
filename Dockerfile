@@ -9,6 +9,9 @@ COPY package.json ./
 RUN npm install --omit=dev
 COPY functions/ ./functions/
 COPY dist/ ./dist/
+# 构建时间戳（页脚「构建 YYYY-MM-DD HH:mm」= 本镜像构建时刻，+08:00 硬编码因为 alpine 无 tzdata、中国无夏令时）。
+# 放在 COPY dist 之后：dist 变了才重新生成；没变就复用缓存层，时间自然也还是那次构建的时间。
+RUN node -e "const p=n=>String(n).padStart(2,'0'),d=new Date(Date.now()+288e5);console.log([d.getUTCFullYear(),p(d.getUTCMonth()+1),p(d.getUTCDate())].join('-')+' '+[p(d.getUTCHours()),p(d.getUTCMinutes())].join(':'))" > /app/build-time.txt
 COPY server.mjs mysql-supabase.mjs memory-pool.mjs schema.sql ./
 ENV PORT=80 STATIC_DIR=/app/dist NODE_ENV=production
 EXPOSE 80

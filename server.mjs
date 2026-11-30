@@ -16,7 +16,25 @@ const MAX_BODY = 1024 * 1024;
 // 用 Basic 而不是自己写登录页：浏览器弹原生登录框、前端零改动、API 与静态资源一起挡住。
 // 用户名不校验（随便填），只比对密码；/healthz 永远放行，方便探活与部署自检。
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
-const AUTH_DISABLED_PATHS = new Set(["/healthz"]);
+const AUTH_DISABLED_PATHS = new Set(["/healthz", "/version"]);
+
+// 构建信息：镜像构建时 Dockerfile 把时间写进 /app/build-time.txt；本地直跑没有该文件，退回进程启动时间。
+// 页面页脚显示的是「线上镜像的构建时间」，也就是这次部署真正生效的时刻（不是前端源码打包时间）。
+const STARTED_AT = new Date();
+const fmtStamp = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ` +
+  `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+function readBuildStamp() {
+  if (process.env.BUILD_TIME) return process.env.BUILD_TIME.trim();
+  try {
+    const t = fs.readFileSync(path.join(here, "build-time.txt"), "utf8").trim();
+    if (t) return t;
+  } catch {
+    /* 没有镜像内的构建戳：用启动时间兜底 */
+  }
+  return fmtStamp(STARTED_AT);
+}
+const BUILD_STAMP = readBuildStamp();
 
 function passwordOk(req) {
   const raw = req.headers.authorization || "";
@@ -182,6 +200,11 @@ const MAIN = (async () => {
       if (u.pathname === "/healthz") {
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
         res.end(JSON.stringify({ ok: true, mode }));
+        return;
+      }
+      if (u.pathname === "/version") {
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ ok: true, build_time: BUILD_STAMP, started_at: fmtStamp(STARTED_AT), mode }));
         return;
       }
       if (APP_PASSWORD && !AUTH_DISABLED_PATHS.has(u.pathname) && !passwordOk(req)) {
