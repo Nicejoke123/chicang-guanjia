@@ -235,8 +235,13 @@ function TPointsCard({ tp, price, decimals, guard }: {
       )}
 
       <p className="mt-1.5 text-[11px] leading-relaxed">
-        <span className="mr-1 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">建议</span>
+        <span className="mr-1 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">
+          建议{guard?.buyAllowed === false ? "（低吸已暂停）" : ""}
+        </span>
         {tp.advice}
+        {guard?.buyAllowed === false && (
+          <span className="text-muted-foreground"> —— 低吸这一侧今天先不做，别等接回了；闸门解除（量能回来、抛压减轻、大盘转稳）再看。</span>
+        )}
       </p>
       <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{tp.note}</p>
     </div>
