@@ -530,7 +530,7 @@ export function CandleChart({
             <rect x={geo.pad.l} y={geo.y(geo.shownTpHigh)}
               width={Math.max(0, width - geo.pad.l - geo.pad.r)}
               height={Math.max(1, geo.y(geo.shownTpLow) - geo.y(geo.shownTpHigh))}
-              fill="var(--primary)" opacity={0.05} />
+              fill="var(--primary)" opacity={0.07} />
           )}
           {/* 日内 T 点：低吸 / 高抛（比支撑压力更粗、更长的虚线，一眼能分出来） */}
           {geo.shownTpLow != null && (

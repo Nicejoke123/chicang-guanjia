@@ -363,7 +363,7 @@ function TAssistant({
 
       {/* 2) 按底仓推算：这一趟能赚多少 */}
       <div className="mt-2 rounded-lg border border-border bg-card/70 p-2.5">
-        <p className="text-[11px] font-medium">③ 按 {qty > 0 ? `${qty} 份` : "你的份数"}推算</p>
+        <p className="text-[11px] font-medium">② 按 {qty > 0 ? `${qty} 份` : "你的份数"}推算</p>
         {qty > 0 ? (
           <p className="num mt-1 text-[11px] leading-relaxed text-muted-foreground">
             高抛 {qty} 份 ≈ 到手 <span className="text-foreground">{sellCash.toFixed(2)}</span> 元 ·
