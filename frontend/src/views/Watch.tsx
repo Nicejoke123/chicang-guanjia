@@ -503,6 +503,11 @@ const STANCE_TONE: Record<string, string> = {
   neutral: "border-border bg-secondary/60 text-muted-foreground",
 };
 
+// 播报去重放在模块级：页面每 15 秒刷新一次，若只在组件内用 ref，
+// 组件重挂（切标的/重新渲染）后就会忘掉「已经提示过」，导致同一句话反复弹。
+const toastShown = new Map<string, number>();
+const TOAST_COOLDOWN_MS = 3 * 60 * 1000;
+
 const VOL_TONE: Record<string, string> = {
   heavy_shrink: "text-amber-600",
   shrink: "text-amber-600/90",
@@ -518,15 +523,14 @@ function SignalsCard({ sig, notifyOn, onToggleNotify, code }: {
   code: string;
 }) {
   // 同一条提示 3 分钟内只弹一次（页面每 15 秒刷新一次，否则会一直弹）
-  const shownRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     if (!notifyOn || !sig?.alerts?.length) return;
     const now = Date.now();
     for (const a of sig.alerts) {
       if (a.level !== "alert" && a.level !== "warn") continue;
       const key = `${code}:${a.key}`;
-      if (now - (shownRef.current.get(key) ?? 0) < 3 * 60 * 1000) continue;
-      shownRef.current.set(key, now);
+      if (now - (toastShown.get(key) ?? 0) < TOAST_COOLDOWN_MS) continue;
+      toastShown.set(key, now);
       toast(a.title, { description: a.detail, id: key, duration: 7000 });
     }
   }, [sig, notifyOn, code]);
