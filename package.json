@@ -2,7 +2,7 @@
   "name": "chicang-guanjia-cloudrun",
   "private": true,
   "type": "module",
-  "description": "持仓管家 · 微信云托管部署包（静态前端 + Node API + MySQL）",
+  "description": "持仓管家 · 单容器部署包（静态前端 + Node API + MySQL），生产跑在阿里云 ECS",
   "engines": {
     "node": ">=22"
   },

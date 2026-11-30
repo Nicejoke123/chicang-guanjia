@@ -1,6 +1,7 @@
 #!/bin/bash
-# 微信云托管「代码模式」代码包打包脚本
-# 用法：bash deploy/cloudrun/pack.sh   → 生成仓库根 chicang-cloudrun.zip（文件平铺，含 Dockerfile）
+# ⚠️ 已停用（2026-11-30）：微信云托管到期，生产已迁到阿里云 ECS，push main 即自动部署。
+#    本脚本仅为历史保留，不要再用它生成代码包去云托管控制台上传。
+# 历史用法：bash deploy/cloudrun/pack.sh → 生成仓库根 chicang-cloudrun.zip（文件平铺，含 Dockerfile）
 set -euo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 

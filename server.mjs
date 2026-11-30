@@ -1,4 +1,4 @@
-// 持仓管家 · 微信云托管服务入口
+// 持仓管家 · 服务入口（生产部署在阿里云 ECS 的 Docker 容器里）
 // 单容器同时提供：静态前端（dist/）+ 业务 API（/functions/v1/app，复用 functions/handler.mjs）。
 // 存储使用 MySQL（mysql2 连接池）；DB_DEV=memory 为本地冒烟模式（node:sqlite，勿上线）。
 import http from "node:http";

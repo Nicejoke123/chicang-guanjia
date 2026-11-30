@@ -1,4 +1,4 @@
-# 微信云托管 · 持仓管家
+# 持仓管家 · 运行时镜像（生产：阿里云 ECS，docker run -p 8082:80）
 # 构建上下文 = Dockerfile 所在目录（chicang-guanjia/），与本目录文件平铺对应
 # 基础镜像钉住 digest（2026-10-12 取自 hub.docker.com node:22-alpine）：
 # 该标签 2026-09-23 被官方重推，云托管缓存中的旧层 blob 已被回收（blob unknown to registry），

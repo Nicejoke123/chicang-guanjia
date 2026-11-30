@@ -1,27 +1,38 @@
-# 持仓管家 · 微信云托管部署说明
+# 持仓管家 · 部署与使用说明
 
-单容器同时提供静态前端与业务 API（同一套 `functions/handler.mjs` 业务代码，存储层从 Supabase 换成了 MySQL）。可以直接在微信云托管「代码模式」上传现成代码包 `chicang-cloudrun.zip` 部署；本目录同时保留了源文件，改代码后用 `sh deploy/cloudrun/pack.sh` 重新打包。
+单容器同时提供静态前端与业务 API（同一套 `functions/handler.mjs` 业务代码，存储层从 Supabase 换成了 MySQL）。
+
+**生产环境：阿里云 ECS（`cn-hangzhou`）· `http://120.26.36.114:8082`**，发布方式是 **push 到 `main` 即自动部署**（GitHub Actions → SSH → 服务器 `docker build` + 重建容器，约 20 秒）。
+
+> 微信云托管于 **2026-11-30 到期停用**，`chicang-cloudrun.zip` 与 `deploy/cloudrun/pack.sh` 仅作历史保留，不再使用。域名因未 ICP 备案暂不可用，先用 IP + 端口访问（详见 §九「部署与运维」）。
 
 ## 一、准备 MySQL
 
-在云托管的 MySQL 实例（或你自己的 MySQL）里：
+生产库是 ECS 上同机运行的 MySQL 8.0 容器（`cc-mysql`，库 `chicang`），也可以换成你自己的 MySQL：
 
 1. 新建一个独立数据库，例如 `chicang`（字符集 utf8mb4）；
-2. 在该库中执行本目录的 `schema.sql`（控制台 DML 或 mysql 客户端均可），共 8 张表。
+2. 在该库中执行本目录的 `schema.sql`（实用工具或 mysql 客户端均可），共 8 张表。
 
 只建库和建表，不写入任何业务数据；用户、持仓、快照都会在使用时自动生成。
 
 ## 二、创建服务（可以和现有项目在同一环境）
 
-微信云托管控制台 → 你的服务环境 → **新建服务**（服务名例如 `chicang-guanjia`）：
+首次部署在服务器上做（之后一律靠 push 自动完成）：
 
-- 部署方式：代码模式 → 上传本地压缩包 → 选仓库根的 `chicang-cloudrun.zip`；
-- 构建：Dockerfile（包内已带，node:22-alpine，仅依赖 mysql2）；
-- 监听端口：**80**；
-- 健康检查路径（如有该项）：`/healthz`；
-- 实例数：最低保留 0 即可（数据都在 MySQL，冷启动不丢数据；在意首响应速度可设常驻 1）。
+```bash
+# 1) 拉代码（部署用 SSH 别名，与 GitHub Actions 同一个 key）
+git clone git@github-chicang:Nicejoke123/chicang-guanjia.git /root/chicang && cd /root/chicang
+# 2) 构建镜像
+docker build -t chicang:local .
+# 3) 起容器（容器内监听 80，映射到宿主机 8082；宿主 80 端口已被 libretv 占用）
+docker run -d --name chicang --restart unless-stopped --network cc-net -p 8082:80 \
+  -e TZ=Asia/Shanghai -e DB_HOST=cc-mysql -e DB_PORT=3306 -e DB_USER=root \
+  -e DB_PASSWORD=*** -e DB_NAME=chicang -e NODE_ENV=production chicang:local
+# 4) 自检
+curl -s http://127.0.0.1:8082/healthz    # {"ok":true,"mode":"mysql"}
+```
 
-同一环境里已有别的项目没关系——云托管按「服务」隔离，本应用作为一个独立服务部署，互不影响。
+健康检查路径 `/healthz`；容器 `restart unless-stopped`，开机自启。
 
 ## 三、配置数据库环境变量
 
@@ -152,10 +163,10 @@
 
 - **访问信任模型**：姓名只是数据分隔，不是访问控制。开启公网访问后，拿到链接的人输入姓名即可看到对应数据。当前设计面向「两个人私下使用」；如需更强隔离，后续可加简单口令或微信登录。
 - 所有建议由规则引擎生成，仅供参考，不构成投资建议。
-- 前端更新流程（**push 到 GitHub 不会自动上线**，必须重新部署）：
+- **前端更新流程（push 即上线）**：
   1) `cd frontend && pnpm exec tsc --noEmit && pnpm exec vite build --mode production`；
-  2) `rm -rf ../dist && cp -r dist ../dist`（根 `dist/` 是唯一部署产物）；
-  3) `bash deploy/cloudrun/pack.sh` 生成仓库根 `chicang-cloudrun.zip`（脚本会自检 dist 与 functions 是否齐）；
-  4) 云托管控制台 → 该服务 → 版本管理/部署 → 上传 `chicang-cloudrun.zip` 发布；若用 **Git 部署**模式，则在控制台点「重新部署」让它按 `Dockerfile` 从 `main` 构建。
-  5) 部署完成后强刷页面（Ctrl+Shift+R）。
+  2) `rm -rf ../dist && cp -r dist ../dist`（根 `dist/` 是唯一部署产物，必须一起提交）；
+  3) `git push origin main` → GitHub Actions 自动 SSH 到 ECS 执行 `docker build` + 重建容器（约 20 秒，期间会短暂中断）；
+  4) 部署完成后强刷页面（Ctrl+Shift+R），页脚「构建 YYYY-MM-DD HH:mm」可核对版本。
+  5) 想确认是否成功：`workbench exec --command "cd /root/chicang && git log --oneline -1"` 应等于本地 `HEAD`；或看 GitHub 仓库的 Actions 页。
 - `DB_DEV=memory` 只是本地冒烟测试模式（node:sqlite），线上请不要设置。

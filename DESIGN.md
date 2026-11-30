@@ -55,7 +55,7 @@
 | 后端 | 自写 `node:http` 单容器服务 `server.mjs`（静态文件 + API 桥接） |
 | 业务 | `functions/handler.mjs`（路由+业务）、`functions/quotes.mjs`（行情）、`functions/rules.mjs`（规则，纯函数） |
 | 存储 | MySQL（mysql2 连接池），通过 `mysql-supabase.mjs` 的 **supabase-js 兼容查询层**访问 |
-| 部署 | 微信云托管（CloudRun），单容器，端口 80 |
+| 部署 | 阿里云 ECS（`cn-hangzhou`，`http://120.26.36.114:8082`），Docker 单容器；push 即自动部署（§9.1）。微信云托管已于 2026-11-30 到期停用 |
 | 外部数据 | 腾讯行情、新浪（黄金/日线/申万行业成分股）、东方财富基金 API、京东金行情聚合（详见 §4） |
 
 ---
@@ -65,7 +65,9 @@
 ### 2.1 部署拓扑
 
 ```
-微信云托管（单容器, node:22-alpine, 端口 80）
+阿里云 ECS cn-hangzhou（Docker 单容器，容器内 node:22-alpine 端口 80 → 宿主 8082）
+│  同机另有 MySQL 8.0 容器 cc-mysql（库 chicang），走 docker 网络 cc-net
+│  发布：push main → GitHub Actions → SSH → /root/auto-deploy.sh（build + 重建容器）
 ┌──────────────────────────────────────────────────┐
 │ server.mjs (node:http)                            │
 │  ├─ /healthz                  健康检查            │
@@ -1183,21 +1185,33 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；**移动优先、≥10
 
 ## 9. 部署与运维
 
-### 9.1 部署方式（二选一）
+### 9.1 部署方式（2026-11-30 起：push 即上线）
 
-1. **代码包（推荐）**：微信云托管「代码模式」上传 `chicang-cloudrun.zip`（= 本目录平铺：server.mjs、functions/、dist/、schema.sql、迁移脚本、Dockerfile、package.json）；
-2. **Git 部署**：关联本仓库，Dockerfile 路径 `Dockerfile`（构建上下文=仓库根）。仓库须私有。
+**生产环境 = 阿里云 ECS `cn-hangzhou`（实例 `i-bp1byvgkkeo9il0w1qma`），地址 `http://120.26.36.114:8082`。**
+
+链路：`git push origin main` → GitHub Actions `.github/workflows/auto-deploy.yml`（`appleboy/ssh-action`，密钥存 repo secret `SERVER_SSH_KEY`）→ SSH 到服务器 → `bash /root/auto-deploy.sh chicang-guanjia`：
+
+```bash
+cd /root/chicang && git fetch … && git reset --hard FETCH_HEAD
+docker build -t chicang:local . && docker rm -f chicang || true
+docker run -d --name chicang --restart unless-stopped --network cc-net -p 8082:80 … chicang:local
+```
 
 - 镜像：`node:22-alpine`，仅 `npm install --omit=dev`（唯一依赖 mysql2）；
-- 端口 **80**；健康检查 `/healthz` → `{ok:true, mode:"mysql"|"memory"}`；
-- 实例数可 0（缩 0 不丢数据）；在意首响应设常驻 1。
+- 容器内监听 **80**，映射到宿主 **8082**（宿主 80 被 libretv 占用）；健康检查 `/healthz` → `{ok:true, mode:"mysql"}`；
+- 网格/数据：同机 `cc-mysql`（MySQL 8.0，库 `chicang`），容器 `cc-net` 内解析；
+- **每次部署 `docker rm -f` + 重建，有约 20 秒中断**；部署成功的判据 = 服务器 `/root/chicang` 的 HEAD 等于远端 main；
+- **回滚**：`cd /root/chicang && git reset --hard <旧 sha> && bash /root/auto-deploy.sh chicang-guanjia`；
+- **备份**：`docker exec cc-mysql mysqldump -uroot -p*** --single-transaction chicang | gzip > /root/backups/chicang-$(date +%Y%m%d-%H%M%S).sql.gz`（首次已做：`chicang-20261130-095704.sql.gz`，8 张表）。
+
+**域名**：ECS 在大陆，域名须 ICP 备案（要求包年包月实例 + 主体证件，审核 7–20 个工作日）；当前是 `ecs: trial` 按量实例，不具备案资格，因此先用 `IP:8082` 访问。若要上域名/HTTPS，需先换可备案实例或改用香港节点。
 
 ### 9.2 环境变量
 
 | 变量 | 说明 |
 | --- | --- |
 | `DB_HOST/PORT/USER/PASSWORD/NAME` | 显式数据库配置（**优先级最高**；密码只填控制台） |
-| `WX_MYSQL_ADDRESS/USER/PWD/DATABASE`（或 `MYSQL_ADDRESS/USERNAME/PASSWORD`） | 云托管自带 MySQL 自动注入，可免填 |
+| `WX_MYSQL_ADDRESS/USER/PWD/DATABASE`（或 `MYSQL_ADDRESS/USERNAME/PASSWORD`） | **历史**：微信云托管自带 MySQL 自动注入（云托管已停用，代码保留兼容） |
 | `DB_POOL_SIZE` | 连接池上限，默认 10 |
 | `PORT`（默认 80）/ `STATIC_DIR`（默认 /app/dist）/ `HANDLER_PATH` | 容器布局适配 |
 | `DB_DEV=memory` | **仅本地冒烟**（node:sqlite），禁止上线 |
@@ -1338,6 +1352,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 2026-10-22 · M11 宽基资金流 | §6.14：新 Tab「市场」+ `action=etfflow`，口径= ETF 总份额变化 × 净值（上交所官方历史份额，7 族 14 只）；三级 run_state 缓存；`frontend/scripts/m11-etfflow-e2e.mjs` 22 条断言；修「空结果跨日被当历史缓存」导致 as_of 卡在再前一天的缺陷；顺带修 m5-e2e 两条钟点敏感断言（收盘后误红）；无 DDL |
 | 2026-11-04 · M13 趋势市闸门 + 板块趋势 | §6.16：新 `action=market`（免 user_id），趋势市四档评分（3 指数 55% + 18 板块广度 45%）+ 18 个板块趋势与拐点（金叉/死叉/收复60日线/斜率翻转，最近 10 个交易日）；建议闸门：空头/偏弱（<40 分）时 F1/E1/G1 买入建议降级 watch/info 并 7 天冷却（卖出不动、同日重算幂等）；前端市场页趋势市卡片 + 板块趋势筛选、总览/信号趋势市提示、建议卡「已限流」徽标；`frontend/scripts/m13-market-e2e.mjs` 45 条 + 引擎冒烟 35 条；无 DDL |
 | 2026-11-27 · M15+++++ 看盘波段线 | §6.18-11：当前周期用 `max(1.15×ATR14, 现价×周期最小反转百分比)` 反向确认高低拐点，已确认段紫色实线、最新未确认段虚线；支持 1/5/15/30/60 分钟与日 K，1 分钟只在当天确认，场外基金按日净值识别。缩放/平移保留窗口相邻拐点并裁到价格区；图例、阈值脚注与悬停读数说明确认状态。`watch` 新增 `swing`，纯函数 `buildSwingLine()`，不新增请求/DDL/存储，不改评分、T 点与建议。`m15-watch-e2e.mjs` 156 → 177 条，全套 658 条 |
+| 2026-11-30 · 生产迁到阿里云 ECS | 微信云托管到期停用，生产改为阿里云 ECS（`cn-hangzhou`，2C/2G）+ Docker，`push main` → GitHub Actions → SSH → `/root/auto-deploy.sh` 自动 `docker build` 并重建容器（约 20 秒），地址 `http://120.26.36.114:8082`；同机 MySQL 8.0 容器 `cc-mysql`。已做首份备份（8 张表）。因实例为 trial 按量、且域名未 ICP 备案，暂只能用 IP + 端口访问，未加 HTTPS/登录鉴权（已知风险，见 §11）。仓库清理：`chicang-cloudrun.zip` 移出版本库、`deploy/cloudrun/` 标停用、README/AGENTS/DESIGN 口径全部改写 |
 | 2026-11-27 · M16 行业情绪度 + 拥挤度 | §6.19：申万一级 31 行业各加两个维度——**情绪度**（45% 涨跌停净家数 + 35% 强势弱势差 + 20% 均值−中位龙头带动，五档 亢奋≥70…冰冷<30）与**拥挤度**（行业成交额占全市场比重，相对自身近 N 日 z 分位，每 σ 15 分；历史不足 8 天或占比无离散度时退回 31 行业横向分位并在 `crowding_basis` 标明，绝不混用两种口径）。`run_state` 快照多存 `shr`（各行业占比），`historyKeep` 12 → 30；缓存 key 不变、旧快照无 `shr` 也不崩。前端：汇总行全市场情绪 chip、行内情绪/拥挤/占比、新增「宽度/情绪/拥挤」排序、板块卡片挂情绪度、口径脚注与底部说明、窄屏分段 Tab 不折行。`frontend/scripts/m16-temp-e2e.mjs` 71 条，全套 637 条；顺带修 m6/m13 两条数据依赖型脆弱断言。无 DDL |
 | 2026-11-27 · M15++ 图上标注 + 基金净值线 + 刷新节奏 | §6.18-7：① K 线图叠三类标注——T 点粗虚线（右列价签）、我的买卖点（买 ▲ 绿 / 卖 ▼ 红，来自 `trades` 的新字段 `position_code`，按 `trade_date` 落到对应 K 线）、买入均价灰色虚线；T 点/成本线/买卖点只按 ±8% 兜底过滤，避免 1 分钟图上偏一点就消失，和 T 点同价的支撑压力不再重复标字。② 场外基金 `f######` 进看盘：`kind="fund"` 折线模式（不画蜡烛/成交量），`tpoints.ok=false` 明说份额 T+1 确认做不了日内 T，分钟评分整块隐藏；基金净值 10 分钟缓存。③ 刷新节奏：盘中 15 秒、收盘/休市 3 分钟静默校对（开盘自动切回 15 秒）、页面后台不拉，状态胶囊收盘时显示「已收盘 · 不自动刷新 15s」。`m15-watch-e2e.mjs` 132 → 149 条，全套 558 条；无 DDL |
 | 2026-11-27 · M15+ 日内 T 点 | §6.18-6：看盘的支撑压力 + 5 分钟 ATR 换算成「低吸 / 高抛」两个可执行价位（各自带可挂单区间、距现价、触及次数、方向化标签依据）。过滤：离现价至少 `max(0.15%, 0.35×ATR)`、不超过 ±3%，附近没有合格档位用 0.8×ATR 兜底；`spreadPct` 对比双边成本粗估（指数 0.02% / ETF 0.06% / 股票 0.16% / 场外 1%）判「值得做 / 勉强 / 太窄」；`touched` 用**今日最高最低**判断（T 点由现价推出，不可能被现价自己穿过），四种组合四套措辞；指数 `tradeable=false` 并提示用 ETF / 成分股。`watch` 响应新增 `tpoints`，`frontend/scripts/m15-watch-e2e.mjs` 由 87 条加到 132 条；无 DDL、不新增外部请求 |

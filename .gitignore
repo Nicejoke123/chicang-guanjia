@@ -5,3 +5,5 @@ node_modules/
 frontend/node_modules/
 frontend/dist/
 frontend/dev/local-store.json
+# 云托管已停用（2026-11-30），代码包不再入库
+chicang-cloudrun.zip

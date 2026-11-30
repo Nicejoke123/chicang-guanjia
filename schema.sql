@@ -1,4 +1,4 @@
--- 持仓管家 · 微信云托管 MySQL 建表脚本
+-- 持仓管家 · MySQL 建表脚本（生产库：ECS 上 cc-mysql 容器的 chicang 库）
 -- 先创建/选择一个独立数据库（例如 CREATE DATABASE chicang DEFAULT CHARSET utf8mb4;）
 -- 再在该库中执行本文件。字段类型与 Supabase 版设计一致：数值以文本存储，日期为 YYYY-MM-DD。
 

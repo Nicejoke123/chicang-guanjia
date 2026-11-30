@@ -51,4 +51,4 @@ npm run dev
 
 ## 部署侧
 
-云托管走 Git 部署，Dockerfile 路径 = 仓库根 `Dockerfile`（构建上下文=仓库根）。根 `.dockerignore` 已排除 `frontend`，源码不会进镜像。
+生产走 `push main` → GitHub Actions → ECS `docker build`，Dockerfile = 仓库根 `Dockerfile`（构建上下文=仓库根）。根 `.dockerignore` 已排除 `frontend`，源码不会进镜像。
