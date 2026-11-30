@@ -100,6 +100,33 @@ export async function fetchBankGoldRealtime(bank) {
   };
 }
 
+// ---- 主力资金（新浪资金流向；指数没有该口径，返回 null） ----
+// 2026-11-30 实测：阿里云可访问（东财 push2 已被 TCP 重置，故改用新浪这一支）。
+// 口径：`netamount` = 超大单 + 大单净流入（元），正=净流入；r0/r1 是大单成交额。
+export async function fetchMoneyFlow(code) {
+  if (!/^(sh|sz)\d{6}$/.test(String(code ?? ""))) return null;
+  const res = await get(
+    `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssi_ssfx_flzjtj?daima=${code}`,
+    { Referer: "https://finance.sina.com.cn/" },
+  );
+  const j = await res.json();
+  if (!j || typeof j !== "object") return null;
+  const net = num(j.netamount);
+  if (net == null) return null;
+  const xbig = (num(j.r0_in) ?? 0) - (num(j.r0_out) ?? 0);
+  const big = (num(j.r1_in) ?? 0) - (num(j.r1_out) ?? 0);
+  return {
+    source: "sina",
+    day: new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
+    netMain: net,
+    netXBig: xbig,
+    netBig: big,
+    bigAmount: (num(j.r0) ?? 0) + (num(j.r1) ?? 0), // 大单+超大单成交额（元）
+    price: num(j.trade),
+    pct: num(j.changeratio) != null ? Number((num(j.changeratio) * 100).toFixed(2)) : null,
+  };
+}
+
 // ---- Shanghai Gold Au99.99 (CNY per gram) — basis for 积存金 ----
 // 双源：新浪 gds_AUTD（最贴现货）→ 东方财富 118.AU9999（上金所黄金9999）。
 // 2026-11-30 事故：新浪对阿里云杭州整段返回 403，导致「加积存金」报 name_unresolved、

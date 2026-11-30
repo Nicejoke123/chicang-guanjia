@@ -522,6 +522,291 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
   };
 }
 
+// ---------- 实时播报（M17）：量能 + 资金 + 关键位 → 一句建议 ----------
+// 用户要的是「点开某个单品，实时告诉我量能是不是缩了、资金是不是在撤、给我个建议」。
+// 三条硬约束：
+//   1) 只用公开量价 + 主力资金（新浪），不编造「预测」；每个提示都写清依据与阈值。
+//   2) 数据不全就降级说明（指数没有主力资金口径、样本不足），不硬凑结论。
+//   3) 建议是可执行的话术（等回落到哪儿、跌破哪儿别加），不是买卖指令。
+export const WATCH_SIGNAL_CONFIG = {
+  minBars: 25, // 量能对比至少要 25 根已完成 K 线（5 现 + 20 基准）
+  shrink: 0.7, // 最近 5 根均量 / 前 20 根均量 < 0.7 → 缩量
+  heavyShrink: 0.5,
+  expand: 1.35,
+  heavyExpand: 2,
+  buyShareBull: 0.6, // 上涨 bar 成交量占比 ≥ 60% → 主动买盘占优
+  buyShareBear: 0.4,
+  vwapGap: 0.003, // 现价距日内均价 0.3% 以上才算「站上 / 跌破」
+  levelGap: 0.003, // 距支撑/压力 0.3% 内算「贴着关键位」
+  flowPct: 2, // 主力净额占成交额 ≥ 2% 才算「显著」
+  flowPctHeavy: 5,
+  neutralBand: 0.15, // 综合分在 ±0.15 内算「没方向」
+};
+
+const numOr = (v) => { const x = Number(v); return Number.isFinite(x) ? x : null; };
+const clamp1 = (v) => Math.max(-1, Math.min(1, v));
+const pct = (x) => Number((x * 100).toFixed(1));
+// 价位显示：A 股股票 2 位、ETF/低价品种 3 位，跟界面其它地方一致
+const fmtP = (x) => {
+  const v = Number(x);
+  if (!Number.isFinite(v)) return "--";
+  return v >= 10 ? v.toFixed(2) : v >= 1 ? v.toFixed(3) : v.toFixed(4);
+};
+const yi = (yuan) => Number((yuan / 1e8).toFixed(2)); // 元 → 亿元
+
+// 完成 bar：分钟周期的最后一根是进行中的（成交量不完整，会把量能误判成缩量）
+function completedBars(bars, mode) {
+  const list = (bars ?? []).filter((b) => b && Number.isFinite(b.close) && b.close > 0);
+  if (mode === "daily") return list.slice(0, -1); // 日 K：最后一根是今天
+  return list.slice(0, -1); // 分钟：最后一根是当前这一分钟
+}
+
+function volumeStats(bars, mode, quote) {
+  const done = completedBars(bars, mode);
+  if (done.length < WATCH_SIGNAL_CONFIG.minBars) {
+    return { ok: false, reason: `样本不足（已完成 ${done.length} 根，至少需要 ${WATCH_SIGNAL_CONFIG.minBars} 根）` };
+  }
+  const vols = done.map((b) => (Number.isFinite(b.volume) && b.volume > 0 ? b.volume : 0));
+  const recent = vols.slice(-5);
+  const base = vols.slice(-25, -5);
+  const avg = (a) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+  const recentAvg = avg(recent);
+  const baseAvg = avg(base);
+  // 日 K 优先用「量比」（腾讯已按已交易时间加权），它才回答「今天这会儿的量算大还是小」
+  const vr = numOr(quote?.volumeRatio);
+  const ratio = mode === "daily" && vr != null && vr > 0 ? vr : (baseAvg > 0 ? recentAvg / baseAvg : null);
+  const ratioBasis = mode === "daily" && vr != null && vr > 0 ? "volumeRatio" : "bars";
+  if (ratio == null || !Number.isFinite(ratio)) return { ok: false, reason: "成交量字段缺失" };
+
+  const cfg = WATCH_SIGNAL_CONFIG;
+  const state = ratio < cfg.heavyShrink ? "heavy_shrink"
+    : ratio < cfg.shrink ? "shrink"
+      : ratio > cfg.heavyExpand ? "heavy_expand"
+        : ratio > cfg.expand ? "expand"
+          : "normal";
+  const label = { heavy_shrink: "量能明显萎缩", shrink: "量能萎缩", heavy_expand: "量能暴增", expand: "量能放大", normal: "量能正常" }[state];
+
+  // 主动买盘占比（量价推算）：收盘 > 开盘记为主动买，< 开盘记为主动卖，按成交量加权
+  const win = done.slice(mode === "daily" ? -5 : -30);
+  let buy = 0;
+  let sell = 0;
+  for (const b of win) {
+    const v = Number.isFinite(b.volume) && b.volume > 0 ? b.volume : 0;
+    if (!v) continue;
+    if (b.close > b.open) buy += v;
+    else if (b.close < b.open) sell += v;
+    else {
+      buy += v / 2;
+      sell += v / 2;
+    }
+  }
+  const buyShare = buy + sell > 0 ? buy / (buy + sell) : null;
+  const buyLabel = buyShare == null ? "无数据"
+    : buyShare >= cfg.buyShareBull ? "主动买盘占优"
+      : buyShare <= cfg.buyShareBear ? "主动卖盘占优" : "买卖均衡";
+
+  return {
+    ok: true,
+    ratio: Number(ratio.toFixed(2)),
+    ratioBasis,
+    state,
+    label,
+    recentAvg,
+    baseAvg,
+    confirmedBars: done.length,
+    windowBars: win.length,
+    buyShare: buyShare == null ? null : Number(buyShare.toFixed(2)),
+    buyLabel,
+  };
+}
+
+function flowStats(moneyFlow, quote) {
+  if (!moneyFlow || !Number.isFinite(moneyFlow.netMain)) {
+    return { available: false, reason: "该品种没有主力资金口径（指数/部分品种），只看量价" };
+  }
+  // 占比分母必须是当日成交额（腾讯 amount 单位=万元）；没有成交额就不给占比，只给净额
+  const amountYuan = Number.isFinite(quote?.amount) && quote.amount > 0 ? quote.amount * 1e4 : null;
+  const rawPct = amountYuan ? (moneyFlow.netMain / amountYuan) * 100 : null;
+  const mainPct = rawPct == null ? null : Math.max(-100, Math.min(100, rawPct));
+  const cfg = WATCH_SIGNAL_CONFIG;
+  const state = mainPct == null ? (moneyFlow.netMain > 0 ? "in" : "out")
+    : mainPct <= -cfg.flowPctHeavy ? "heavy_out"
+      : mainPct <= -cfg.flowPct ? "out"
+        : mainPct >= cfg.flowPctHeavy ? "heavy_in"
+          : mainPct >= cfg.flowPct ? "in" : "flat";
+  const label = {
+    heavy_out: "主力大幅净流出", out: "主力净流出", heavy_in: "主力大幅净流入",
+    in: "主力净流入", flat: "主力资金基本持平",
+  }[state];
+  return {
+    available: true,
+    source: moneyFlow.source,
+    netMain: moneyFlow.netMain,
+    netMainYi: yi(moneyFlow.netMain),
+    mainPct: mainPct == null ? null : Number(mainPct.toFixed(2)),
+    netXBigYi: Number.isFinite(moneyFlow.netXBig) ? yi(moneyFlow.netXBig) : null,
+    state,
+    label,
+  };
+}
+
+// 主入口：把量能/资金/位置翻译成「提示 + 建议」
+export function buildWatchSignals({ bars = [], quote = null, forecast = null, moneyFlow = null, mode = "intraday" } = {}) {
+  const cfg = WATCH_SIGNAL_CONFIG;
+  const volume = volumeStats(bars, mode, quote);
+  const flow = flowStats(moneyFlow, quote);
+  const price = numOr(quote?.price) ?? (bars.length ? numOr(bars[bars.length - 1].close) : null);
+  const prevClose = numOr(quote?.prevClose);
+  const dayPct = price != null && prevClose ? (price / prevClose - 1) * 100 : null;
+  const vwap = numOr(quote?.avgPrice);
+  const supports = (forecast?.levels?.supports ?? []).filter((l) => Number.isFinite(l?.price));
+  const resistances = (forecast?.levels?.resistances ?? []).filter((l) => Number.isFinite(l?.price));
+  const sup = supports[0]?.price ?? null;
+  const res = resistances[0]?.price ?? null;
+  // 「已突破 / 已跌破」在提示与建议里都要用，先算出来（互斥：突破了就不再报「贴着」）
+  const brokeRes = res != null && price != null && price > res;
+  const brokeSup = sup != null && price != null && price < sup;
+  const alerts = [];
+  const add = (key, level, title, detail) => alerts.push({ key, level, title, detail });
+
+  // ---- 1) 量能 ----
+  if (volume.ok) {
+    if (volume.state === "heavy_shrink" || volume.state === "shrink") {
+      add("vol_shrink", volume.state === "heavy_shrink" ? "alert" : "warn", volume.label,
+        `最近 5 根均量是之前 20 根的 ${pct(volume.ratio)}%（${volume.ratioBasis === "volumeRatio" ? "按已交易时间加权的量比" : "同周期均量对比"}）。缩量说明分歧在收敛：跌不动也涨不动，别在这时候追。`);
+    } else if (volume.state === "heavy_expand" || volume.state === "expand") {
+      add("vol_expand", "info", volume.label,
+        `最近 5 根均量是之前 20 根的 ${pct(volume.ratio)}%。放量代表分歧放大，方向由价格给：放量上涨是进场的，放量下跌是出货的。`);
+    } else {
+      add("vol_normal", "info", volume.label, `最近 5 根均量 ≈ 之前 20 根（${volume.ratio} 倍），没有异常量。`);
+    }
+    // 价量背离
+    if (dayPct != null && (volume.state === "shrink" || volume.state === "heavy_shrink") && dayPct > 0.2) {
+      add("divergence_up", "warn", "价涨量缩：上涨动能在衰减",
+        `价格 +${dayPct.toFixed(2)}% 但量能只有基准的 ${pct(volume.ratio)}%，这种涨法通常靠少量资金维持，容易一回就掉。`);
+    }
+    if (dayPct != null && (volume.state === "expand" || volume.state === "heavy_expand") && dayPct < -0.2) {
+      add("divergence_down", "alert", "放量下跌：抛压在释放",
+        `价格 ${dayPct.toFixed(2)}% 且量能 ${volume.ratio} 倍，属于「有量的下跌」，别急着接，等缩量止跌再说。`);
+    }
+    // 主动买盘
+    if (volume.buyShare != null) {
+      if (volume.buyShare >= cfg.buyShareBull) {
+        add("buy_share_in", "good", `主动买盘 ${pct(volume.buyShare)}%`,
+          `最近 ${volume.windowBars} 根里收阳的那部分成交量占 ${pct(volume.buyShare)}%，量价上是买方在推（这是量价推算，不是真实主力资金）。`);
+      } else if (volume.buyShare <= cfg.buyShareBear) {
+        add("buy_share_out", "warn", `主动卖盘 ${pct(1 - volume.buyShare)}%`,
+          `最近 ${volume.windowBars} 根里收阴的那部分成交量占 ${pct(1 - volume.buyShare)}%，抛压偏重（量价推算口径）。`);
+      }
+    }
+  } else {
+    add("vol_unknown", "info", "量能数据不足", volume.reason);
+  }
+
+  // ---- 2) 资金 ----
+  if (flow.available) {
+    const amt = flow.mainPct == null ? `${flow.netMainYi} 亿` : `${flow.netMainYi} 亿（占成交额 ${flow.mainPct}%）`;
+    if (flow.state === "heavy_out" || flow.state === "out") {
+      add("flow_out", flow.state === "heavy_out" ? "alert" : "warn", `资金撤退：${flow.label}`,
+        `主力（超大单+大单）今日净流出 ${amt}。${dayPct != null && dayPct < 0 ? "价格同时在跌，是典型的资金撤离，反弹优先减仓而不是加仓。" : "价格还没跌但资金先走，说明有人在借反弹出货，别追高。"}`);
+    } else if (flow.state === "heavy_in" || flow.state === "in") {
+      add("flow_in", "good", `资金进场：${flow.label}`, `主力今日净流入 ${amt}。`);
+    } else {
+      add("flow_flat", "info", flow.label, `主力今日净额 ${amt}，没有明显方向。`);
+    }
+  } else {
+    add("flow_unknown", "info", "资金数据不可用", `${flow.reason}；下面的建议只依据量能与价位。`);
+  }
+
+  // ---- 3) 关键位 ----
+  if (price != null) {
+    if (res != null && price > 0 && !brokeRes && Math.abs(res / price - 1) <= cfg.levelGap) {
+      add("at_resistance", "warn", `贴着压力 ${fmtP(res)}`,
+        `距压力位 ${((res / price - 1) * 100).toFixed(2)}%，这个位置追进去最容易被砸回来：要么放量突破再说，要么先减一半。`);
+    }
+    if (sup != null && price > 0 && !brokeSup && Math.abs(sup / price - 1) <= cfg.levelGap) {
+      add("at_support", "good", `贴着支撑 ${fmtP(sup)}`,
+        `距支撑位 ${((sup / price - 1) * 100).toFixed(2)}%，跌破才是真的走弱；撑住了反倒是低吸位。`);
+    }
+    if (vwap != null && mode !== "daily" && price > 0) {
+      const gap = price / vwap - 1;
+      if (gap >= cfg.vwapGap) {
+        add("above_vwap", "good", `在日内均价上方 ${pct(gap)}%`, `现价 ${fmtP(price)} 高于日内均价 ${fmtP(vwap)}，日内是由买方在主导。`);
+      } else if (gap <= -cfg.vwapGap) {
+        add("below_vwap", "warn", `跌破日内均价 ${pct(-gap)}%`, `现价 ${fmtP(price)} 低于日内均价 ${fmtP(vwap)}，日内卖方占优，反弹到均价附近先看能不能站回去。`);
+      }
+    }
+    if (brokeSup) {
+      add("break_support", "alert", `已跌破支撑 ${fmtP(sup)}`, `现价 ${fmtP(price)} 在支撑位下方，反弹不过 ${fmtP(sup)} 就还是弱势。`);
+    }
+    if (brokeRes) {
+      add("break_resistance", "good", `已突破压力 ${fmtP(res)}`, `现价 ${fmtP(price)} 站上压力位，突破是否有效看能不能放量收在上方。`);
+    }
+  }
+
+  // ---- 4) 综合建议 ----
+  const trendScore = Number.isFinite(forecast?.overall?.score) ? forecast.overall.score / 100 : 0;
+  let volScore = 0;
+  if (volume.ok) {
+    const dirBias = dayPct == null ? 0 : clamp1(dayPct / 1.5); // 当日涨跌 1.5% 打满
+    const volBias = volume.state === "expand" || volume.state === "heavy_expand" ? 0.6
+      : volume.state === "shrink" || volume.state === "heavy_shrink" ? -0.3 : 0;
+    const buyBias = volume.buyShare == null ? 0 : clamp1((volume.buyShare - 0.5) * 4);
+    volScore = clamp1(0.45 * dirBias + 0.3 * volBias + 0.25 * buyBias);
+  }
+  const flowScore = flow.available && flow.mainPct != null ? clamp1(flow.mainPct / 8) : null;
+  const dims = [
+    { key: "trend", weight: flowScore == null ? 0.55 : 0.45, value: clamp1(trendScore) },
+    { key: "volume", weight: flowScore == null ? 0.45 : 0.3, value: volScore },
+  ];
+  if (flowScore != null) dims.push({ key: "flow", weight: 0.25, value: flowScore });
+  const wsum = dims.reduce((s, d) => s + d.weight, 0) || 1;
+  const score = Number((dims.reduce((s, d) => s + d.weight * d.value, 0) / wsum).toFixed(3));
+  const dir = score > cfg.neutralBand ? "bull" : score < -cfg.neutralBand ? "bear" : "neutral";
+  const dirLabel = { bull: "偏多", bear: "偏空", neutral: "没方向" }[dir];
+
+  // 一句人话：先说最要紧的事实，再说怎么做
+  const facts = [];
+  if (flow.available && (flow.state === "out" || flow.state === "heavy_out")) facts.push("资金在撤");
+  else if (flow.available && (flow.state === "in" || flow.state === "heavy_in")) facts.push("资金在进");
+  if (volume.ok && (volume.state === "shrink" || volume.state === "heavy_shrink")) facts.push(`量缩到 ${pct(volume.ratio)}%`);
+  if (volume.ok && (volume.state === "expand" || volume.state === "heavy_expand")) facts.push(`放量 ${volume.ratio} 倍`);
+  if (volume.ok && volume.buyShare != null) facts.push(volume.buyLabel);
+  if (dayPct != null) facts.push(`今日 ${dayPct >= 0 ? "+" : ""}${dayPct.toFixed(2)}%`);
+  const head = facts.slice(0, 4).join("、");
+
+  const resTxt = res != null ? fmtP(res) : (vwap != null ? fmtP(vwap) : "前高");
+  const supTxt = sup != null ? fmtP(sup) : (vwap != null ? fmtP(vwap) : "前低");
+  let advice;
+  if (dir === "bear") {
+    const flowTxt = flow.available && (flow.state === "out" || flow.state === "heavy_out") ? "资金还在往外走，" : "";
+    advice = brokeSup
+      ? `别急着加：${flowTxt}已经跌破 ${supTxt}，反抽不过 ${supTxt} 就还是弱势，反弹到 ${resTxt} 附近先减一部分。`
+      : `别急着加：${flowTxt}反弹到 ${resTxt} 附近先减一部分，跌破 ${supTxt} 就更不该抄。`;
+  } else if (dir === "bull") {
+    advice = brokeRes
+      ? `已站上压力 ${resTxt}：回踩不破 ${resTxt} 可以加，跌回 ${supTxt} 下方就是假突破，先撤。`
+      : res != null
+        ? `方向偏多，但现价离压力 ${resTxt} 不远就别追：回落靠 ${supTxt} 再加，跌破 ${supTxt} 说明这波是假的。`
+        : `方向偏多：回落靠 ${supTxt} 附近再考虑加，跌破 ${supTxt} 说明这波是假的，先撤。`;
+  } else {
+    advice = `没方向就别动：放量站上 ${resTxt} 再跟，跌破 ${supTxt} 再减，中间都是耗时间。`;
+  }
+
+  return {
+    ok: true,
+    mode,
+    asOf: new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace("T", " "),
+    price,
+    dayPct: dayPct == null ? null : Number(dayPct.toFixed(2)),
+    volume,
+    flow,
+    alerts,
+    stance: { score, dir, label: dirLabel, headline: head, advice, dims },
+    disclaimer: "播报是公开量价 + 主力资金（新浪）的即时读数，不是买卖指令；缩量/放量阈值见 DESIGN §6.19。",
+  };
+}
+
 // ---------- 日内 T 点（低吸 / 高抛） ----------
 // 用户要的「T 点」= 拿支撑/压力 + ATR + 日内均价，翻译成两个可执行价位：
 // 「回落到哪儿接回来」「反弹到哪儿先卖一手」。它是**价位换算**，不是方向预测：

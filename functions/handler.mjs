@@ -8,7 +8,7 @@ import {
   fetchSseEtfShareMap, BROAD_ETF_FAMILIES, BROAD_ETF_CODES,
   lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_NAME, GOLD_BANKS,
   fetchSw1Constituents, fetchTradingDate,
-  fetchMinuteKline, fetchTencentRealtime, searchSymbols,
+  fetchMinuteKline, fetchTencentRealtime, searchSymbols, fetchMoneyFlow,
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
 import { evaluateCode, backtestAll, STRATEGIES } from "./signals.mjs";
@@ -18,7 +18,8 @@ import {
   industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
 import {
-  buildForecast, buildTPoints, buildSwingLine, classifyCode, supportResistance, INDEX_PRESETS, SECTOR_PROXIES,
+  buildForecast, buildTPoints, buildSwingLine, buildWatchSignals, classifyCode, supportResistance,
+  INDEX_PRESETS, SECTOR_PROXIES,
 } from "./watch.mjs";
 
 const json = (body, status = 200) =>
@@ -81,12 +82,13 @@ async function watchPayload(code, scale) {
   const hit = watchCache.get(key);
   if (hit && Date.now() - hit.at < ttl) return hit.payload;
 
-  const [minute, m1, m5, daily, quotes] = await Promise.all([
+  const [minute, m1, m5, daily, quotes, moneyFlow] = await Promise.all([
     scale === 240 ? Promise.resolve(null) : fetchMinuteKline(code, scale, 240).catch(() => null),
     fetchMinuteKline(code, 1, 240).catch(() => null),
     fetchMinuteKline(code, 5, 240).catch(() => null),
     fetchKlineHistory(code, 240).catch(() => []),
     fetchTencentRealtime([code]).catch(() => ({})),
+    fetchMoneyFlow(code).catch(() => null), // 主力资金：指数没有该口径，返回 null
   ]);
   const q = quotes?.[code] ?? null;
   const dailyBars = (daily ?? []).map((d) => ({
@@ -152,10 +154,18 @@ async function watchPayload(code, scale) {
     swing: buildSwingLine({ bars: swingBars, scale, startIndex: swingStart }),
     forecast,
     tpoints,
+    signals: buildWatchSignals({
+      bars,
+      quote: q,
+      forecast,
+      moneyFlow,
+      mode: scale === 240 ? "daily" : "intraday",
+    }),
     sources: {
       candle: scale === 240 ? "daily" : (minute?.source ?? null),
       m1: m1?.source ?? null,
       m5: m5?.source ?? null,
+      flow: moneyFlow?.source ?? null,
     },
   };
   watchCache.set(key, { at: Date.now(), payload });

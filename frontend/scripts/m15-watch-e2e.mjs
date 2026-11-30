@@ -5,6 +5,7 @@ import {
   HORIZONS, HORIZONS_DAILY, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
+  buildWatchSignals, WATCH_SIGNAL_CONFIG,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -202,6 +203,106 @@ ok(fcFew.horizons.length === 3, "日线偏少时仍返回三档结构");
 ok(fcFew.horizons[2].ok === false && typeof fcFew.horizons[2].reason === "string", "5 日档样本不足时给出原因",
   JSON.stringify(fcFew.horizons[2].reason ?? ""));
 
+// ============ 3c) 实时播报（量能 / 资金 / 关键位 → 建议） ============
+const sigBars = (vols) => vols.map((v, i) => ({
+  t: `2026-11-30 10:${String(i % 60).padStart(2, "0")}`,
+  open: 10, close: i % 2 ? 10.02 : 9.99, high: 10.03, low: 9.98,
+  volume: v, amount: 0,
+}));
+const flatVols = [...Array.from({ length: 21 }, () => 1000), ...Array.from({ length: 5 }, () => 1000)];
+const shrinkVols = [...Array.from({ length: 21 }, () => 1000), ...Array.from({ length: 5 }, () => 300)];
+const expandVols = [...Array.from({ length: 21 }, () => 1000), ...Array.from({ length: 5 }, () => 1600)];
+const baseQuote = { price: 10, prevClose: 10, avgPrice: 10, amount: 100000 };
+
+const sigNormal = buildWatchSignals({ bars: sigBars(flatVols), quote: baseQuote, forecast: null, moneyFlow: null });
+ok(sigNormal.ok === true, "播报：正常数据回包 ok");
+ok(sigNormal.volume.ok === true && sigNormal.volume.state === "normal", "播报：均量持平判为正常", sigNormal.volume.state);
+ok(sigNormal.alerts.some((a) => a.key === "vol_normal"), "播报：正常量也给一条说明");
+ok(sigNormal.flow.available === false, "播报：没有资金数据时标 available=false");
+ok(sigNormal.alerts.some((a) => a.key === "flow_unknown"), "播报：资金不可用要明说，不静默");
+ok(sigNormal.alerts.every((a) => a.title && a.detail), "播报：每条提示都有标题与依据");
+
+const sigShrink = buildWatchSignals({ bars: sigBars(shrinkVols), quote: baseQuote, forecast: null, moneyFlow: null });
+ok(sigShrink.volume.state === "heavy_shrink", "播报：量缩到 30% 判为明显萎缩", sigShrink.volume.state);
+ok(sigShrink.volume.ratio < WATCH_SIGNAL_CONFIG.shrink, "播报：量能比值 < 阈值", String(sigShrink.volume.ratio));
+ok(sigShrink.alerts.some((a) => a.key === "vol_shrink" && a.level === "alert"), "播报：明显萎缩给 alert 级提示");
+
+const sigExpand = buildWatchSignals({ bars: sigBars(expandVols), quote: baseQuote, forecast: null, moneyFlow: null });
+ok(sigExpand.volume.state === "expand", "播报：量放到 1.6 倍判为放大", sigExpand.volume.state);
+ok(sigExpand.alerts.some((a) => a.key === "vol_expand"), "播报：放量给提示");
+
+// 未完成的最后一根不能算进量能（否则每根 K 线刚开盘时都像「缩量」）
+const withSmallLast = [...shrinkVols, 1];
+const sigTail = buildWatchSignals({ bars: sigBars(withSmallLast), quote: baseQuote, forecast: null, moneyFlow: null });
+ok(sigTail.volume.confirmedBars === 26, "播报：剔除最后一根未完成 K 线（27 根 → 26 根）", String(sigTail.volume.confirmedBars));
+
+// 价涨量缩 → 背离提示
+const sigDiverge = buildWatchSignals({
+  bars: sigBars(shrinkVols),
+  quote: { ...baseQuote, price: 10.2, prevClose: 10 },
+  forecast: null, moneyFlow: null,
+});
+ok(sigDiverge.alerts.some((a) => a.key === "divergence_up"), "播报：价涨量缩给出「上涨动能在衰减」");
+
+// 资金流出（新浪口径）→ 结论偏空
+const sigOut = buildWatchSignals({
+  bars: sigBars(flatVols),
+  quote: { ...baseQuote, price: 9.9, prevClose: 10 },
+  forecast: { overall: { score: -20 }, levels: { supports: [{ price: 9.8 }], resistances: [{ price: 10.2 }] } },
+  moneyFlow: { source: "sina", netMain: -8e7, netXBig: -5e7 },
+});
+ok(sigOut.flow.available === true && sigOut.flow.state === "heavy_out", "播报：主力净流出占成交额 -8% 判为大幅流出", sigOut.flow.state);
+ok(sigOut.flow.mainPct === -8, "播报：净占比按成交额算出来是 -8%", String(sigOut.flow.mainPct));
+ok(sigOut.alerts.some((a) => a.key === "flow_out" && a.level === "alert"), "播报：资金撤退给 alert 级提示");
+ok(sigOut.stance.dir === "bear", "播报：资金大幅流出 + 价格走弱 → 偏空", sigOut.stance.dir);
+ok(sigOut.stance.advice.includes("别急着加"), "播报：偏空时给「别急着加」的可执行建议", sigOut.stance.advice);
+
+// 资金流入 → 偏多
+const sigIn = buildWatchSignals({
+  bars: sigBars(expandVols),
+  quote: { ...baseQuote, price: 10.3, prevClose: 10 },
+  forecast: { overall: { score: 30 }, levels: { supports: [{ price: 10.1 }], resistances: [{ price: 10.5 }] } },
+  moneyFlow: { source: "sina", netMain: 1e8, netXBig: 7e7 },
+});
+ok(sigIn.flow.state === "heavy_in", "播报：主力大幅净流入", sigIn.flow.state);
+ok(sigIn.stance.dir === "bull", "播报：资金流入 + 放量 + 趋势偏多 → 偏多", sigIn.stance.dir);
+ok(sigIn.stance.advice.includes("别追") || sigIn.stance.advice.includes("回踩"), "播报：偏多也提醒别追高", sigIn.stance.advice);
+
+// 关键位：突破压力后不再重复「贴着压力」；跌破支撑后不再重复「贴着支撑」
+const sigBreak = buildWatchSignals({
+  bars: sigBars(flatVols),
+  quote: { ...baseQuote, price: 10.6, prevClose: 10 },
+  forecast: { overall: { score: 10 }, levels: { supports: [{ price: 10.2 }], resistances: [{ price: 10.5 }] } },
+  moneyFlow: null,
+});
+ok(sigBreak.alerts.some((a) => a.key === "break_resistance"), "播报：站上压力位给提示");
+ok(!sigBreak.alerts.some((a) => a.key === "at_resistance"), "播报：已突破就不再报「贴着压力」（不矛盾）");
+const sigBelow = buildWatchSignals({
+  bars: sigBars(flatVols),
+  quote: { ...baseQuote, price: 9.9, prevClose: 10 },
+  forecast: { overall: { score: -10 }, levels: { supports: [{ price: 10.2 }], resistances: [{ price: 10.6 }] } },
+  moneyFlow: null,
+});
+ok(sigBelow.alerts.some((a) => a.key === "break_support"), "播报：跌破支撑位给提示");
+ok(!sigBelow.alerts.some((a) => a.key === "at_support"), "播报：已跌破就不再报「贴着支撑」");
+
+// 建议里的价位必须是可读的两位数，不能是 10.402331942262219
+ok(!/\d+\.\d{6,}/.test(sigBreak.stance.advice), "播报：建议里的价位做过格式化", sigBreak.stance.advice);
+ok(sigBreak.stance.headline.length > 0 && sigBreak.stance.advice.length > 0, "播报：无论哪档都给一句话结论");
+ok(typeof sigBreak.disclaimer === "string" && sigBreak.disclaimer.includes("不是买卖指令"), "播报：带免责声明");
+
+// 样本不足 → 明确降级，不编结论
+const sigFew = buildWatchSignals({ bars: sigBars(flatVols.slice(0, 10)), quote: baseQuote, forecast: null, moneyFlow: null });
+ok(sigFew.volume.ok === false && typeof sigFew.volume.reason === "string", "播报：K 线不足时说明样本不足");
+ok(sigFew.alerts.some((a) => a.key === "vol_unknown"), "播报：样本不足也给一条说明而不是空白");
+
+// 日 K：量能优先用量比（已按已交易时间加权）
+const sigDaily = buildWatchSignals({
+  bars: sigBars(flatVols), quote: { ...baseQuote, volumeRatio: 0.55 }, forecast: null, moneyFlow: null, mode: "daily",
+});
+ok(sigDaily.mode === "daily", "播报：日 K 模式标记正确");
+ok(sigDaily.volume.ratioBasis === "volumeRatio" && sigDaily.volume.ratio === 0.55, "播报：日 K 用腾讯量比做量能口径", String(sigDaily.volume.ratio));
+
 // ============ 4) HTTP：action=watch ============
 let w = await get("watch", { code: "sh000001", scale: "5" });
 if (w.status !== 200 || w.body.ok !== true) {
@@ -229,6 +330,12 @@ ok(wb.forecast.horizons.every((h) => typeof h.dirLabel === "string"), "每档有
 ok(Array.isArray(wb.forecast.levels?.supports) && Array.isArray(wb.forecast.levels?.resistances), "带支撑/压力结构");
 ok(typeof wb.forecast.indicators?.rsi === "number", "带 RSI 指标");
 ok(typeof wb.sources?.candle === "string", "回包标数据源", JSON.stringify(wb.sources));
+ok(wb.signals && wb.signals.ok === true, "HTTP 回包带实时播报");
+ok(Array.isArray(wb.signals.alerts) && wb.signals.alerts.length > 0, "播报带提示列表");
+ok(["bull", "bear", "neutral"].includes(wb.signals.stance.dir), "播报结论三档之一", String(wb.signals.stance.dir));
+ok(typeof wb.signals.stance.advice === "string" && wb.signals.stance.advice.length > 10, "播报带一句建议");
+ok(typeof wb.signals.volume.ratio === "number", "播报带量能倍数");
+ok(typeof wb.signals.flow.available === "boolean", "播报标明资金口径是否可用");
 ok(wb.swing && wb.swing.scale === 5 && typeof wb.swing.ok === "boolean", "watch 回包带当前周期波段线");
 ok(Array.isArray(wb.swing.points) && wb.swing.points.every((p) =>
   Number.isInteger(p.i) && p.i >= 0 && p.i < wb.candles.length && ["high", "low"].includes(p.kind)
@@ -243,6 +350,9 @@ ok(d.body.candles[0].t.length === 10, "日 K 时间字段是日期", d.body.cand
 ok(d.body.sources.candle === "daily", "日 K 标源为 daily");
 ok(d.body.swing?.scale === 240, "日 K 波段线使用日线周期阈值");
 ok(d.body.forecast?.mode === "daily", "日 K 回包 forecast.mode=daily", String(d.body.forecast?.mode));
+ok(d.body.signals?.mode === "daily", "日 K 回包播报也是 daily 口径", String(d.body.signals?.mode));
+ok(d.body.signals?.volume?.ratioBasis === "volumeRatio" || d.body.signals?.volume?.ok === false,
+  "日 K 播报量能优先用量比（或明确样本不足）", String(d.body.signals?.volume?.ratioBasis));
 ok(d.body.forecast?.horizons.map((h) => h.key).join(",") === "d1,d3,d5", "日 K 三档是 d1/d3/d5",
   (d.body.forecast?.horizons ?? []).map((h) => h.key).join(","));
 ok((d.body.forecast?.horizons ?? []).every((h) => h.label.includes("交易日")), "日 K 档位文案写「交易日」",
@@ -256,6 +366,7 @@ const m1 = await get("watch", { code: "sz399001", scale: "1" });
 ok(m1.status === 200 && m1.body.ok === true, "GET watch 深成 1 分钟 200 ok");
 ok(m1.body.name.includes("深证"), "深证成指名称正确", String(m1.body.name));
 ok(m1.body.candles.every((b) => String(b.t).includes(":")), "1 分钟 K 线带时分");
+ok(m1.body.signals?.flow?.available === false, "指数没有主力资金口径 → 播报明说资金不可用");
 
 const stock = await get("watch", { code: "sh600519", scale: "5" });
 ok(stock.status === 200 && stock.body.ok === true, "GET watch 个股 200 ok");

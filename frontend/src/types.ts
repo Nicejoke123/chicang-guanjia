@@ -711,7 +711,60 @@ export type WatchData = {
     vwap: number | null;
     disclaimer: string;
   };
-  sources: { candle: string | null; m1: string | null; m5: string | null };
+  /** 实时播报（量能 / 资金 / 关键位）；场外基金没有 */
+  signals?: WatchSignals | null;
+  sources: { candle: string | null; m1: string | null; m5: string | null; flow?: string | null };
+};
+
+/** 实时播报的一条提示（量能/资金/关键位） */
+export type WatchSignalAlert = {
+  key: string;
+  level: "alert" | "warn" | "good" | "info";
+  title: string;
+  detail: string;
+};
+
+/** 实时播报：量能 + 资金 + 关键位 → 一句建议（M17） */
+export type WatchSignals = {
+  ok: boolean;
+  mode: "intraday" | "daily";
+  asOf: string;
+  price: number | null;
+  dayPct: number | null;
+  volume: {
+    ok: boolean;
+    reason?: string;
+    ratio?: number;
+    ratioBasis?: "volumeRatio" | "bars";
+    state?: "heavy_shrink" | "shrink" | "normal" | "expand" | "heavy_expand";
+    label?: string;
+    recentAvg?: number;
+    baseAvg?: number;
+    confirmedBars?: number;
+    windowBars?: number;
+    buyShare?: number | null;
+    buyLabel?: string | null;
+  };
+  flow: {
+    available: boolean;
+    reason?: string;
+    source?: string;
+    netMain?: number;
+    netMainYi?: number;
+    mainPct?: number | null;
+    netXBigYi?: number | null;
+    state?: "heavy_out" | "out" | "flat" | "in" | "heavy_in";
+    label?: string;
+  };
+  alerts: WatchSignalAlert[];
+  stance: {
+    score: number;
+    dir: "bull" | "bear" | "neutral";
+    label: string;
+    headline: string;
+    advice: string;
+  };
+  disclaimer: string;
 };
 
 export type WatchSearchResult = {

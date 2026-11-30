@@ -11,13 +11,15 @@
 // - 1 分钟级别只看当天（日内就该只画今天）；K 线可缩放：按住滚轮上/下拖、Ctrl+滚轮、或右上角 ＋/－。
 // - 搜索结果右侧的 ☆ 可以把 ETF / 股票加进「自选」（= 信号页买卖点监测范围），看盘顶部也会显示自选 chip。
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { toast } from "sonner";
 import { apiGet, apiPost } from "../api";
 import { CandleChart, type ChartMarker } from "@/components/CandleChart";
 import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
 import type {
-  PositionView, WatchData, WatchHorizon, WatchSearchResult, WatchTPoint, WatchTPoints, WatchlistEntry,
+  PositionView, WatchData, WatchHorizon, WatchSearchResult, WatchSignalAlert, WatchSignals, WatchTPoint,
+  WatchTPoints, WatchlistEntry,
 } from "../types";
 
 const SCALES = [
@@ -54,6 +56,7 @@ const DISPLAY_COUNT: Record<number, number> = { 1: 180, 5: 120, 15: 96, 30: 96, 
 
 const CODE_KEY = "watch:code";
 const SCALE_KEY = "watch:scale";
+const NOTIFY_KEY = "watch:alert-toast"; // 「播报提醒」开关（只是页面内提示，不推送）
 
 const dirCls = (dir: string) =>
   dir === "up" ? "text-up" : dir === "down" ? "text-down" : "text-muted-foreground";
@@ -484,6 +487,128 @@ type TradeRow = {
   source?: string | null;
 };
 
+// ---- 实时播报卡片（M17）----
+// 提示按「严重度」上色（红=风险、琥珀=注意、绿=偏正面、灰=中性），
+// 与涨跌色（红涨绿跌）分开，避免「资金流出」被读成上涨。
+const LEVEL_STYLE: Record<WatchSignalAlert["level"], { dot: string; text: string }> = {
+  alert: { dot: "bg-red-500", text: "text-red-500" },
+  warn: { dot: "bg-amber-500", text: "text-amber-600" },
+  good: { dot: "bg-emerald-500", text: "text-emerald-600" },
+  info: { dot: "bg-muted-foreground/50", text: "text-muted-foreground" },
+};
+
+const STANCE_TONE: Record<string, string> = {
+  bull: "border-red-500/40 bg-red-500/10 text-up",
+  bear: "border-emerald-500/40 bg-emerald-500/10 text-down",
+  neutral: "border-border bg-secondary/60 text-muted-foreground",
+};
+
+const VOL_TONE: Record<string, string> = {
+  heavy_shrink: "text-amber-600",
+  shrink: "text-amber-600/90",
+  heavy_expand: "text-primary",
+  expand: "text-primary/90",
+  normal: "text-foreground",
+};
+
+function SignalsCard({ sig, notifyOn, onToggleNotify, code }: {
+  sig: WatchSignals;
+  notifyOn: boolean;
+  onToggleNotify: () => void;
+  code: string;
+}) {
+  // 同一条提示 3 分钟内只弹一次（页面每 15 秒刷新一次，否则会一直弹）
+  const shownRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    if (!notifyOn || !sig?.alerts?.length) return;
+    const now = Date.now();
+    for (const a of sig.alerts) {
+      if (a.level !== "alert" && a.level !== "warn") continue;
+      const key = `${code}:${a.key}`;
+      if (now - (shownRef.current.get(key) ?? 0) < 3 * 60 * 1000) continue;
+      shownRef.current.set(key, now);
+      toast(a.title, { description: a.detail, id: key, duration: 7000 });
+    }
+  }, [sig, notifyOn, code]);
+
+  const vol = sig.volume;
+  const flow = sig.flow;
+  const buyPct = vol.buyShare != null ? Math.round(vol.buyShare * 100) : null;
+  const volTitle = sig.mode === "daily" ? "今日量比" : "近 5 根 / 前 20 根";
+
+  return (
+    <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">实时播报 · 量能 / 资金 / 关键位</h3>
+        <div className="flex items-center gap-2">
+          <span className={`rounded-full border px-2 py-0.5 text-[11px] ${STANCE_TONE[sig.stance.dir] ?? STANCE_TONE.neutral}`}>
+            {sig.stance.label} · {sig.stance.score > 0 ? "+" : ""}{sig.stance.score}
+          </span>
+          <button
+            type="button"
+            onClick={onToggleNotify}
+            title="开启后，出现「资金撤退 / 量能异常 / 跌破支撑」这类提示会在页面右下角弹出（只在本页面，不推送微信）"
+            className={`flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
+              notifyOn ? "border-primary/40 bg-primary/10 text-primary" : "border-border text-muted-foreground hover:bg-secondary/60"
+            }`}
+          >
+            <i className={`size-1.5 rounded-full ${notifyOn ? "bg-primary" : "bg-muted-foreground/50"}`} />
+            播报提醒 {notifyOn ? "开" : "关"}
+          </button>
+        </div>
+      </div>
+
+      <p className="text-[13px] font-medium">{sig.stance.headline || "暂时没有异常量价"}</p>
+      <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">建议：{sig.stance.advice}</p>
+
+      <div className="mt-2.5 grid grid-cols-3 gap-2 text-[11px]">
+        <div className="rounded-lg border border-border bg-secondary/30 p-2">
+          <p className="text-muted-foreground">量能 · {volTitle}</p>
+          <p className={`num mt-0.5 text-sm font-medium ${VOL_TONE[vol.state ?? "normal"] ?? ""}`}>
+            {vol.ok ? vol.label : "数据不足"}
+          </p>
+          <p className="num text-muted-foreground">
+            {vol.ok ? `${vol.ratio} 倍${vol.ratioBasis === "volumeRatio" ? "（已按已交易时间加权）" : ""}` : vol.reason}
+          </p>
+        </div>
+        <div className="rounded-lg border border-border bg-secondary/30 p-2">
+          <p className="text-muted-foreground">主动买盘（量价推算）</p>
+          <p className={`num mt-0.5 text-sm font-medium ${buyPct == null ? "" : buyPct >= 55 ? "text-up" : buyPct <= 45 ? "text-down" : ""}`}>
+            {buyPct == null ? "--" : `${buyPct}%`}
+          </p>
+          <p className="text-muted-foreground">{vol.buyLabel ?? "无数据"} · 近 {vol.windowBars ?? 0} 根</p>
+        </div>
+        <div className="rounded-lg border border-border bg-secondary/30 p-2">
+          <p className="text-muted-foreground">主力资金（新浪）</p>
+          <p className={`num mt-0.5 text-sm font-medium ${!flow.available ? "text-muted-foreground" : (flow.netMainYi ?? 0) >= 0 ? "text-up" : "text-down"}`}>
+            {flow.available ? `${(flow.netMainYi ?? 0) > 0 ? "+" : ""}${flow.netMainYi} 亿` : "无该口径"}
+          </p>
+          <p className="text-muted-foreground">
+            {flow.available ? `${flow.label}${flow.mainPct != null ? ` · 占成交额 ${flow.mainPct}%` : ""}` : "指数不做资金统计"}
+          </p>
+        </div>
+      </div>
+
+      <ul className="mt-2.5 space-y-1.5">
+        {sig.alerts.map((a) => {
+          const s = LEVEL_STYLE[a.level] ?? LEVEL_STYLE.info;
+          return (
+            <li key={a.key} className="flex gap-2 text-[11px] leading-relaxed">
+              <i className={`mt-1.5 size-1.5 shrink-0 rounded-full ${s.dot}`} />
+              <div>
+                <p className={`font-medium ${s.text}`}>{a.title}</p>
+                <p className="text-muted-foreground">{a.detail}</p>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      <p className="mt-2 text-[10px] text-muted-foreground">{sig.disclaimer}</p>
+    </div>
+  );
+}
+
 export default function Watch({ initialCode, userId, notify, positions, onChanged }: {
   initialCode?: string;
   userId?: string;
@@ -503,6 +628,10 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [auto, setAuto] = useState(true);
+  // 播报提醒：默认开，用户关掉后记住（只是页面内 toast，不发微信/系统通知）
+  const [notifyOn, setNotifyOn] = useState<boolean>(() => {
+    try { return localStorage.getItem(NOTIFY_KEY) !== "0"; } catch { return true; }
+  });
   const [q, setQ] = useState("");
   const [results, setResults] = useState<WatchSearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1092,6 +1221,16 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
           </p>
         )}
       </div>
+
+      {/* 实时播报：点开哪个单品就分析哪个 —— 量能有没有缩、资金在不在撤、贴着哪个关键位，最后给一句建议 */}
+      {!isFund && data?.signals && (
+        <SignalsCard
+          sig={data.signals}
+          notifyOn={notifyOn}
+          onToggleNotify={() => setNotifyOn((v) => { const next = !v; localStorage.setItem(NOTIFY_KEY, next ? "1" : "0"); return next; })}
+          code={code}
+        />
+      )}
 
       {/* 方向评分：分钟周期是 1/5/10 分钟，日 K 是 1/3/5 个交易日（场外基金没有分钟行情，整块不显示） */}
       {!isFund && (
