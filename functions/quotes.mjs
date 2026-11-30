@@ -1,6 +1,15 @@
 // Upstream market data fetchers (server-side only; browser never calls these).
 // Sources verified working 2026-10-11: qt.gtimg.cn, hq.sinajs.cn, fundmobapi.eastmoney.com,
 // web.ifzq.gtimg.cn kline, smartbox.gtimg.cn search, fund.eastmoney.com/pingzhongdata.
+import { setDefaultResultOrder } from "node:dns";
+
+// 阿里云 ECS 没有 IPv6 出口，而部分上游（push2.eastmoney.com 等）的 DNS 会先返回 AAAA，
+// undici 不会自动换族 → 直接 ENETUNREACH。强制 IPv4 优先（2026-11-30 实测）。
+try {
+  setDefaultResultOrder("ipv4first");
+} catch {
+  // 老版本 node 没有这个 API，忽略
+}
 
 const TIMEOUT_MS = 8000;
 
@@ -152,23 +161,85 @@ function quoteDateOfTs(ts) {
   return `${dt.getFullYear()}-${p2(dt.getMonth() + 1)}-${p2(dt.getDate())}`;
 }
 
+// 第三源：京东金聚合的银行积存金（浙商/工商/民生/中信/广发/兴业）。
+// 阿里云实测：新浪 403、东财 TCP 重置、上金所官网 403，只有京东金稳定可用；
+// 银行积存金价 ≈ SGE 现货 + 各行点差（实测差 0~0.5 元/克），取 6 家中位数最稳。
+const GOLD_BANK_LIST = Object.keys(GOLD_BANKS);
+
+function median(nums) {
+  const v = nums.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const mid = v.length >> 1;
+  return v.length % 2 ? v[mid] : Number(((v[mid - 1] + v[mid]) / 2).toFixed(2));
+}
+
+async function fetchGoldBankMedian() {
+  const settled = await Promise.allSettled(GOLD_BANK_LIST.map((b) => fetchBankGoldRealtime(b)));
+  const ok = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
+  if (!ok.length) throw new Error("bank_gold_unavailable");
+  const price = median(ok.map((x) => x.price));
+  const prevClose = median(ok.map((x) => x.prevClose)) ?? price;
+  if (!price) throw new Error("bank_gold_unavailable");
+  const byTime = ok.filter((x) => x.quoteTime).sort((a, b) => String(b.quoteTime).localeCompare(String(a.quoteTime)));
+  const quoteTime = byTime[0]?.quoteTime ?? null;
+  return {
+    name: GOLD_NAME,
+    price: Number(price.toFixed(2)),
+    prevClose: Number(prevClose.toFixed(2)),
+    pct: prevClose ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0,
+    quoteDate: quoteTime ? String(quoteTime).slice(0, 10) : null,
+    quoteTime,
+    source: "jd_bank",
+    basis: "bank", // 银行积存金价，不是 SGE 现货报价
+    providers: ok.length,
+  };
+}
+
+// 最近一次成功的报价：所有源都挂时用它兜底（标 stale），总比页面上空着强
+let GOLD_LAST_GOOD = null;
+
+export function goldLastGood() {
+  return GOLD_LAST_GOOD ? { ...GOLD_LAST_GOOD } : null;
+}
+
+const remember = (v) => {
+  if (v && v.price > 0) GOLD_LAST_GOOD = { ...v, at: Date.now() };
+  return v;
+};
+
 export async function fetchGoldRealtime() {
-  // 主源新浪（数据最贴现货，但对云厂商 IP 会 403）→ 东财 push2（重试一次）→ 东财 push2delay
+  // 取价顺序（每一级都实测过可用性，见 DESIGN §4）：
+  //   1. 新浪 gds_AUTD（SGE 现货，最贴价；云厂商 IP 会被 403）
+  //   2. 东财 118.AU9999 push2 / push2delay（SGE 黄金9999；偶发 TCP 重置）
+  //   3. 京东金 6 家银行积存金中位（云上唯一稳定源，≈现货 + 点差）
+  //   4. 本进程最近一次成功价（标注 stale，24 小时内有效）
+  let primaryErr = null;
   try {
-    return await fetchGoldSina();
-  } catch (primaryErr) {
-    for (const host of GOLD_EM_HOSTS) {
-      const attempts = host === GOLD_EM_HOSTS[0] ? 2 : 1;
-      for (let attempt = 0; attempt < attempts; attempt++) {
-        try {
-          return await fetchGoldEastmoney(host);
-        } catch {
-          if (attempt + 1 < attempts) await new Promise((r) => setTimeout(r, 400));
-        }
+    return remember(await fetchGoldSina());
+  } catch (e) {
+    primaryErr = e;
+  }
+  for (const host of GOLD_EM_HOSTS) {
+    const attempts = host === GOLD_EM_HOSTS[0] ? 2 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        return remember(await fetchGoldEastmoney(host));
+      } catch {
+        if (attempt + 1 < attempts) await new Promise((r) => setTimeout(r, 400));
       }
     }
-    throw primaryErr; // 全挂：抛主源错误，保持原有错误语义
   }
+  try {
+    return remember(await fetchGoldBankMedian());
+  } catch {
+    // 继续往下走缓存
+  }
+  const cached = GOLD_LAST_GOOD;
+  if (cached && Date.now() - cached.at < 24 * 3600 * 1000) {
+    const { at, ...rest } = cached;
+    return { ...rest, stale: true, staleMinutes: Math.round((Date.now() - at) / 60000) };
+  }
+  throw primaryErr ?? new Error("gold_unavailable"); // 全挂：抛主源错误，保持原有错误语义
 }
 
 // ---- Daily kline history for stocks / ETFs / index (Tencent ifzq) ----

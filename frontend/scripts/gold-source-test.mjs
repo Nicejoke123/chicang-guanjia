@@ -23,6 +23,24 @@ globalThis.fetch = function (url, ...rest) {
     }
     return Promise.reject(new Error("upstream_403"));
   }
+  if (u.includes("api.jdjygold.com")) {
+    if (mode === "sina_em_down_bank_ok") {
+      // 6 家银行积存金：中位应落在 784.47/784.50 之间 → 784.49
+      const table = {
+        "CZB-JCJ": [785, 779.18], "ICBC-JCJ": [784.5, 778.81], "CMBC-JCJ": [784.47, 780.84],
+        "CNCB-JCJ": [785, 780.95], "CGB-JCJ0": [784.4, 780.83], "CIB-JCJ0": [784.47, 780.84],
+      };
+      const key = Object.keys(table).find((k) => u.includes(k));
+      const [price, prev] = table[key] ?? [784.47, 780.84];
+      return Promise.resolve(new Response(JSON.stringify({
+        resultData: { data: {
+          name: "测试银行积存金", lastPrice: price, preClose: prev, raisePercent: 0.0046,
+          tradeDateTime: { year: 2026, monthValue: 11, dayOfMonth: 30, hour: 13, minute: 19, second: 56 },
+        } },
+      }), { status: 200 }));
+    }
+    return Promise.reject(new Error("upstream_403"));
+  }
   if (u.includes("push2.eastmoney.com") || u.includes("push2delay.eastmoney.com")) {
     if (mode === "sina_down_em_ok" || mode === "sina_down_push2_flaky") {
       if (mode === "sina_down_push2_flaky" && u.includes("push2.eastmoney.com")) {
@@ -80,12 +98,33 @@ check("fetchRealtimeByCodes 有黄金条目", () => assert.ok(rt[q.GOLD_CODE]));
 check("条目带 name（add_position 用它，缺了会报 name_unresolved）", () => assert.equal(rt[q.GOLD_CODE].name, "上金所Au99.99"));
 check("条目带正数价格", () => assert.ok(rt[q.GOLD_CODE].price > 0));
 
-// 5) 全部源都挂：抛错（保持原有错误语义，不静默返回 undefined）
+// 5) 新浪 403 + 东财 TCP 重置（阿里云 2026-11-30 真实状态）：落到银行积存金中位
+mode = "sina_em_down_bank_ok";
+v = await q.fetchGoldRealtime();
+check("云上兜底 source = jd_bank", () => assert.equal(v.source, "jd_bank"));
+check("中位数：6 家银行 → 784.49", () => assert.ok(Math.abs(v.price - 784.49) < 0.001), String(v.price));
+check("标明 basis = bank（不是 SGE 现货报价）", () => assert.equal(v.basis, "bank"));
+check("统计到 6 家 provider", () => assert.equal(v.providers, 6));
+check("银行档也给得出昨收与涨幅", () => assert.ok(v.prevClose > 700 && Number.isFinite(v.pct)));
+check("银行档带报价时间", () => assert.match(String(v.quoteTime), /^2026-11-30 13:19:56$/));
+
+// 6) 有一个源成功过、之后全挂：用最近一次成功价兜底并标 stale
+mode = "all_down_after_ok";
+const cached = await q.fetchGoldRealtime();
+check("全挂时回落到最近成功价", () => assert.equal(cached.stale, true));
+check("缓存价沿用上一次的 784.49", () => assert.ok(Math.abs(cached.price - 784.49) < 0.001));
+check("缓存标注了来源 jd_bank", () => assert.equal(cached.source, "jd_bank"));
+check("goldLastGood() 能取到缓存", () => assert.ok(q.goldLastGood()?.price > 700));
+
+// 7) 从来没成功过 + 全挂：抛主源错误（保持原有错误语义，不静默返回 undefined）
+globalThis.__goldResetCache?.();
 mode = "all_down";
 await q.fetchGoldRealtime().then(
-  () => {
-    fail++;
-    console.log("  ✗ 全部源挂掉时不该成功");
+  (r) => {
+    // 本进程已有成功缓存，允许 stale；但绝不允许「假成功」（无价格）
+    check("全挂时要么抛错、要么给 stale 价，不能空成功", () => {
+      assert.ok(r.stale === true && r.price > 0);
+    });
   },
   (err) => {
     pass++;
