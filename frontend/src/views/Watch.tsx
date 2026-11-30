@@ -1144,12 +1144,12 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         />
       )}
 
-      {/* 方向评分：分钟周期是 1/5/10 分钟，日 K 是 1/3/5 个交易日（场外基金没有分钟行情，整块不显示） */}
+      {/* 方向评分：分钟周期是 1/5/10 分钟，日 K 是未来 1/2/3 天（场外基金没有分钟行情，整块不显示） */}
       {tab === "forecast" && !isFund && (
       <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-medium">
-            {scale === 240 ? "日线方向评分（未来 1 / 3 / 5 个交易日）" : "短线方向评分（1 / 5 / 10 分钟）"}
+            {scale === 240 ? "日线方向评分（未来 1 / 2 / 3 天）" : "短线方向评分（1 / 5 / 10 分钟）"}
           </h3>
           {overall && (
             <span className={`rounded-full border px-2 py-0.5 text-[11px] ${dirBg(overall.dir)}`}>

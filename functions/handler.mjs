@@ -111,7 +111,7 @@ async function watchPayload(code, scale) {
     m5Bars: m5?.bars ?? [],
     dailyBars,
     vwap: q?.avgPrice ?? null,
-    mode: scale === 240 ? "daily" : "intraday", // 日 K 视图给 1/3/5 个交易日
+    mode: scale === 240 ? "daily" : "intraday", // 日 K 视图给未来 1/2/3 天
   });
   // 日内 T 点：把支撑/压力 + ATR 换算成「低吸 / 高抛」两个价位（§6.18）
   const kind = classifyCode(code, q?.name ?? "");

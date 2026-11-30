@@ -35,13 +35,14 @@ export const HORIZONS = [
   { key: "m10", label: "未来 10 分钟", source: "m5", aggregate: 2 },
 ];
 
-// 日 K 视图的三档：1/3/5 个交易日。日线只有一份（没有「日线的日线」），
-// 所以三档的差别来自聚合倍数——3 日档用 3 根日线合成一根，5 日档用 5 根，
+// 日 K 视图的三档：未来 1 / 2 / 3 天（三个交易日）。日线只有一份（没有「日线的日线」），
+// 所以三档的差别来自聚合倍数——2 天档用 2 根日线合成一根，3 天档用 3 根，
 // 与分钟档 m10 = 2 根 5 分钟线的思路一致（同一套打分器，只换观察粒度）。
+// 用户口径：日线本来就慢，看 5 天太远，缩到 1/2/3 天更贴合做 T 和短线加减仓。
 export const HORIZONS_DAILY = [
-  { key: "d1", label: "未来 1 个交易日", source: "daily", aggregate: 1 },
-  { key: "d3", label: "未来 3 个交易日", source: "daily", aggregate: 3 },
-  { key: "d5", label: "未来 5 个交易日", source: "daily", aggregate: 5 },
+  { key: "d1", label: "未来 1 天", source: "daily", aggregate: 1 },
+  { key: "d2", label: "未来 2 天", source: "daily", aggregate: 2 },
+  { key: "d3", label: "未来 3 天", source: "daily", aggregate: 3 },
 ];
 
 export const STRATEGY_WEIGHTS = {
@@ -564,7 +565,7 @@ function dirOf(score) {
 
 // 主入口：三档预测 + 支撑压力 + 关键指标
 export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap = null, mode = "intraday" }) {
-  // mode = "daily"：日 K 视图，三档换成 1/3/5 个交易日，取数用日线本身
+  // mode = "daily"：日 K 视图，三档换成未来 1/2/3 天，取数用日线本身
   const isDaily = mode === "daily";
   const seriesByKey = isDaily ? { daily: dailyBars } : { m1: m1Bars, m5: m5Bars };
   const dailyCtx = dailyContext(dailyBars);
@@ -657,7 +658,7 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
     },
     vwap: vwap ?? null,
     disclaimer: isDaily
-      ? "日线方向评分为公开量价的启发式打分（1/3/5 个交易日按 1/3/5 根日线聚合），概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。"
+      ? "日线方向评分为公开量价的启发式打分（未来 1/2/3 个交易日，分别按 1/2/3 根日线聚合），概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。"
       : "分钟级方向评分为公开量价的启发式打分，概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。",
   };
 }

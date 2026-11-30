@@ -142,7 +142,8 @@ ok(lvFlat.supports.length === 0 && lvFlat.resistances.length === 0, "空数据�
 const weightsSum = Object.values(STRATEGY_WEIGHTS).reduce((s, v) => s + v, 0);
 ok(near(weightsSum, 1, 1e-9), "策略权重合计 = 1", String(weightsSum));
 ok(HORIZONS.map((h) => h.key).join(",") === "m1,m5,m10", "三档预测为 1/5/10 分钟");
-ok(HORIZONS_DAILY.map((h) => h.key).join(",") === "d1,d3,d5", "日 K 三档为 1/3/5 个交易日");
+ok(HORIZONS_DAILY.map((h) => h.key).join(",") === "d1,d2,d3", "日 K 三档为未来 1/2/3 天");
+ok(HORIZONS_DAILY.map((h) => h.aggregate).join(",") === "1,2,3", "日 K 三档分别按 1/2/3 根日线聚合");
 ok(INDEX_PRESETS.some((x) => x.code === "sh000001") && INDEX_PRESETS[0].code === "sh000001", "预置指数含上证且排第一");
 ok(INDEX_PRESETS.length >= 4, "预置指数至少 4 个");
 ok(SECTOR_PROXIES.length === 18, "板块代理 18 个", String(SECTOR_PROXIES.length));
@@ -177,31 +178,32 @@ ok(fcDown.horizons[0].probUp < 50, "偏空时偏多概率 < 50", String(fcDown.h
 const fcSame = buildForecast({ m1Bars: upBars2, m5Bars: upBars2, dailyBars: upBars2 });
 ok(fcSame.horizons[0].score === fcUp.horizons[0].score, "同一输入评分可复现");
 
-// ============ 3b) 日 K 视图：三档 = 1/3/5 个交易日 ============
+// ============ 3b) 日 K 视图：三档 = 未来 1/2/3 天 ============
 ok(fcUp.mode === "intraday", "分钟视图回包标 mode=intraday");
 const riseDaily = synth(Array.from({ length: 240 }, (_, i) => 10 * (1 + i * 0.0012)));
 const fcDay = buildForecast({ dailyBars: riseDaily, mode: "daily" });
 ok(fcDay.mode === "daily", "日 K 视图回包标 mode=daily");
-ok(fcDay.horizons.map((h) => h.key).join(",") === "d1,d3,d5", "日 K 三档是 d1/d3/d5");
-ok(fcDay.horizons.every((h) => h.label.includes("交易日")), "日 K 档位文案写「交易日」",
-  fcDay.horizons.map((h) => h.label).join("/"));
+ok(fcDay.horizons.map((h) => h.key).join(",") === "d1,d2,d3", "日 K 三档是 d1/d2/d3");
+ok(fcDay.horizons.map((h) => h.label).join("/") === "未来 1 天/未来 2 天/未来 3 天",
+  "日 K 档位文案写「未来 1/2/3 天」", fcDay.horizons.map((h) => h.label).join("/"));
 ok(fcDay.horizons.every((h) => h.ok === true), "240 根日线下三档都有结论");
-// 1 日档 = 原始根数，3 日档 = 240/3，5 日档 = 240/5：证明是按聚合倍数换粒度
-ok(fcDay.horizons.map((h) => h.bars).join(",") === "240,80,48", "三档分别用 1/3/5 根日线聚合",
+// 1 天档 = 原始根数，2 天档 = 240/2，3 天档 = 240/3：证明是按聚合倍数换粒度
+ok(fcDay.horizons.map((h) => h.bars).join(",") === "240,120,80", "三档分别用 1/2/3 根日线聚合",
   fcDay.horizons.map((h) => h.bars).join(","));
 ok(fcDay.horizons[0].dir === "up", "单边上涨的日线 → 1 日档偏多", `${fcDay.horizons[0].dir} ${fcDay.horizons[0].score}`);
 ok(fcDay.horizons.every((h) => h.votes.length === 8), "日 K 三档同样是 8 个策略维度");
 ok(Array.isArray(fcDay.levels?.supports) && Array.isArray(fcDay.levels?.resistances), "日 K 视图带支撑压力");
 ok(typeof fcDay.indicators?.rsi === "number", "日 K 视图带日线指标");
-ok(fcDay.disclaimer.includes("交易日"), "日 K 免责声明说明是 1/3/5 个交易日", fcDay.disclaimer);
+ok(fcDay.disclaimer.includes("1/2/3 个交易日"), "日 K 免责声明说明是未来 1/2/3 个交易日", fcDay.disclaimer);
 // 日线模式只吃日线：分钟数组传空也要能出结论（不因为「没有分钟行情」而报样本不足）
 ok(buildForecast({ m1Bars: [], m5Bars: [], dailyBars: riseDaily, mode: "daily" }).ok === true,
   "日 K 视图不依赖分钟数据");
-// 日线不够 5 根×25 时，5 日档自己降级为样本不足，但结构仍是三档
-const fewDaily = synth(Array.from({ length: 300 }, (_, i) => 10 * (1 + i * 0.0008))).slice(0, 120);
+// 日线只有 60 根时：1 天档够、2 天档 30 根够、3 天档 20 根不够 → 只有末档自己降级，结构仍是三档
+const fewDaily = synth(Array.from({ length: 300 }, (_, i) => 10 * (1 + i * 0.0008))).slice(0, 60);
 const fcFew = buildForecast({ dailyBars: fewDaily, mode: "daily" });
 ok(fcFew.horizons.length === 3, "日线偏少时仍返回三档结构");
-ok(fcFew.horizons[2].ok === false && typeof fcFew.horizons[2].reason === "string", "5 日档样本不足时给出原因",
+ok(fcFew.horizons[0].ok === true && fcFew.horizons[1].ok === true, "60 根日线：1 天档和 2 天档仍能出结论");
+ok(fcFew.horizons[2].ok === false && typeof fcFew.horizons[2].reason === "string", "3 天档样本不足时给出原因",
   JSON.stringify(fcFew.horizons[2].reason ?? ""));
 
 // ============ 3c) 实时播报（量能 / 资金 / 关键位 → 建议） ============
@@ -455,9 +457,9 @@ ok(d.body.forecast?.mode === "daily", "日 K 回包 forecast.mode=daily", String
 ok(d.body.signals?.mode === "daily", "日 K 回包播报也是 daily 口径", String(d.body.signals?.mode));
 ok(d.body.signals?.volume?.ratioBasis === "volumeRatio" || d.body.signals?.volume?.ok === false,
   "日 K 播报量能优先用量比（或明确样本不足）", String(d.body.signals?.volume?.ratioBasis));
-ok(d.body.forecast?.horizons.map((h) => h.key).join(",") === "d1,d3,d5", "日 K 三档是 d1/d3/d5",
+ok(d.body.forecast?.horizons.map((h) => h.key).join(",") === "d1,d2,d3", "HTTP 日 K 三档是 d1/d2/d3",
   (d.body.forecast?.horizons ?? []).map((h) => h.key).join(","));
-ok((d.body.forecast?.horizons ?? []).every((h) => h.label.includes("交易日")), "日 K 档位文案写「交易日」",
+ok((d.body.forecast?.horizons ?? []).every((h) => h.label.includes("天")), "HTTP 日 K 档位文案写「未来 N 天」",
   (d.body.forecast?.horizons ?? []).map((h) => h.label).join("/"));
 ok((d.body.forecast?.horizons ?? []).every((h) => h.ok === true || typeof h.reason === "string"),
   "日 K 每档给结论或原因");
