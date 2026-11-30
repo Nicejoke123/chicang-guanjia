@@ -91,8 +91,13 @@ export async function fetchBankGoldRealtime(bank) {
   };
 }
 
-// ---- Shanghai Gold Au99.99 (Sina, CNY per gram) — basis for 积存金 ----
-export async function fetchGoldRealtime() {
+// ---- Shanghai Gold Au99.99 (CNY per gram) — basis for 积存金 ----
+// 双源：新浪 gds_AUTD（最贴现货）→ 东方财富 118.AU9999（上金所黄金9999）。
+// 2026-11-30 事故：新浪对阿里云杭州整段返回 403，导致「加积存金」报 name_unresolved、
+// 持仓黄金取不到价；东财同机可用，因此新浪失败必须自动切东财。
+export const GOLD_NAME = "上金所Au99.99";
+
+async function fetchGoldSina() {
   const res = await get("https://hq.sinajs.cn/list=gds_AUTD", {
     Referer: "https://finance.sina.com.cn",
   });
@@ -101,14 +106,69 @@ export async function fetchGoldRealtime() {
   if (!m) throw new Error("gold_parse_failed");
   const f = m[1].split(",");
   const price = num(f[0]);
+  if (!price || price <= 0) throw new Error("gold_unavailable");
   const prev = num(f[7]);
   return {
-    name: "上金所Au99.99",
+    name: GOLD_NAME,
     price,
     prevClose: prev ?? price,
     pct: prev ? Number((((price - prev) / prev) * 100).toFixed(2)) : 0,
     quoteDate: f[12],
+    source: "sina",
   };
+}
+
+// 东财有两个行情域名：push2 偶发连接重置，push2delay 延迟行情更稳，两个都试
+const GOLD_EM_HOSTS = ["push2.eastmoney.com", "push2delay.eastmoney.com"];
+
+async function fetchGoldEastmoney(host = GOLD_EM_HOSTS[0]) {
+  const res = await get(
+    `https://${host}/api/qt/stock/get?secid=118.AU9999&fields=f43,f44,f45,f46,f58,f59,f60,f86,f169,f170`,
+  );
+  const j = await res.json();
+  const d = j?.data;
+  const scale = 10 ** (num(d?.f59) ?? 2); // f59 = 小数位；f43/f60 是放大后的整数
+  const raw = num(d?.f43);
+  const price = raw != null ? raw / scale : null;
+  if (!price || price <= 0) throw new Error("gold_unavailable");
+  const rawPrev = num(d?.f60);
+  const prev = rawPrev != null ? rawPrev / scale : price;
+  const quoteDate = quoteDateOfTs(num(d?.f86));
+  return {
+    name: GOLD_NAME,
+    price: Number(price.toFixed(2)),
+    prevClose: Number(prev.toFixed(2)),
+    pct: prev ? Number((((price - prev) / prev) * 100).toFixed(2)) : 0,
+    quoteDate,
+    source: "eastmoney",
+  };
+}
+
+function quoteDateOfTs(ts) {
+  if (!ts) return null;
+  const dt = new Date(ts * 1000);
+  if (Number.isNaN(dt.getTime())) return null;
+  const p2 = (x) => String(x).padStart(2, "0");
+  return `${dt.getFullYear()}-${p2(dt.getMonth() + 1)}-${p2(dt.getDate())}`;
+}
+
+export async function fetchGoldRealtime() {
+  // 主源新浪（数据最贴现货，但对云厂商 IP 会 403）→ 东财 push2（重试一次）→ 东财 push2delay
+  try {
+    return await fetchGoldSina();
+  } catch (primaryErr) {
+    for (const host of GOLD_EM_HOSTS) {
+      const attempts = host === GOLD_EM_HOSTS[0] ? 2 : 1;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        try {
+          return await fetchGoldEastmoney(host);
+        } catch {
+          if (attempt + 1 < attempts) await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+    }
+    throw primaryErr; // 全挂：抛主源错误，保持原有错误语义
+  }
 }
 
 // ---- Daily kline history for stocks / ETFs / index (Tencent ifzq) ----

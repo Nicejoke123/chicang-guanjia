@@ -6,7 +6,7 @@ import {
   fetchFundIndexBinding, fetchFundTopHoldings, fetchFundTargetEtf, fetchBankGoldRealtime,
   fetchFundHoldingsDetail, fetchFundProfile,
   fetchSseEtfShareMap, BROAD_ETF_FAMILIES, BROAD_ETF_CODES,
-  lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_BANKS,
+  lookupSymbol, isExchangeCode, isFundCode, GOLD_CODE, GOLD_NAME, GOLD_BANKS,
   fetchSw1Constituents, fetchTradingDate,
   fetchMinuteKline, fetchTencentRealtime, searchSymbols,
 } from "./quotes.mjs";
@@ -2020,6 +2020,8 @@ async function route(action, method, request, supabase, url) {
         name = rt[code]?.name ?? (isFundCode(code) ? await fetchFundName(code.slice(1)) : null);
       } catch { /* fall through */ }
     }
+    // 积存金的名称是固定的，不依赖行情源上游：两个行情源同时挂掉也能正常录入
+    if (!name && assetType === "gold") name = GOLD_NAME;
     if (!name) return json({ error: "name_unresolved", ok: false }, 400);
     const dup = await selectWhere(supabase, "positions", "id", { user_id: uid, code });
     if (dup.length) return json({ error: "duplicate_code", ok: false }, 409);

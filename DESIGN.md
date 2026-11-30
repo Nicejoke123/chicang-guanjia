@@ -56,7 +56,7 @@
 | 业务 | `functions/handler.mjs`（路由+业务）、`functions/quotes.mjs`（行情）、`functions/rules.mjs`（规则，纯函数） |
 | 存储 | MySQL（mysql2 连接池），通过 `mysql-supabase.mjs` 的 **supabase-js 兼容查询层**访问 |
 | 部署 | 阿里云 ECS（`cn-hangzhou`，`http://120.26.36.114:8082`），Docker 单容器；push 即自动部署（§9.1）。微信云托管已于 2026-11-30 到期停用 |
-| 外部数据 | 腾讯行情、新浪（黄金/日线/申万行业成分股）、东方财富基金 API、京东金行情聚合（详见 §4） |
+| 外部数据 | 腾讯行情、新浪（日线/分钟线/申万行业成分股）、东方财富（基金 API + 黄金 118.AU9999）、京东金行情聚合（详见 §4） |
 
 ---
 
@@ -237,7 +237,8 @@ snapshots（按 code 全局共享，跨用户）
 | --- | --- | --- |
 | A股/ETF 实时 | `qt.gtimg.cn/q=…` | **GBK** 编码；`~` 分隔取位：f[1]名 f[3]价 f[4]昨收 f[5]开 f[32]涨跌幅 f[30]时间 f[33/34]高低 |
 | 日 K 历史（前复权） | `web.ifzq.gtimg.cn/…fqkline` | 回填 60 日历史、F5 基准（sh000300） |
-| 积存金基准 | `hq.sinajs.cn/list=gds_AUTD` | 需 Referer 头；f[0]价 f[7]昨收；SGE Au99.99 |
+| 积存金基准①（主源） | `hq.sinajs.cn/list=gds_AUTD` | 需 Referer 头；f[0]价 f[7]昨收；SGE Au99.99。**会对云厂商 IP 直接 403**（2026-11-30 阿里云杭州实测，见下方注意事项） |
+| 积存金基准②（兜底） | `push2.eastmoney.com/api/qt/stock/get?secid=118.AU9999&fields=f43,f58,f59,f60,f86` | 东财·上金所黄金9999：`f43`现价 `f60`昨收（都按 `f59` 位小数放大，需除以 10^f59）、`f86` 时间戳、`f58` 名称。偶发连接重置 → **重试一次**，仍失败换 `push2delay.eastmoney.com`（延迟行情，同字段） |
 | 银行积存金 | `api.jdjygold.com`（京东聚合） | 白名单：浙商/工商/民生/中信/广发/兴业；**招行无公开源**留 SGE；浙商约 24h 报价 |
 | 基金净值历史 | `fundmobapi.eastmoney.com/FundMNHisNetList` | 实时「基金价」=最近 1–3 条净值（quoteTime=净值日期） |
 | 基金名称/档案 | `fund.eastmoney.com/pingzhongdata`、`FundMNNBasicInformation` | 档案含风险指标、申赎状态、费率、QDII 判定 |
@@ -1365,6 +1366,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 2026-10-22 · M11 宽基资金流 | §6.14：新 Tab「市场」+ `action=etfflow`，口径= ETF 总份额变化 × 净值（上交所官方历史份额，7 族 14 只）；三级 run_state 缓存；`frontend/scripts/m11-etfflow-e2e.mjs` 22 条断言；修「空结果跨日被当历史缓存」导致 as_of 卡在再前一天的缺陷；顺带修 m5-e2e 两条钟点敏感断言（收盘后误红）；无 DDL |
 | 2026-11-04 · M13 趋势市闸门 + 板块趋势 | §6.16：新 `action=market`（免 user_id），趋势市四档评分（3 指数 55% + 18 板块广度 45%）+ 18 个板块趋势与拐点（金叉/死叉/收复60日线/斜率翻转，最近 10 个交易日）；建议闸门：空头/偏弱（<40 分）时 F1/E1/G1 买入建议降级 watch/info 并 7 天冷却（卖出不动、同日重算幂等）；前端市场页趋势市卡片 + 板块趋势筛选、总览/信号趋势市提示、建议卡「已限流」徽标；`frontend/scripts/m13-market-e2e.mjs` 45 条 + 引擎冒烟 35 条；无 DDL |
 | 2026-11-27 · M15+++++ 看盘波段线 | §6.18-11：当前周期用 `max(1.15×ATR14, 现价×周期最小反转百分比)` 反向确认高低拐点，已确认段紫色实线、最新未确认段虚线；支持 1/5/15/30/60 分钟与日 K，1 分钟只在当天确认，场外基金按日净值识别。缩放/平移保留窗口相邻拐点并裁到价格区；图例、阈值脚注与悬停读数说明确认状态。`watch` 新增 `swing`，纯函数 `buildSwingLine()`，不新增请求/DDL/存储，不改评分、T 点与建议。`m15-watch-e2e.mjs` 156 → 177 条，全套 658 条 |
+| 2026-11-30 · 黄金取价加东财兜底 | **事故**：阿里云杭州整段 IP 请求新浪 `hq.sinajs.cn` 返回 **403**（容器内/宿主机均复现），而积存金的名称与基准价唯一来源就是它 → 「添加积存金」报 `name_unresolved`（未能识别该代码的名称）、已持仓黄金取不到价。**修复**：`fetchGoldRealtime` 改为三级链「新浪 → 东财 `118.AU9999` push2（重试 1 次）→ push2delay」，各源统一返回 `{name:'上金所Au99.99', price, prevClose, pct, quoteDate, source}`；`add_position` 对 `asset_type=gold` 增加名称兜底（名称是固定常量，不再依赖上游可用性），行情源全挂也能录入。新增纯进程测试 `frontend/scripts/gold-source-test.mjs`（17 条：三条链路 + 缩放换算 + 全挂抛错），已并入 `.diag/run-all.sh`（总 675 条）|
 | 2026-11-30 · 生产迁到阿里云 ECS | 微信云托管到期停用，生产改为阿里云 ECS（`cn-hangzhou`，2C/2G）+ Docker，`push main` → GitHub Actions → SSH → `/root/auto-deploy.sh` 自动 `docker build` 并重建容器（约 20 秒），地址 `http://120.26.36.114:8082`；同机 MySQL 8.0 容器 `cc-mysql`。已做首份备份（8 张表）。因实例为 trial 按量、且域名未 ICP 备案，暂只能用 IP + 端口访问，未加 HTTPS/登录鉴权（已知风险，见 §11）。仓库清理：`chicang-cloudrun.zip` 移出版本库、`deploy/cloudrun/` 标停用、README/AGENTS/DESIGN 口径全部改写 |
 | 2026-11-27 · M16 行业情绪度 + 拥挤度 | §6.19：申万一级 31 行业各加两个维度——**情绪度**（45% 涨跌停净家数 + 35% 强势弱势差 + 20% 均值−中位龙头带动，五档 亢奋≥70…冰冷<30）与**拥挤度**（行业成交额占全市场比重，相对自身近 N 日 z 分位，每 σ 15 分；历史不足 8 天或占比无离散度时退回 31 行业横向分位并在 `crowding_basis` 标明，绝不混用两种口径）。`run_state` 快照多存 `shr`（各行业占比），`historyKeep` 12 → 30；缓存 key 不变、旧快照无 `shr` 也不崩。前端：汇总行全市场情绪 chip、行内情绪/拥挤/占比、新增「宽度/情绪/拥挤」排序、板块卡片挂情绪度、口径脚注与底部说明、窄屏分段 Tab 不折行。`frontend/scripts/m16-temp-e2e.mjs` 71 条，全套 637 条；顺带修 m6/m13 两条数据依赖型脆弱断言。无 DDL |
 | 2026-11-27 · M15++ 图上标注 + 基金净值线 + 刷新节奏 | §6.18-7：① K 线图叠三类标注——T 点粗虚线（右列价签）、我的买卖点（买 ▲ 绿 / 卖 ▼ 红，来自 `trades` 的新字段 `position_code`，按 `trade_date` 落到对应 K 线）、买入均价灰色虚线；T 点/成本线/买卖点只按 ±8% 兜底过滤，避免 1 分钟图上偏一点就消失，和 T 点同价的支撑压力不再重复标字。② 场外基金 `f######` 进看盘：`kind="fund"` 折线模式（不画蜡烛/成交量），`tpoints.ok=false` 明说份额 T+1 确认做不了日内 T，分钟评分整块隐藏；基金净值 10 分钟缓存。③ 刷新节奏：盘中 15 秒、收盘/休市 3 分钟静默校对（开盘自动切回 15 秒）、页面后台不拉，状态胶囊收盘时显示「已收盘 · 不自动刷新 15s」。`m15-watch-e2e.mjs` 132 → 149 条，全套 558 条；无 DDL |
