@@ -291,9 +291,12 @@ function TAssistant({
   const canSell = baseQty > 0;
   const lowTouched = tp.low.state === "touched";
   const highTouched = tp.high.state === "touched";
+  // 低吸被闸门暂停时，不要再问「你买了吗」——那等于鼓励逆势接刀
+  const buyOk = guard?.buyAllowed !== false;
   const askSide: "buy" | "sell" | null = !tAns && !tForm
-    ? (lowTouched ? "buy" : highTouched ? "sell" : null)
+    ? (buyOk && lowTouched ? "buy" : highTouched ? "sell" : null)
     : null;
+  const lowSkipped = lowTouched && !buyOk && !highTouched;
   const spread = Math.max(0, tp.high.price - tp.low.price);
   const qty = Math.max(0, planN);
   const feePct = tp.costPct / 100;
@@ -380,6 +383,12 @@ function TAssistant({
           <p className="mt-1 text-[11px] text-muted-foreground">
             今天两个价位都还没碰到（低吸 {nf(tp.low.price, decimals)} / 高抛 {nf(tp.high.price, decimals)}）。
             碰到了我再问你。
+          </p>
+        )}
+        {lowSkipped && !tForm && (
+          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+            今天<span className="text-down">低吸 {nf(tp.low.price, decimals)}</span> 触及过，但低吸已暂停（见上方闸门），
+            这一侧不记成交 —— 今天只做「先卖后买」。
           </p>
         )}
         {tAns === "skip" && !tForm && (
