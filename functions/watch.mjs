@@ -807,6 +807,95 @@ export function buildWatchSignals({ bars = [], quote = null, forecast = null, mo
   };
 }
 
+// ---------- 做 T 闸门（M17b）：行情烂 / 量少 / 抛压重 → 暂停低吸 ----------
+// 用户说「当前行情烂就暂停，比如量少了或者抛压重，就不建议买入」。
+// 这里不改 T 点价位（价位是支撑压力 + ATR 换算出来的，客观），只在**买入这一侧**加一道闸：
+// 硬条件命中就 buyAllowed=false（低吸暂停），软条件只提示「挑更狠的价」。
+// 高抛（先卖后买）始终允许——烂行情里先卖反而是自保，但会提醒别指望反弹高度。
+export const T_GUARD_CONFIG = {
+  marketPausePct: -1, // 上证当日 ≤ -1% → 暂停低吸（泥沙俱下别逆势接）
+  marketCautionPct: -0.5,
+  volPause: 0.6, // 量能比 < 0.6 → 缩量阴跌，暂停低吸
+  volCaution: 0.75,
+  buySharePause: 0.4, // 主动买盘 ≤ 40% → 抛压重，暂停低吸
+  buyShareCaution: 0.45,
+  vwapGap: 0.003,
+};
+
+export function buildTGuard({ quote = null, signals = null, market = null } = {}) {
+  const cfg = T_GUARD_CONFIG;
+  const price = numOr(quote?.price);
+  const vwap = numOr(quote?.avgPrice);
+  const marketPct = numOr(market?.pct);
+  const reasons = [];
+  const hard = (key, text) => reasons.push({ key, level: "pause", text });
+  const soft = (key, text) => reasons.push({ key, level: "caution", text });
+
+  // 1) 大盘环境
+  if (marketPct != null) {
+    if (marketPct <= cfg.marketPausePct) {
+      hard("market", `大盘（上证）${marketPct.toFixed(2)}%，今天是泥沙俱下，逆势低吸容易接在半山腰`);
+    } else if (marketPct <= cfg.marketCautionPct) {
+      soft("market", `大盘（上证）${marketPct.toFixed(2)}%，环境偏弱，低吸只接更狠的价`);
+    }
+  }
+  // 2) 量能（缩量阴跌里接刀最疼）
+  const vol = signals?.volume;
+  if (vol?.ok && Number.isFinite(vol.ratio)) {
+    if (vol.ratio < cfg.volPause) {
+      hard("volume", `量能只剩基准的 ${pct(vol.ratio)}%，缩量阴跌说明卖压还没消化完，这时候低吸就是接刀`);
+    } else if (vol.ratio < cfg.volCaution) {
+      soft("volume", `量能缩到 ${pct(vol.ratio)}%，就算反弹力度也有限`);
+    }
+  }
+  // 3) 抛压：主动买盘占比（量价推算）+ 主力资金（新浪）
+  const buyShare = numOr(vol?.buyShare);
+  if (buyShare != null) {
+    if (buyShare <= cfg.buySharePause) hard("pressure", `主动买盘只占 ${pct(buyShare)}%，卖盘在主导，抛压重，先别买`);
+    else if (buyShare <= cfg.buyShareCaution) soft("pressure", `主动买盘 ${pct(buyShare)}%，略偏卖方`);
+  }
+  const flow = signals?.flow;
+  if (flow?.available) {
+    if (flow.state === "heavy_out") {
+      hard("flow", `主力净流出 ${flow.netMainYi} 亿${flow.mainPct != null ? `（占成交额 ${flow.mainPct}%）` : ""}，资金在撤，别逆着接`);
+    } else if (flow.state === "out") {
+      soft("flow", `主力小幅净流出 ${flow.netMainYi} 亿`);
+    }
+  }
+  // 4) 位置：跌破日内均价只算谨慎；跌破支撑直接暂停（下跌没止住）
+  if (price != null && vwap != null && price < vwap * (1 - cfg.vwapGap)) {
+    soft("vwap", `现价 ${fmtP(price)} 在日内均价 ${fmtP(vwap)} 下方，低吸要等它站回均价`);
+  }
+  if ((signals?.alerts ?? []).some((a) => a.key === "break_support")) {
+    hard("support", "已经跌破支撑位，下跌还没止住，先别接");
+  }
+
+  const hardHits = reasons.filter((r) => r.level === "pause");
+  const level = hardHits.length ? "pause" : reasons.length ? "caution" : "ok";
+  const buyAllowed = level !== "pause";
+  const headline = level === "pause" ? "今天先别做低吸（做 T 只能先卖后买）"
+    : level === "caution" ? "低吸条件偏弱：只接更狠的价、份数减半"
+      : "条件还行，按 T 点执行";
+  let advice;
+  if (level === "pause") {
+    advice = `${hardHits[0].text}。有底仓的话可以先卖后买（高抛照做），但别指望反弹高度：到高抛点一半以上就可以落袋。`;
+  } else if (level === "caution") {
+    advice = "低吸只接第一档更低的位置、份数按底仓一半；高抛照常，别追着卖。";
+  } else {
+    advice = "低吸 / 高抛都按 T 点区间挂，份数按底仓 1/3。";
+  }
+  return {
+    ok: true,
+    level,
+    buyAllowed,
+    sellAllowed: true,
+    marketPct: marketPct == null ? null : Number(marketPct.toFixed(2)),
+    reasons,
+    headline,
+    advice,
+  };
+}
+
 // ---------- 日内 T 点（低吸 / 高抛） ----------
 // 用户要的「T 点」= 拿支撑/压力 + ATR + 日内均价，翻译成两个可执行价位：
 // 「回落到哪儿接回来」「反弹到哪儿先卖一手」。它是**价位换算**，不是方向预测：

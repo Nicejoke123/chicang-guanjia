@@ -5,7 +5,7 @@ import {
   HORIZONS, HORIZONS_DAILY, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
-  buildWatchSignals, WATCH_SIGNAL_CONFIG,
+  buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -303,6 +303,58 @@ const sigDaily = buildWatchSignals({
 ok(sigDaily.mode === "daily", "播报：日 K 模式标记正确");
 ok(sigDaily.volume.ratioBasis === "volumeRatio" && sigDaily.volume.ratio === 0.55, "播报：日 K 用腾讯量比做量能口径", String(sigDaily.volume.ratio));
 
+// ============ 3d) 做 T 闸门：行情烂 / 量少 / 抛压重 → 暂停低吸 ============
+const gQuote = { price: 10.1, prevClose: 10.05, avgPrice: 10, amount: 100000 }; // 现价在均价上方
+const gSigs = (over = {}) => ({
+  volume: { ok: true, ratio: 1.2, buyShare: 0.6, state: "normal", ...(over.volume ?? {}) },
+  flow: { available: true, state: "in", netMainYi: 1, mainPct: 3, ...(over.flow ?? {}) },
+  alerts: over.alerts ?? [],
+});
+
+const gOk = buildTGuard({ quote: gQuote, signals: gSigs(), market: { pct: 0.5 } });
+ok(gOk.level === "ok" && gOk.buyAllowed === true, "闸门：环境正常 → 允许低吸", gOk.level);
+ok(gOk.reasons.length === 0, "闸门：环境正常没有拦阻理由");
+ok(gOk.sellAllowed === true, "闸门：高抛（先卖后买）始终允许");
+
+const gMarket = buildTGuard({ quote: gQuote, signals: gSigs(), market: { pct: -1.4 } });
+ok(gMarket.level === "pause", "闸门：大盘跌 1.4% → 暂停低吸", gMarket.level);
+ok(gMarket.buyAllowed === false, "闸门：暂停时买侧关闭");
+ok(gMarket.reasons.some((r) => r.key === "market"), "闸门：给出「大盘烂」这条理由");
+ok(gMarket.headline.includes("别做低吸"), "闸门：结论直接写「先别做低吸」", gMarket.headline);
+ok(gMarket.advice.includes("先卖后买") || gMarket.advice.includes("高抛"), "闸门：暂停时仍告诉你能先卖后买", gMarket.advice);
+
+const gShrink = buildTGuard({ quote: gQuote, signals: gSigs({ volume: { ratio: 0.45 } }), market: { pct: 0.3 } });
+ok(gShrink.level === "pause" && gShrink.reasons.some((r) => r.key === "volume"), "闸门：量能只剩 45% → 暂停低吸（缩量不接刀）", gShrink.level);
+
+const gPress = buildTGuard({ quote: gQuote, signals: gSigs({ volume: { buyShare: 0.33 } }), market: { pct: 0.3 } });
+ok(gPress.level === "pause" && gPress.reasons.some((r) => r.key === "pressure"), "闸门：主动买盘 33% → 抛压重，暂停低吸", gPress.level);
+
+const gFlow = buildTGuard({ quote: gQuote, signals: gSigs({ flow: { state: "heavy_out", netMainYi: -5, mainPct: -9 } }), market: { pct: 0.3 } });
+ok(gFlow.level === "pause" && gFlow.reasons.some((r) => r.key === "flow"), "闸门：主力大幅净流出 → 暂停低吸", gFlow.level);
+ok(gFlow.reasons.find((r) => r.key === "flow").text.includes("-5 亿"), "闸门：理由里带上净流出金额");
+
+const gBreak = buildTGuard({ quote: gQuote, signals: gSigs({ alerts: [{ key: "break_support", level: "alert", title: "x", detail: "y" }] }), market: { pct: 0.3 } });
+ok(gBreak.level === "pause" && gBreak.reasons.some((r) => r.key === "support"), "闸门：已跌破支撑 → 暂停低吸", gBreak.level);
+
+// 只有软条件：谨慎但**不**关闭买侧（别把「偏弱」当「禁止」）
+const gSoft = buildTGuard({
+  quote: { ...gQuote, price: 9.98, avgPrice: 10.05 },
+  signals: gSigs({ volume: { ratio: 0.7, buyShare: 0.43 }, flow: { state: "flat", netMainYi: 0.1, mainPct: 0.2 } }),
+  market: { pct: -0.6 },
+});
+ok(gSoft.level === "caution", "闸门：大盘 -0.6% + 量能 0.7 + 买盘 43% → 谨慎不暂停", gSoft.level);
+ok(gSoft.buyAllowed === true, "闸门：谨慎档仍然允许低吸（只是挑更狠的价）");
+ok(gSoft.reasons.every((r) => r.level === "caution"), "闸门：谨慎档里没有硬拦阻");
+ok(gSoft.advice.includes("份数") || gSoft.advice.includes("更"), "闸门：谨慎档给「减半 / 接更低」的具体做法", gSoft.advice);
+
+// 缺数据不能算「行情好」也不能算「禁买」：无信号时按大盘判断
+const gBare = buildTGuard({ quote: { price: 10, prevClose: 10 }, signals: null, market: null });
+ok(gBare.level === "ok" && gBare.buyAllowed === true, "闸门：没有量价/大盘数据时不乱拦（也给不出多头理由）", gBare.level);
+ok(typeof gBare.headline === "string" && gBare.headline.length > 0, "闸门：无论哪档都给一句结论");
+
+ok(T_GUARD_CONFIG.marketPausePct < T_GUARD_CONFIG.marketCautionPct, "闸门：大盘阈值顺序正确（暂停比谨慎更严）");
+ok(T_GUARD_CONFIG.volPause < T_GUARD_CONFIG.volCaution, "闸门：量能阈值顺序正确");
+
 // ============ 4) HTTP：action=watch ============
 let w = await get("watch", { code: "sh000001", scale: "5" });
 if (w.status !== 200 || w.body.ok !== true) {
@@ -336,6 +388,10 @@ ok(["bull", "bear", "neutral"].includes(wb.signals.stance.dir), "播报结论三
 ok(typeof wb.signals.stance.advice === "string" && wb.signals.stance.advice.length > 10, "播报带一句建议");
 ok(typeof wb.signals.volume.ratio === "number", "播报带量能倍数");
 ok(typeof wb.signals.flow.available === "boolean", "播报标明资金口径是否可用");
+ok(wb.tguard && ["ok", "caution", "pause"].includes(wb.tguard.level), "HTTP 回包带做 T 闸门", String(wb.tguard?.level));
+ok(typeof wb.tguard.buyAllowed === "boolean", "闸门标明买侧是否允许");
+ok(Array.isArray(wb.tguard.reasons), "闸门带拦阻理由列表");
+ok(typeof wb.tguard.advice === "string" && wb.tguard.advice.length > 5, "闸门带一句做法建议");
 ok(wb.swing && wb.swing.scale === 5 && typeof wb.swing.ok === "boolean", "watch 回包带当前周期波段线");
 ok(Array.isArray(wb.swing.points) && wb.swing.points.every((p) =>
   Number.isInteger(p.i) && p.i >= 0 && p.i < wb.candles.length && ["high", "low"].includes(p.kind)

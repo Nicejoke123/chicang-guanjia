@@ -18,8 +18,8 @@ import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
 import type {
-  PositionView, WatchData, WatchHorizon, WatchSearchResult, WatchSignalAlert, WatchSignals, WatchTPoint,
-  WatchTPoints, WatchlistEntry,
+  PositionView, TGuard, WatchData, WatchHorizon, WatchSearchResult, WatchSignalAlert, WatchSignals,
+  WatchTPoint, WatchTPoints, WatchlistEntry,
 } from "../types";
 
 const SCALES = [
@@ -57,6 +57,10 @@ const DISPLAY_COUNT: Record<number, number> = { 1: 180, 5: 120, 15: 96, 30: 96, 
 const CODE_KEY = "watch:code";
 const SCALE_KEY = "watch:scale";
 const NOTIFY_KEY = "watch:alert-toast"; // 「播报提醒」开关（只是页面内提示，不推送）
+const CARD_TAB_KEY = "watch:card-tab"; // K 线下方四块内容记住上次看的那块
+
+type CardTabKey = "signal" | "forecast" | "tpoint" | "tassist";
+type CardTabMeta = { key: CardTabKey; label: string; badge: string | null; tone: string; show: boolean };
 
 const dirCls = (dir: string) =>
   dir === "up" ? "text-up" : dir === "down" ? "text-down" : "text-muted-foreground";
@@ -102,10 +106,14 @@ const T_STATE_TEXT: Record<string, string> = {
   wait: "等价格过来",
 };
 
-function TPointBox({ p, side, decimals }: { p: WatchTPoint; side: "low" | "high"; decimals: number }) {
+function TPointBox({ p, side, decimals, paused = false }: {
+  p: WatchTPoint; side: "low" | "high"; decimals: number; paused?: boolean;
+}) {
   const isLow = side === "low";
   const tone = isLow ? "text-down" : "text-up";
-  const ring = p.state === "touched"
+  const ring = paused
+    ? "border-border bg-secondary/20 opacity-60"
+    : p.state === "touched"
     ? (isLow ? "border-emerald-500/50 bg-emerald-500/10" : "border-red-500/50 bg-red-500/10")
     : p.state === "near"
       ? (isLow ? "border-emerald-500/30 bg-emerald-500/5" : "border-red-500/30 bg-red-500/5")
@@ -116,8 +124,10 @@ function TPointBox({ p, side, decimals }: { p: WatchTPoint; side: "low" | "high"
         <span className="text-[11px] font-medium text-muted-foreground">
           {isLow ? "低吸（接回来）" : "高抛（先还一手）"}
         </span>
-        <span className={`rounded px-1.5 py-0.5 text-[10px] ${p.state === "wait" ? "bg-secondary text-muted-foreground" : `${tone}`}`}>
-          {T_STATE_TEXT[p.state] ?? p.state}
+        <span className={`rounded px-1.5 py-0.5 text-[10px] ${
+          paused ? "bg-red-500/10 text-red-500" : p.state === "wait" ? "bg-secondary text-muted-foreground" : `${tone}`
+        }`}>
+          {paused ? "低吸已暂停" : (T_STATE_TEXT[p.state] ?? p.state)}
         </span>
       </div>
       <div className="mt-0.5 flex items-baseline gap-1.5">
@@ -130,11 +140,41 @@ function TPointBox({ p, side, decimals }: { p: WatchTPoint; side: "low" | "high"
         距现价 {p.distPct > 0 ? "+" : ""}{p.distPct.toFixed(2)}%{p.hits > 1 ? ` · ${p.hits} 次触及` : ""}
       </div>
       {p.basis && <div className="mt-1 text-[10px] leading-snug text-muted-foreground">{p.basis}</div>}
+      {paused && <div className="mt-1 text-[10px] leading-snug text-muted-foreground">这个价位先别买 —— 见上方「今天为什么暂停低吸」</div>}
     </div>
   );
 }
 
-function TPointsCard({ tp, price, decimals }: { tp: WatchTPoints | null; price: number | null; decimals: number }) {
+function TGuardBanner({ guard }: { guard: TGuard | null | undefined }) {
+  if (!guard || guard.level === "ok") return null;
+  const pause = guard.level === "pause";
+  return (
+    <div className={`mb-2 rounded-lg border p-2.5 ${pause ? "border-red-500/40 bg-red-500/[0.06]" : "border-amber-500/40 bg-amber-500/[0.06]"}`}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${pause ? "bg-red-500/15 text-red-500" : "bg-amber-500/15 text-amber-600"}`}>
+          {pause ? "暂停低吸" : "低吸谨慎"}
+        </span>
+        <span className="text-[11px] font-medium">{guard.headline}</span>
+        {guard.marketPct != null && (
+          <span className={`num text-[10px] ${guard.marketPct < 0 ? "text-down" : "text-up"}`}>上证 {guard.marketPct > 0 ? "+" : ""}{guard.marketPct}%</span>
+        )}
+      </div>
+      <ul className="mt-1 space-y-0.5">
+        {guard.reasons.map((r) => (
+          <li key={r.key} className="flex gap-1.5 text-[10px] leading-relaxed text-muted-foreground">
+            <i className={`mt-1.5 size-1 shrink-0 rounded-full ${r.level === "pause" ? "bg-red-500" : "bg-amber-500"}`} />
+            <span>{r.text}</span>
+          </li>
+        ))}
+      </ul>
+      <p className="mt-1 text-[10px] leading-relaxed">{guard.advice}</p>
+    </div>
+  );
+}
+
+function TPointsCard({ tp, price, decimals, guard }: {
+  tp: WatchTPoints | null; price: number | null; decimals: number; guard?: TGuard | null;
+}) {
   if (!tp) return null;
   if (!tp.ok) {
     return (
@@ -155,6 +195,7 @@ function TPointsCard({ tp, price, decimals }: { tp: WatchTPoints | null; price: 
   const gradeText = tp.grade === "good" ? "值得做" : tp.grade === "ok" ? "勉强够成本" : "太窄，别折腾";
   return (
     <div className="anim-rise d2 rounded-xl border border-primary/25 bg-primary/[0.04] p-3 lg:p-4">
+      <TGuardBanner guard={guard} />
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-medium">日内 T 点（低吸 / 高抛）</h3>
         <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -168,7 +209,7 @@ function TPointsCard({ tp, price, decimals }: { tp: WatchTPoints | null; price: 
       </div>
 
       <div className="grid gap-2 sm:grid-cols-2">
-        <TPointBox p={tp.low} side="low" decimals={decimals} />
+        <TPointBox p={tp.low} side="low" decimals={decimals} paused={guard?.buyAllowed === false} />
         <TPointBox p={tp.high} side="high" decimals={decimals} />
       </div>
 
@@ -203,7 +244,7 @@ function TPointsCard({ tp, price, decimals }: { tp: WatchTPoints | null; price: 
 }
 
 function TAssistant({
-  tp, kind, code, decimals, pos, baseQty, planN, setPlan, suggestQty,
+  tp, kind, code, decimals, pos, baseQty, planN, setPlan, suggestQty, guard,
   todayTrades, tAns, tForm, setTForm, baseForm, setBaseForm, busy,
   onSubmitTrade, onSubmitBase, onSkip,
 }: {
@@ -217,6 +258,7 @@ function TAssistant({
   setPlan: (v: string) => void;
   suggestQty: number;
   todayTrades: TradeRow[];
+  guard: TGuard | null;
   tAns: "" | "skip" | "done";
   tForm: { side: "buy" | "sell"; price: string; qty: string } | null;
   setTForm: (v: { side: "buy" | "sell"; price: string; qty: string } | null) => void;
@@ -257,6 +299,7 @@ function TAssistant({
   const buyCash = tp.low.price * qty;
   return (
     <div className="anim-rise d3 rounded-xl border border-primary/25 bg-primary/[0.04] p-3 lg:p-4">
+      <TGuardBanner guard={guard} />
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-medium">做 T 助手（先看底仓，再看真实成交）</h3>
         <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground">
@@ -636,6 +679,17 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const [notifyOn, setNotifyOn] = useState<boolean>(() => {
     try { return localStorage.getItem(NOTIFY_KEY) !== "0"; } catch { return true; }
   });
+  // K 线下方四块内容（播报 / 方向评分 / T 点 / 做 T 助手）收成 tab，一屏只显示一块
+  const [cardTab, setCardTab] = useState<CardTabKey>(() => {
+    try {
+      const v = localStorage.getItem(CARD_TAB_KEY);
+      return v === "forecast" || v === "tpoint" || v === "tassist" ? v : "signal";
+    } catch { return "signal"; }
+  });
+  const pickTab = useCallback((k: CardTabKey) => {
+    setCardTab(k);
+    try { localStorage.setItem(CARD_TAB_KEY, k); } catch { /* 隐私模式忽略 */ }
+  }, []);
   const [q, setQ] = useState("");
   const [results, setResults] = useState<WatchSearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -962,6 +1016,42 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
     }
   }, [baseForm, userId, tBusy, data?.kind, data?.name, code, notify, onChanged, today]);
 
+  // K 线下方四块内容的 tab 徽标（一眼看出哪块有情况）
+  const guard = data?.tguard ?? null;
+  const sigHits = (data?.signals?.alerts ?? []).filter((a) => a.level === "alert" || a.level === "warn").length;
+  const allTabs: CardTabMeta[] = [
+    {
+      key: "signal", label: "播报",
+      badge: data?.signals ? (sigHits ? `${sigHits} 条提醒` : "无异动") : null,
+      tone: sigHits ? "bg-red-500/15 text-red-500" : "bg-secondary text-muted-foreground",
+      show: !isFund && !!data?.signals,
+    },
+    {
+      key: "forecast", label: "方向评分",
+      badge: overall ? `${overall.dirLabel} ${overall.score > 0 ? "+" : ""}${overall.score}` : null,
+      tone: overall?.dir === "up" ? "bg-red-500/15 text-up"
+        : overall?.dir === "down" ? "bg-emerald-500/15 text-down" : "bg-secondary text-muted-foreground",
+      show: !isFund,
+    },
+    {
+      key: "tpoint", label: "T 点",
+      badge: data?.tpoints?.ok
+        ? (data.tpoints.grade === "good" ? "值得做" : data.tpoints.grade === "ok" ? "够成本" : "太窄")
+        : null,
+      tone: data?.tpoints?.ok && data.tpoints.grade === "good" ? "bg-emerald-500/15 text-success" : "bg-secondary text-muted-foreground",
+      show: !!data?.tpoints,
+    },
+    {
+      key: "tassist", label: "做 T 助手",
+      badge: guard ? (guard.level === "pause" ? "已暂停低吸" : guard.level === "caution" ? "低吸谨慎" : null) : null,
+      tone: guard?.level === "pause" ? "bg-red-500/15 text-red-500"
+        : guard?.level === "caution" ? "bg-amber-500/15 text-amber-600" : "bg-secondary text-muted-foreground",
+      show: !!data?.tpoints,
+    },
+  ];
+  const cardTabs = allTabs.filter((t) => t.show);
+  const tab: CardTabKey = cardTabs.some((t) => t.key === cardTab) ? cardTab : (cardTabs[0]?.key ?? "signal");
+
   const nameOf = useMemo(() => {
     if (data?.name) return data.name;
     const preset = [...QUICK_INDICES, ...QUICK_SECTORS].find((x) => x.code === code);
@@ -1226,8 +1316,27 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         )}
       </div>
 
+      {/* K 线下方四块内容收成 tab：播报 / 方向评分 / T 点 / 做 T 助手 */}
+      {cardTabs.length > 1 && (
+        <div className="anim-rise d2 flex flex-wrap items-center gap-1 rounded-xl border border-border bg-card p-1">
+          {cardTabs.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => pickTab(t.key)}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition-colors ${
+                tab === t.key ? "bg-primary/10 font-medium text-primary" : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
+              }`}
+            >
+              {t.label}
+              {t.badge && <span className={`rounded px-1.5 py-0.5 text-[10px] leading-none ${t.tone}`}>{t.badge}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* 实时播报：点开哪个单品就分析哪个 —— 量能有没有缩、资金在不在撤、贴着哪个关键位，最后给一句建议 */}
-      {!isFund && data?.signals && (
+      {tab === "signal" && !isFund && data?.signals && (
         <SignalsCard
           sig={data.signals}
           notifyOn={notifyOn}
@@ -1237,7 +1346,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
       )}
 
       {/* 方向评分：分钟周期是 1/5/10 分钟，日 K 是 1/3/5 个交易日（场外基金没有分钟行情，整块不显示） */}
-      {!isFund && (
+      {tab === "forecast" && !isFund && (
       <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-medium">
@@ -1299,17 +1408,22 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
       </div>
       )}
 
-      {/* 日内 T 点：低吸 / 高抛 */}
-      <TPointsCard tp={data?.tpoints ?? null} price={data?.quote?.price ?? null} decimals={decimals} />
+      {/* 日内 T 点：低吸 / 高抛（含做 T 闸门：行情烂 / 量少 / 抛压重就暂停低吸） */}
+      {tab === "tpoint" && (
+        <TPointsCard
+          tp={data?.tpoints ?? null} price={data?.quote?.price ?? null} decimals={decimals} guard={guard} />
+      )}
 
       {/* 做 T 助手：先确认底仓 → 触点了问真实成交 → 按底仓推收益 */}
-      <TAssistant
-        tp={data?.tpoints ?? null} kind={data?.kind ?? null} code={code} decimals={decimals}
-        pos={myPos} baseQty={baseQty} planN={planN} setPlan={setPlan} suggestQty={suggestQty}
-        todayTrades={todayTrades} tAns={tAns} tForm={tForm} setTForm={setTForm}
-        baseForm={baseForm} setBaseForm={setBaseForm} busy={tBusy}
-        onSubmitTrade={() => void submitTrade()} onSubmitBase={() => void submitBase()}
-        onSkip={() => markAnswered("skip")} />
+      {tab === "tassist" && (
+        <TAssistant
+          tp={data?.tpoints ?? null} kind={data?.kind ?? null} code={code} decimals={decimals} guard={guard}
+          pos={myPos} baseQty={baseQty} planN={planN} setPlan={setPlan} suggestQty={suggestQty}
+          todayTrades={todayTrades} tAns={tAns} tForm={tForm} setTForm={setTForm}
+          baseForm={baseForm} setBaseForm={setBaseForm} busy={tBusy}
+          onSubmitTrade={() => void submitTrade()} onSubmitBase={() => void submitBase()}
+          onSkip={() => markAnswered("skip")} />
+      )}
     </div>
   );
 }

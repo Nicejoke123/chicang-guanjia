@@ -713,6 +713,8 @@ export type WatchData = {
   };
   /** 实时播报（量能 / 资金 / 关键位）；场外基金没有 */
   signals?: WatchSignals | null;
+  /** 做 T 闸门：今天能不能低吸 */
+  tguard?: TGuard | null;
   sources: { candle: string | null; m1: string | null; m5: string | null; flow?: string | null };
 };
 
@@ -765,6 +767,22 @@ export type WatchSignals = {
     advice: string;
   };
   disclaimer: string;
+};
+
+/** 做 T 闸门：行情烂 / 量少 / 抛压重 → 暂停低吸（M17b） */
+export type TGuardReason = { key: string; level: "pause" | "caution"; text: string };
+
+export type TGuard = {
+  ok: boolean;
+  level: "ok" | "caution" | "pause";
+  /** 低吸（买入）这一侧还允不允许 */
+  buyAllowed: boolean;
+  /** 高抛（先卖后买）——烂行情里始终允许，只是别指望反弹高度 */
+  sellAllowed: boolean;
+  marketPct: number | null;
+  reasons: TGuardReason[];
+  headline: string;
+  advice: string;
 };
 
 export type WatchSearchResult = {

@@ -18,8 +18,8 @@ import {
   industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
 import {
-  buildForecast, buildTPoints, buildSwingLine, buildWatchSignals, classifyCode, supportResistance,
-  INDEX_PRESETS, SECTOR_PROXIES,
+  buildForecast, buildTPoints, buildSwingLine, buildWatchSignals, buildTGuard, classifyCode,
+  supportResistance, INDEX_PRESETS, SECTOR_PROXIES,
 } from "./watch.mjs";
 
 const json = (body, status = 200) =>
@@ -87,7 +87,7 @@ async function watchPayload(code, scale) {
     fetchMinuteKline(code, 1, 240).catch(() => null),
     fetchMinuteKline(code, 5, 240).catch(() => null),
     fetchKlineHistory(code, 240).catch(() => []),
-    fetchTencentRealtime([code]).catch(() => ({})),
+    fetchTencentRealtime([code, "sh000001"]).catch(() => ({})), // 多要一个上证：做 T 闸门要看大盘
     fetchMoneyFlow(code).catch(() => null), // 主力资金：指数没有该口径，返回 null
   ]);
   const q = quotes?.[code] ?? null;
@@ -125,6 +125,13 @@ async function watchPayload(code, scale) {
     atr: forecast.indicators?.atr ?? null,
     kind,
   });
+  const signals = buildWatchSignals({
+    bars,
+    quote: q,
+    forecast,
+    moneyFlow,
+    mode: scale === 240 ? "daily" : "intraday",
+  });
   const payload = {
     ok: true,
     code,
@@ -154,13 +161,8 @@ async function watchPayload(code, scale) {
     swing: buildSwingLine({ bars: swingBars, scale, startIndex: swingStart }),
     forecast,
     tpoints,
-    signals: buildWatchSignals({
-      bars,
-      quote: q,
-      forecast,
-      moneyFlow,
-      mode: scale === 240 ? "daily" : "intraday",
-    }),
+    signals,
+    tguard: buildTGuard({ quote: q, signals, market: quotes?.["sh000001"] ?? null }),
     sources: {
       candle: scale === 240 ? "daily" : (minute?.source ?? null),
       m1: m1?.source ?? null,
