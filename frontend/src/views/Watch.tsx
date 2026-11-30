@@ -250,8 +250,7 @@ function TPointsCard({ tp, price, decimals, guard }: {
 
 function TAssistant({
   tp, kind, code, decimals, pos, baseQty, planN, setPlan, suggestQty, guard,
-  todayTrades, tAns, tForm, setTForm, baseForm, setBaseForm, busy,
-  onSubmitTrade, onSubmitBase, onSkip,
+  baseForm, setBaseForm, busy, onSubmitBase,
 }: {
   tp: WatchTPoints | null;
   kind: "index" | "etf" | "stock" | "fund" | null;
@@ -262,23 +261,17 @@ function TAssistant({
   planN: number;
   setPlan: (v: string) => void;
   suggestQty: number;
-  todayTrades: TradeRow[];
   guard: TGuard | null;
-  tAns: "" | "skip" | "done";
-  tForm: { side: "buy" | "sell"; price: string; qty: string } | null;
-  setTForm: (v: { side: "buy" | "sell"; price: string; qty: string } | null) => void;
   baseForm: { qty: string; cost: string } | null;
   setBaseForm: (v: { qty: string; cost: string } | null) => void;
   busy: boolean;
-  onSubmitTrade: () => void;
   onSubmitBase: () => void;
-  onSkip: () => void;
 }) {
   if (!tp || !tp.ok) return null;
   if (!tp.tradeable) {
     return (
       <div className="anim-rise d3 rounded-xl border border-border bg-card p-3 lg:p-4">
-        <h3 className="text-sm font-medium">做 T 助手（底仓 / 真实成交）</h3>
+        <h3 className="text-sm font-medium">做 T 助手（底仓 / 价差）</h3>
         <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
           指数不能直接买卖，也没有「底仓」这回事 —— 想做 T 请换成对应的 ETF（比如沪深300 → sh510300），
           那里才谈得上先卖后买、摊薄成本。
@@ -289,14 +282,6 @@ function TAssistant({
   const isFund = kind === "fund";
   // T+1：先卖后买需要底仓；买回来之前得先有一份可卖的
   const canSell = baseQty > 0;
-  const lowTouched = tp.low.state === "touched";
-  const highTouched = tp.high.state === "touched";
-  // 低吸被闸门暂停时，不要再问「你买了吗」——那等于鼓励逆势接刀
-  const buyOk = guard?.buyAllowed !== false;
-  const askSide: "buy" | "sell" | null = !tAns && !tForm
-    ? (buyOk && lowTouched ? "buy" : highTouched ? "sell" : null)
-    : null;
-  const lowSkipped = lowTouched && !buyOk && !highTouched;
   const spread = Math.max(0, tp.high.price - tp.low.price);
   const qty = Math.max(0, planN);
   const feePct = tp.costPct / 100;
@@ -309,7 +294,7 @@ function TAssistant({
     <div className="anim-rise d3 rounded-xl border border-primary/25 bg-primary/[0.04] p-3 lg:p-4">
       <TGuardBanner guard={guard} />
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">做 T 助手（先看底仓，再看真实成交）</h3>
+        <h3 className="text-sm font-medium">做 T 助手（先看底仓，再看价差）</h3>
         <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground">
           {isFund ? "场外基金份额 T+1 确认，做不了日内 T" : "T+1：有底仓才能先卖后买"}
         </span>
@@ -376,85 +361,7 @@ function TAssistant({
         )}
       </div>
 
-      {/* 2) 触点后问：到底有没有真的成交 */}
-      <div className="mt-2 rounded-lg border border-border bg-card/70 p-2.5">
-        <p className="text-[11px] font-medium">② 触点了，你实际动手了吗？</p>
-        {!lowTouched && !highTouched && (
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            今天两个价位都还没碰到（低吸 {nf(tp.low.price, decimals)} / 高抛 {nf(tp.high.price, decimals)}）。
-            碰到了我再问你。
-          </p>
-        )}
-        {lowSkipped && !tForm && (
-          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            今天<span className="text-down">低吸 {nf(tp.low.price, decimals)}</span> 触及过，但低吸已暂停（见上方闸门），
-            这一侧不记成交 —— 今天只做「先卖后买」。
-          </p>
-        )}
-        {tAns === "skip" && !tForm && (
-          <p className="mt-1 text-[11px] text-muted-foreground">今天记过了：没做。价位再触及也不重复问（明天重新问）。</p>
-        )}
-        {tAns === "done" && !tForm && (
-          <p className="mt-1 text-[11px] text-success">今天已经记过真实成交，见下面「今日 T 记录」。</p>
-        )}
-        {askSide && (
-          <>
-            <p className="mt-1 text-[11px] leading-relaxed">
-              {askSide === "buy"
-                ? <>今天<span className="text-down">低吸 {nf(tp.low.price, decimals)}</span> 触及了（今日最低 {nf(tp.intraday?.low ?? tp.low.price, decimals)}）——你实际买了吗？</>
-                : <>今天<span className="text-up">高抛 {nf(tp.high.price, decimals)}</span> 触及了（今日最高 {nf(tp.intraday?.high ?? tp.high.price, decimals)}）——你实际卖了吗？</>}
-            </p>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2">
-              <Button size="sm" variant={askSide === "buy" ? "default" : "destructive"} disabled={busy}
-                onClick={() => setTForm({
-                  side: askSide,
-                  price: String(askSide === "buy" ? tp.low.price : tp.high.price),
-                  qty: String(planN > 0 ? planN : suggestQty),
-                })}>
-                {askSide === "buy" ? "买了，记一笔" : "卖了，记一笔"}
-              </Button>
-              <Button size="sm" variant="outline" onClick={onSkip} disabled={busy}>没做</Button>
-              {askSide === "sell" && !canSell && (
-                <span className="text-[10px] text-warn">没有底仓，卖不了 —— 先在上面记底仓</span>
-              )}
-            </div>
-          </>
-        )}
-        {tForm && (
-          <div className="mt-1.5 flex flex-wrap items-end gap-1.5 text-[11px]">
-            <span className={`rounded px-1.5 py-0.5 text-[10px] ${tForm.side === "buy" ? "bg-emerald-500/15 text-down" : "bg-red-500/15 text-up"}`}>
-              {tForm.side === "buy" ? "买入" : "卖出"}
-            </span>
-            <label className="flex items-center gap-1">
-              <span className="text-muted-foreground">成交价</span>
-              <input value={tForm.price} inputMode="decimal"
-                onChange={(e) => setTForm({ ...tForm, price: e.target.value })}
-                className="num w-20 rounded border border-input bg-background px-1.5 py-0.5 text-right outline-none focus:border-primary/50" />
-            </label>
-            <label className="flex items-center gap-1">
-              <span className="text-muted-foreground">份数</span>
-              <input value={tForm.qty} inputMode="numeric"
-                onChange={(e) => setTForm({ ...tForm, qty: e.target.value })}
-                className="num w-20 rounded border border-input bg-background px-1.5 py-0.5 text-right outline-none focus:border-primary/50" />
-            </label>
-            <Button size="sm" onClick={onSubmitTrade} disabled={busy}>{busy ? "记录中" : "确认记录"}</Button>
-            <button type="button" onClick={() => setTForm(null)} className="text-muted-foreground hover:text-foreground">取消</button>
-            <span className="text-[10px] text-muted-foreground">写进 trades，图上的买卖点和持仓会一起更新</span>
-          </div>
-        )}
-        {todayTrades.length > 0 && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-            <span className="text-muted-foreground">今日 T 记录：</span>
-            {todayTrades.map((t) => (
-              <span key={t.id} className={`num rounded px-1.5 py-0.5 ${t.side === "buy" ? "bg-emerald-500/10 text-down" : "bg-red-500/10 text-up"}`}>
-                {t.side === "buy" ? "买" : "卖"} {nf(Number(t.price), decimals)} × {Math.round(Number(t.quantity))}
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* 3) 按底仓推算：这一趟能赚多少 */}
+      {/* 2) 按底仓推算：这一趟能赚多少 */}
       <div className="mt-2 rounded-lg border border-border bg-card/70 p-2.5">
         <p className="text-[11px] font-medium">③ 按 {qty > 0 ? `${qty} 份` : "你的份数"}推算</p>
         {qty > 0 ? (
@@ -940,24 +847,15 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const suggestQty = baseQty > 0 ? Math.max(lotOf(Math.round(baseQty / 3)), Math.min(lotOf(baseQty), 100) || 1) : 0;
 
   const [planQty, setPlanQty] = useState<string>("");
-  const [tAns, setTAns] = useState<"" | "skip" | "done">("");     // 今天问过没有
-  const [tForm, setTForm] = useState<{ side: "buy" | "sell"; price: string; qty: string } | null>(null);
   const [tBusy, setTBusy] = useState(false);
   const [baseForm, setBaseForm] = useState<{ qty: string; cost: string } | null>(null);
 
-  // 换标的：恢复「这次做 T 打算用多少份」和「今天是否已经问过」（都只存本地，不占 DDL）
+  // 换标的：恢复「这次做 T 打算用多少份」（只存本地，不占 DDL）
   useEffect(() => {
     let q = "";
-    let ans: "" | "skip" | "done" = "";
-    try {
-      q = localStorage.getItem(`watch:tqty:${code}`) ?? "";
-      const raw = localStorage.getItem(`watch:tans:${code}`) ?? "";
-      if (raw.startsWith(`${today}:`)) ans = raw.split(":")[1] === "done" ? "done" : "skip";
-    } catch { /* 隐私模式忽略 */ }
+    try { q = localStorage.getItem(`watch:tqty:${code}`) ?? ""; } catch { /* 隐私模式忽略 */ }
     setPlanQty(q);
-    setTAns(ans);
-    setTForm(null);
-  }, [code, today]);
+  }, [code]);
 
   const planN = useMemo(() => {
     const raw = Number(planQty);
@@ -969,41 +867,6 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
     setPlanQty(v);
     try { localStorage.setItem(`watch:tqty:${code}`, v); } catch { /* 忽略 */ }
   };
-  const markAnswered = (v: "skip" | "done") => {
-    setTAns(v);
-    try { localStorage.setItem(`watch:tans:${code}`, `${today}:${v}`); } catch { /* 忽略 */ }
-  };
-
-  const todayTrades = useMemo(
-    () => myTrades.filter((t) => String(t.trade_date ?? "").slice(0, 10) === today),
-    [myTrades, today],
-  );
-
-  // 记录真实成交（买/卖）→ 写 trades，图上的买卖点和持仓都会跟着更新
-  const submitTrade = useCallback(async () => {
-    if (!tForm || !myPos || tBusy) return;
-    const price = Number(tForm.price);
-    const qty = Number(tForm.qty);
-    if (!Number.isFinite(price) || price <= 0) { notify?.("价格要填正整数/小数（>0）", "err"); return; }
-    if (!Number.isFinite(qty) || qty <= 0 || !Number.isInteger(qty)) { notify?.("份数要填正整数", "err"); return; }
-    if (tForm.side === "sell" && qty > baseQty) { notify?.(`卖出不能超过底仓 ${baseQty} 份`, "err"); return; }
-    setTBusy(true);
-    try {
-      await apiPost("add_trade", {
-        user_id: userId, position_id: myPos.id, side: tForm.side,
-        price: String(price), quantity: String(qty), trade_date: today, after_close: false,
-      });
-      notify?.(`已记录${tForm.side === "buy" ? "买入" : "卖出"} ${qty} 份 @ ${price}`, "ok");
-      markAnswered("done");
-      setTForm(null);
-      await loadTrades();
-      onChanged?.({ refresh: true });
-    } catch (e) {
-      notify?.(e instanceof Error ? e.message : "成交记录失败", "err");
-    } finally {
-      setTBusy(false);
-    }
-  }, [tForm, myPos, tBusy, baseQty, userId, today, notify, loadTrades, onChanged]);
 
   // 没有底仓时先补底仓（写 positions），再谈做 T
   const submitBase = useCallback(async () => {
@@ -1296,6 +1159,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
             <>
               <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t-2 border-dashed" style={{ borderColor: "var(--down)" }} /> 低吸 T 点</span>
               <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t-2 border-dashed" style={{ borderColor: "var(--up)" }} /> 高抛 T 点</span>
+              <span className="flex items-center gap-1"><i className="inline-block size-2 rounded-full" style={{ background: "var(--primary)" }} /> T 区间 · 触点点</span>
             </>
           )}
           {data?.swing?.ok && swingShown.length > 1 && (
@@ -1433,10 +1297,8 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         <TAssistant
           tp={data?.tpoints ?? null} kind={data?.kind ?? null} code={code} decimals={decimals} guard={guard}
           pos={myPos} baseQty={baseQty} planN={planN} setPlan={setPlan} suggestQty={suggestQty}
-          todayTrades={todayTrades} tAns={tAns} tForm={tForm} setTForm={setTForm}
           baseForm={baseForm} setBaseForm={setBaseForm} busy={tBusy}
-          onSubmitTrade={() => void submitTrade()} onSubmitBase={() => void submitBase()}
-          onSkip={() => markAnswered("skip")} />
+          onSubmitBase={() => void submitBase()} />
       )}
     </div>
   );

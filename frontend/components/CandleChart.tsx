@@ -242,6 +242,35 @@ export function CandleChart({
       drawnY.push(py);
       return true;
     };
+    // 「上下真的到了点位没有」：找出当天摸到低吸/高抛的那根 K 线，画个点标出来（§6.21）
+    const tpTouch = (() => {
+      const empty = { low: null as number | null, high: null as number | null, lowN: 0, highN: 0, intraday: false };
+      if (shownTpLow == null && shownTpHigh == null) return empty;
+      const intraday = n > 0 && String(vb[0].t ?? "").includes(":");
+      const lastDay = n > 0 ? dayOf(vb[n - 1].t) : "";
+      const pool: number[] = [];
+      for (let i = 0; i < n; i++) {
+        // 分钟视图只看当天；日 K 视图里 T 点是「今天的日内价位」，只有最后一根有意义
+        if (intraday ? dayOf(vb[i].t) === lastDay : i === n - 1) pool.push(i);
+      }
+      let low: number | null = null;
+      let lowN = 0;
+      let high: number | null = null;
+      let highN = 0;
+      for (const i of pool) {
+        const b = vb[i];
+        if (shownTpLow != null && Number.isFinite(b.low) && b.low <= shownTpLow * 1.0005) {
+          lowN += 1;
+          if (low == null) low = i;
+        }
+        if (shownTpHigh != null && Number.isFinite(b.high) && b.high >= shownTpHigh * 0.9995) {
+          highN += 1;
+          if (high == null) high = i;
+        }
+      }
+      return { low, high, lowN, highN, intraday };
+    })();
+
     // 和 T 点同价的支撑/压力不再单独标字：同一条线上写「支撑 3455.97」+「低吸 3455.97」是重复信息，
     // 低吸/高抛更可执行，留它。线本身照画。
     const sameAsTp = (p: number) => (shownTpLow != null && Math.abs(p - shownTpLow) / p < 0.0015)
@@ -263,7 +292,7 @@ export function CandleChart({
     return { n, pad, innerW, innerH, volH, priceH, volTop, step, x, y, yVol, candleW, minP, maxP,
       maPaths, navPath, ticks, timeIdx, labels, shownSupports, shownResistances, shownVwap,
       resLabels, supLabels, shownTpLow, shownTpHigh, shownCost, guardLow, guardHigh, guardCost,
-      swingSegments, swingDots };
+      tpTouch, swingSegments, swingDots };
   }, [vb, vma, vmarkers, vswing, supports, resistances, vwap, width, height, lineMode, tpLow, tpHigh, cost]);
 
   // 缩放：锚定光标所在的 K 线（不传 clientX 就锚在右端）
@@ -496,6 +525,13 @@ export function CandleChart({
               {geo.guardCost && rightLabel(geo.y(geo.shownCost), `成本 ${fmt(geo.shownCost, decimals)}`, "var(--muted-foreground)", false)}
             </g>
           )}
+          {/* T 工作区间：低吸与高抛之间铺一层很淡的底色，一眼看出来「今天该在哪上下」 */}
+          {geo.shownTpLow != null && geo.shownTpHigh != null && geo.shownTpLow > geo.shownTpHigh && (
+            <rect x={geo.pad.l} y={geo.y(geo.shownTpHigh)}
+              width={Math.max(0, width - geo.pad.l - geo.pad.r)}
+              height={Math.max(1, geo.y(geo.shownTpLow) - geo.y(geo.shownTpHigh))}
+              fill="var(--primary)" opacity={0.05} />
+          )}
           {/* 日内 T 点：低吸 / 高抛（比支撑压力更粗、更长的虚线，一眼能分出来） */}
           {geo.shownTpLow != null && (
             <g>
@@ -511,6 +547,28 @@ export function CandleChart({
               {geo.guardHigh && rightLabel(geo.y(geo.shownTpHigh), `高抛 ${fmt(geo.shownTpHigh, decimals)}`, "var(--up)", true)}
             </g>
           )}
+          {/* T 点触点：上下真到了价位的那根 K 线打一个点 + 「低吸触及 / 高抛触及」价签 */}
+          {([
+            { key: "low", idx: geo.tpTouch.low, price: geo.shownTpLow, n: geo.tpTouch.lowN, color: "var(--down)", text: "低吸触及", below: true },
+            { key: "high", idx: geo.tpTouch.high, price: geo.shownTpHigh, n: geo.tpTouch.highN, color: "var(--up)", text: "高抛触及", below: false },
+          ] as const).map((t) => {
+            if (t.idx == null || t.price == null) return null;
+            const cx = geo.x(t.idx);
+            const cy = geo.y(t.price);
+            const label = t.n > 1 ? `${t.text} ×${t.n}` : t.text;
+            const w = labelW(label);
+            const tx = Math.min(width - geo.pad.r - w - 2, Math.max(geo.pad.l + 2, cx - w / 2));
+            const ty = t.below ? cy + 5 : cy - 17;
+            return (
+              <g key={`tpt-${t.key}`}>
+                <line x1={cx} y1={cy} x2={cx} y2={t.below ? ty - 1 : ty + 13}
+                  stroke={t.color} strokeWidth={0.7} strokeDasharray="2 2" opacity={0.75} />
+                <circle cx={cx} cy={cy} r={3.2} fill={t.color} stroke="var(--card)" strokeWidth={1.2} />
+                <rect x={tx} y={ty} width={w} height={12} rx={2} fill="var(--card)" opacity={0.9} />
+                <text x={tx + 3} y={ty + 9} fontSize={9} fill={t.color} className="num">{label}</text>
+              </g>
+            );
+          })}
           {/* 我的买卖点：买 ▲ 绿、卖 ▼ 红，画在 K 线上/下沿之外，不压实体 */}
           {(() => {
             const drawnMarkY: number[] = [];
