@@ -35,6 +35,15 @@ export const HORIZONS = [
   { key: "m10", label: "未来 10 分钟", source: "m5", aggregate: 2 },
 ];
 
+// 日 K 视图的三档：1/3/5 个交易日。日线只有一份（没有「日线的日线」），
+// 所以三档的差别来自聚合倍数——3 日档用 3 根日线合成一根，5 日档用 5 根，
+// 与分钟档 m10 = 2 根 5 分钟线的思路一致（同一套打分器，只换观察粒度）。
+export const HORIZONS_DAILY = [
+  { key: "d1", label: "未来 1 个交易日", source: "daily", aggregate: 1 },
+  { key: "d3", label: "未来 3 个交易日", source: "daily", aggregate: 3 },
+  { key: "d5", label: "未来 5 个交易日", source: "daily", aggregate: 5 },
+];
+
 export const STRATEGY_WEIGHTS = {
   ma: 0.21,
   levels: 0.17,
@@ -414,11 +423,13 @@ function dirOf(score) {
 }
 
 // 主入口：三档预测 + 支撑压力 + 关键指标
-export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap = null }) {
-  const seriesByKey = { m1: m1Bars, m5: m5Bars };
+export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap = null, mode = "intraday" }) {
+  // mode = "daily"：日 K 视图，三档换成 1/3/5 个交易日，取数用日线本身
+  const isDaily = mode === "daily";
+  const seriesByKey = isDaily ? { daily: dailyBars } : { m1: m1Bars, m5: m5Bars };
   const dailyCtx = dailyContext(dailyBars);
   const horizons = [];
-  for (const h of HORIZONS) {
+  for (const h of (isDaily ? HORIZONS_DAILY : HORIZONS)) {
     const raw = seriesByKey[h.source] ?? [];
     const bars = aggregateBars(raw, h.aggregate);
     if (bars.length < 25) {
@@ -476,15 +487,19 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
     });
   }
 
-  const baseBars = aggregateBars(m5Bars, 1);
+  const baseBars = aggregateBars(isDaily ? dailyBars : m5Bars, 1);
   const price = baseBars.length ? last(baseBars).close : null;
-  const levels = supportResistance({ bars: baseBars.length >= 25 ? baseBars : m1Bars, dailyBars, vwap, price });
+  const levels = supportResistance({
+    bars: baseBars.length >= 25 ? baseBars : (isDaily ? dailyBars : m1Bars),
+    dailyBars, vwap, price,
+  });
   const ind = baseBars.length >= 25 ? indicatorsFor(baseBars) : null;
   const valid = horizons.filter((h) => h.ok);
   const avgScore = valid.length ? Number((valid.reduce((s, h) => s + h.score, 0) / valid.length).toFixed(1)) : 0;
   const { dir: overallDir, dirLabel: overallLabel } = dirOf(avgScore);
   return {
     ok: valid.length > 0,
+    mode: isDaily ? "daily" : "intraday",
     price: round(price, 3),
     horizons,
     levels,
@@ -501,7 +516,9 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
       daily: dailyCtx && { ma20: round(dailyCtx.ma20, 3), ma60: round(dailyCtx.ma60, 3) },
     },
     vwap: vwap ?? null,
-    disclaimer: "分钟级方向评分为公开量价的启发式打分，概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。",
+    disclaimer: isDaily
+      ? "日线方向评分为公开量价的启发式打分（1/3/5 个交易日按 1/3/5 根日线聚合），概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。"
+      : "分钟级方向评分为公开量价的启发式打分，概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。",
   };
 }
 

@@ -2,7 +2,7 @@
 // 用法：先起测试服务（PORT=8011 DB_DEV=memory node server.mjs），再 node scripts/m15-watch-e2e.mjs
 // 纯函数部分直接 import 生产模块（不另写一套公式，避免「自证」）。
 import {
-  HORIZONS, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
+  HORIZONS, HORIZONS_DAILY, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
 } from "../../functions/watch.mjs";
@@ -140,6 +140,7 @@ ok(lvFlat.supports.length === 0 && lvFlat.resistances.length === 0, "空数据�
 const weightsSum = Object.values(STRATEGY_WEIGHTS).reduce((s, v) => s + v, 0);
 ok(near(weightsSum, 1, 1e-9), "策略权重合计 = 1", String(weightsSum));
 ok(HORIZONS.map((h) => h.key).join(",") === "m1,m5,m10", "三档预测为 1/5/10 分钟");
+ok(HORIZONS_DAILY.map((h) => h.key).join(",") === "d1,d3,d5", "日 K 三档为 1/3/5 个交易日");
 ok(INDEX_PRESETS.some((x) => x.code === "sh000001") && INDEX_PRESETS[0].code === "sh000001", "预置指数含上证且排第一");
 ok(INDEX_PRESETS.length >= 4, "预置指数至少 4 个");
 ok(SECTOR_PROXIES.length === 18, "板块代理 18 个", String(SECTOR_PROXIES.length));
@@ -173,6 +174,33 @@ ok(fcDown.horizons[0].probUp < 50, "偏空时偏多概率 < 50", String(fcDown.h
 // 数据不变时评分稳定（纯函数、无随机）
 const fcSame = buildForecast({ m1Bars: upBars2, m5Bars: upBars2, dailyBars: upBars2 });
 ok(fcSame.horizons[0].score === fcUp.horizons[0].score, "同一输入评分可复现");
+
+// ============ 3b) 日 K 视图：三档 = 1/3/5 个交易日 ============
+ok(fcUp.mode === "intraday", "分钟视图回包标 mode=intraday");
+const riseDaily = synth(Array.from({ length: 240 }, (_, i) => 10 * (1 + i * 0.0012)));
+const fcDay = buildForecast({ dailyBars: riseDaily, mode: "daily" });
+ok(fcDay.mode === "daily", "日 K 视图回包标 mode=daily");
+ok(fcDay.horizons.map((h) => h.key).join(",") === "d1,d3,d5", "日 K 三档是 d1/d3/d5");
+ok(fcDay.horizons.every((h) => h.label.includes("交易日")), "日 K 档位文案写「交易日」",
+  fcDay.horizons.map((h) => h.label).join("/"));
+ok(fcDay.horizons.every((h) => h.ok === true), "240 根日线下三档都有结论");
+// 1 日档 = 原始根数，3 日档 = 240/3，5 日档 = 240/5：证明是按聚合倍数换粒度
+ok(fcDay.horizons.map((h) => h.bars).join(",") === "240,80,48", "三档分别用 1/3/5 根日线聚合",
+  fcDay.horizons.map((h) => h.bars).join(","));
+ok(fcDay.horizons[0].dir === "up", "单边上涨的日线 → 1 日档偏多", `${fcDay.horizons[0].dir} ${fcDay.horizons[0].score}`);
+ok(fcDay.horizons.every((h) => h.votes.length === 8), "日 K 三档同样是 8 个策略维度");
+ok(Array.isArray(fcDay.levels?.supports) && Array.isArray(fcDay.levels?.resistances), "日 K 视图带支撑压力");
+ok(typeof fcDay.indicators?.rsi === "number", "日 K 视图带日线指标");
+ok(fcDay.disclaimer.includes("交易日"), "日 K 免责声明说明是 1/3/5 个交易日", fcDay.disclaimer);
+// 日线模式只吃日线：分钟数组传空也要能出结论（不因为「没有分钟行情」而报样本不足）
+ok(buildForecast({ m1Bars: [], m5Bars: [], dailyBars: riseDaily, mode: "daily" }).ok === true,
+  "日 K 视图不依赖分钟数据");
+// 日线不够 5 根×25 时，5 日档自己降级为样本不足，但结构仍是三档
+const fewDaily = synth(Array.from({ length: 300 }, (_, i) => 10 * (1 + i * 0.0008))).slice(0, 120);
+const fcFew = buildForecast({ dailyBars: fewDaily, mode: "daily" });
+ok(fcFew.horizons.length === 3, "日线偏少时仍返回三档结构");
+ok(fcFew.horizons[2].ok === false && typeof fcFew.horizons[2].reason === "string", "5 日档样本不足时给出原因",
+  JSON.stringify(fcFew.horizons[2].reason ?? ""));
 
 // ============ 4) HTTP：action=watch ============
 let w = await get("watch", { code: "sh000001", scale: "5" });
@@ -214,6 +242,15 @@ ok(d.body.candles.length >= 60, "日 K ≥ 60 根", String(d.body.candles?.lengt
 ok(d.body.candles[0].t.length === 10, "日 K 时间字段是日期", d.body.candles?.[0]?.t);
 ok(d.body.sources.candle === "daily", "日 K 标源为 daily");
 ok(d.body.swing?.scale === 240, "日 K 波段线使用日线周期阈值");
+ok(d.body.forecast?.mode === "daily", "日 K 回包 forecast.mode=daily", String(d.body.forecast?.mode));
+ok(d.body.forecast?.horizons.map((h) => h.key).join(",") === "d1,d3,d5", "日 K 三档是 d1/d3/d5",
+  (d.body.forecast?.horizons ?? []).map((h) => h.key).join(","));
+ok((d.body.forecast?.horizons ?? []).every((h) => h.label.includes("交易日")), "日 K 档位文案写「交易日」",
+  (d.body.forecast?.horizons ?? []).map((h) => h.label).join("/"));
+ok((d.body.forecast?.horizons ?? []).every((h) => h.ok === true || typeof h.reason === "string"),
+  "日 K 每档给结论或原因");
+ok(wb.forecast?.mode === "intraday" && wb.forecast.horizons.map((h) => h.key).join(",") === "m1,m5,m10",
+  "分钟周期仍走 1/5/10 分钟三档", String(wb.forecast?.mode));
 
 const m1 = await get("watch", { code: "sz399001", scale: "1" });
 ok(m1.status === 200 && m1.body.ok === true, "GET watch 深成 1 分钟 200 ok");

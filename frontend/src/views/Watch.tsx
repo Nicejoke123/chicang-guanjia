@@ -1093,11 +1093,13 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         )}
       </div>
 
-      {/* 1 / 5 / 10 分钟方向评分（场外基金没有分钟行情，整块不显示） */}
+      {/* 方向评分：分钟周期是 1/5/10 分钟，日 K 是 1/3/5 个交易日（场外基金没有分钟行情，整块不显示） */}
       {!isFund && (
       <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">短线方向评分（1 / 5 / 10 分钟）</h3>
+          <h3 className="text-sm font-medium">
+            {scale === 240 ? "日线方向评分（未来 1 / 3 / 5 个交易日）" : "短线方向评分（1 / 5 / 10 分钟）"}
+          </h3>
           {overall && (
             <span className={`rounded-full border px-2 py-0.5 text-[11px] ${dirBg(overall.dir)}`}>
               综合 {overall.dirLabel} · {overall.score > 0 ? "+" : ""}{overall.score}
@@ -1113,7 +1115,9 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         {/* 支撑压力 + 指标 */}
         <div className="mt-3 grid gap-2 lg:grid-cols-2">
           <div className="rounded-lg border border-border bg-secondary/30 p-2.5">
-            <p className="text-[11px] font-medium text-muted-foreground">最近价位（分钟分形 / 布林 / 前高前低 / 日内均价）</p>
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {scale === 240 ? "最近价位（日线分形 / 布林 / 前高前低）" : "最近价位（分钟分形 / 布林 / 前高前低 / 日内均价）"}
+            </p>
             <div className="mt-1.5 space-y-1 text-[11px]">
               {(levels?.resistances ?? []).slice(0, 2).map((l, i) => (
                 <div key={`r${i}`} className="flex items-baseline justify-between gap-2">
@@ -1131,7 +1135,9 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
             </div>
           </div>
           <div className="rounded-lg border border-border bg-secondary/30 p-2.5">
-            <p className="text-[11px] font-medium text-muted-foreground">指标快照（5 分钟周期）</p>
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {scale === 240 ? "指标快照（日线周期）" : "指标快照（5 分钟周期）"}
+            </p>
             <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
               <span className="text-muted-foreground">RSI(14) <span className="num text-foreground">{data?.forecast?.indicators?.rsi ?? "--"}</span></span>
               <span className="text-muted-foreground">MACD 柱 <span className="num text-foreground">{data?.forecast?.indicators?.macdHist ?? "--"}</span></span>
