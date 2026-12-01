@@ -5,6 +5,7 @@ import {
   OPP_TYPES, OPP_CONFIG, oppMetrics, evalOpportunity, buildOpportunities, buildEnv,
   OPP_TYPES_OTC, OPP_CONFIG_OTC, otcMetrics, evalOtcOpportunity, buildOtcOpportunities, OTC_RR_NOTE,
   OTC_PICK_CONFIG, otcShareClass, otcQualityScore, otcPickReasons, applyOtcPercentiles, rankOtcPickFunds,
+  OTC_BOARD_CONFIG, otcBoardState, otcBoardGap,
 } from "../../functions/opps.mjs";
 import { buildReview } from "../../functions/watch.mjs";
 
@@ -410,7 +411,7 @@ const watchFund = await get("watch", { code: "f110020", scale: "240" });
 const revFundLive = watchFund.body?.review ?? {};
 ok(revFundLive.ok === true && revFundLive.headline.includes("净值"), "复盘 HTTP：场外基金也给复盘（净值口径）", String(revFundLive.headline).slice(0, 40));
 
-// ============ 9) 场外「同行业参考」：同类里挑几只优质的 ============
+// ============ 9) 场外「按板块看」：板块到补仓节点 → 同板块挑基金（纯函数） ============
 ok(otcShareClass("招商中证白酒指数(LOF)A") === "A", "份额类别：括号里的 A（含 LOF）", otcShareClass("招商中证白酒指数(LOF)A"));
 ok(otcShareClass("华夏沪深300ETF联接A") === "A", "份额类别：直接挂在末尾的 A", otcShareClass("华夏沪深300ETF联接A"));
 ok(otcShareClass("半导体ETF") === "" && otcShareClass("创业板LOF") === "" && otcShareClass("") === "",
@@ -468,50 +469,81 @@ ok(noBasicRank[0].scaleYi === null && noBasicRank[0].sharpe1y === null, "同行�
 ok(noBasicRank[0].name === "易方达沪深300ETF联接A", "同行业排序：没有 basic.name 时用搜索结果里的名字");
 ok(OTC_PICK_CONFIG.maxIndustries === 3 && OTC_PICK_CONFIG.fundsPerIndustry === 3, "同行业参考：一次最多 3 个行业 × 每个 3 只", JSON.stringify([OTC_PICK_CONFIG.maxIndustries, OTC_PICK_CONFIG.fundsPerIndustry]));
 
-// ============ 10) 场外「同行业参考」HTTP ============
-const pickUser = (await post("create_user", { name: `参考${Date.now()}` })).body.user.id;
-await post("add_position", {
-  user_id: pickUser, asset_type: "fund", code: "110020", name: "我的基金",
-  quantity: "1000", cost_price: "1.5", opened_date: "2026-06-01",
-});
+// ---------- 板块「补仓节点」判定 ----------
+const tDip = { ok: true, trend: "down", dd250: -22.5, rsi14: 31.2, above60: false, ret20: -6.1, ret60: -14, ma60: 3.5, close: 3.1, slope60: -0.4 };
+const tDca = { ok: true, trend: "up", dd250: -6.2, rsi14: 44, above60: false, ret20: -2.1, ret60: 3.4, ma60: 1.2, close: 1.16, slope60: 0.3 };
+const tHold = { ok: true, trend: "up", dd250: -3.1, rsi14: 58, above60: true, ret20: 1.1, ret60: 9.2, ma60: 1.2, close: 1.22, slope60: 0.5 };
+const tFar = { ok: true, trend: "up", dd250: -2.0, rsi14: 62, above60: true, ret20: 3.1, ret60: 12.2, ma60: 1.2, close: 1.35, slope60: 0.6 };
+const tWatch = { ok: true, trend: "range", dd250: -5, rsi14: 52, above60: false, ret20: 0.2, ret60: -1, ma60: 1, close: 0.97, slope60: 0 };
+
+const sDip = otcBoardState(tDip);
+ok(sDip?.state === "dip" && sDip.stateLabel.includes("可以补仓"), "板块判定：回撤 22% + RSI 31 → 超跌补仓", `${sDip?.state}/${sDip?.stateLabel}`);
+ok(sDip.stateTone === "down", "板块判定：超跌徽标用下跌色（别用好听的颜色）", sDip.stateTone);
+ok(sDip.signals.length === 5 && sDip.signals.every((x) => x.label && typeof x.value === "string" && ["up", "down", "neutral"].includes(x.tone)),
+  "板块判定：信号 5 个，label/value/tone 都给全", String(sDip.signals?.length));
+ok(sDip.signals.some((x) => x.label.includes("回撤")) && sDip.signals.some((x) => x.label === "RSI"), "板块判定：信号里有回撤和 RSI", sDip.signals.map((x) => x.label).join(","));
+ok(sDip.why.includes("回撤") && sDip.why.includes("超卖"), "板块判定：超跌的理由要写清回撤和超卖，不是「建议买入」", sDip.why.slice(0, 24));
+
+const sDca = otcBoardState(tDca);
+ok(sDca?.state === "dca" && sDca.stateLabel.includes("打折"), "板块判定：趋势向上但跌破 MA60 3.3% → 打折定投", `${sDca?.state}/${sDca?.stateLabel}`);
+const sHold = otcBoardState(tHold);
+ok(sHold?.state === "trendhold", "板块判定：站上 MA60 但只有 +1.7%、RSI 58 → 趋势还在", String(sHold?.state));
+ok(sDip.priority > sDca.priority && sDca.priority > sHold.priority, "板块判定：超跌 > 打折 > 趋势还在（越到位越靠前）", `${sDip.priority}/${sDca.priority}/${sHold.priority}`);
+ok(otcBoardState(tWatch)?.state === "watch", "板块判定：震荡、没回撤、在线下方 → 先别动");
+ok(otcBoardState(tFar)?.state === "watch", "板块判定：离 MA60 太远（+12%）算追高，不是补仓点 → 先别动");
+ok(otcBoardState({ ok: true, trend: "up", dd250: -2, rsi14: 30, above60: true, ma60: 1, close: 1.08, slope60: 0.1 })?.state === "watch",
+  "板块判定：只要 RSI 低不够 —— 回撤没到 12% 也不算超跌");
+ok(otcBoardState({ ok: true, trend: "range", dd250: -18, rsi14: 55, above60: false, ma60: 1, close: 0.95, slope60: 0.1 })?.state === "watch",
+  "板块判定：光跌不算超跌，RSI 没进超卖区就再等等");
+ok(otcBoardState({ ok: false }) === null && otcBoardState(null) === null, "板块判定：取不到行情给 null（不编）");
+ok(otcBoardGap(tDip) === 0, "板块距离：已到位的板块 gap = 0", String(otcBoardGap(tDip)));
+ok(otcBoardGap(tFar) > otcBoardGap(tHold), "板块距离：离补仓位越远 gap 越大", `${otcBoardGap(tFar)} vs ${otcBoardGap(tHold)}`);
+ok(otcBoardGap({ ok: false }) === Infinity, "板块距离：取不到行情给 Infinity（排最后）");
+
+// ============ 10) 场外「按板块看」HTTP ============
+const pickUser = (await post("create_user", { name: `板块${Date.now()}` })).body.user.id;
 const pk = await get("opportunities", { scope: "mine", channel: "otc", user_id: pickUser });
 const picks = pk.body?.picks ?? null;
-ok(picks !== null && typeof picks === "object", "参考 HTTP：场外回包带 picks 字段", String(picks === null));
-ok(typeof picks?.note === "string" && picks.note.length > 10, "参考 HTTP：一定有一句口径说明（取不到也要说清）");
-ok(typeof picks?.ok === "boolean", "参考 HTTP：ok 是布尔（取不到 = false，页面不渲染空块）");
+ok(picks !== null && typeof picks === "object", "板块 HTTP：场外回包带 picks 字段", String(picks === null));
+ok(typeof picks?.ok === "boolean" && typeof picks?.note === "string" && picks.note.length > 10, "板块 HTTP：ok 布尔 + 一定有一句说明", (picks?.note ?? "").slice(0, 20));
+ok(picks?.gate === null || (typeof picks.gate.label === "string" && typeof picks.gate.text === "string" && ["up", "down", "neutral"].includes(picks.gate.tone)),
+  "板块 HTTP：闸门字段要么 null、要么 label/text/tone 齐全", JSON.stringify(picks?.gate));
 if (picks?.ok) {
-  ok(Array.isArray(picks.groups) && picks.groups.length >= 1, "参考 HTTP：至少给一个行业", String(picks.groups?.length));
-  ok(picks.groups.length <= OTC_PICK_CONFIG.maxIndustries, "参考 HTTP：行业数不超过 3", String(picks.groups.length));
+  ok(Array.isArray(picks.groups) && picks.groups.length >= 1 && picks.groups.length <= 3, "板块 HTTP：1-3 个板块", String(picks.groups?.length));
   const g = picks.groups[0];
-  ok(typeof g.industryLabel === "string" && g.industryLabel.length > 0, "参考 HTTP：行业有中文名", g.industryLabel);
-  ok(Array.isArray(g.funds) && g.funds.length <= OTC_PICK_CONFIG.fundsPerIndustry, "参考 HTTP：每个行业最多 3 只", String(g.funds?.length));
-  ok(typeof g.line === "string" && g.line.length > 10, "参考 HTTP：有一句对比结论", (g.line ?? "").slice(0, 30));
-  ok(Array.isArray(g.mine) && g.mine.length >= 1 && g.mine[0].name, "参考 HTTP：说清你持有的是哪只", JSON.stringify(g.mine?.map((m) => m.name)));
-  ok(g.mine[0].ret1yPct == null || Number.isFinite(g.mine[0].ret1yPct), "参考 HTTP：你那只也有近一年收益（算不出来给 null）");
-  // 自起名「我的基金」也能靠东财正式名认出行业 → 第一个行业就是沪深300（后面可能用行业强弱补齐）
-  ok(g.industryLabel.includes("300"), "参考 HTTP：用户自己起的名字也能认出行业（沪深300 排第一组）", g.industryLabel);
-  const filler = picks.groups.find((x) => (x.mine ?? []).length === 0);
-  ok(!filler || filler.why.includes("最近 20 个交易日"), "参考 HTTP：补出来的行业要说明「按最近 20 个交易日强弱挑的」", (filler?.why ?? "").slice(0, 30));
+  ok(["dip", "dca", "trendhold", "watch"].includes(g.state), "板块 HTTP：state 在四态里", g.state);
+  ok(typeof g.stateLabel === "string" && g.stateLabel.length > 1 && ["up", "down", "neutral"].includes(g.stateTone),
+    "板块 HTTP：板块徽标的中文与颜色都由后端给足（前端不做映射）", `${g.stateLabel}/${g.stateTone}`);
+  ok(typeof g.industryLabel === "string" && g.industryLabel.length > 0, "板块 HTTP：板块有中文名", g.industryLabel);
+  ok(Array.isArray(g.signals) && g.signals.length >= 4 && g.signals.every((x) => x.label && typeof x.value === "string"),
+    "板块 HTTP：板块级信号（回撤/RSI/距 60 日线/20 日…）齐全", String(g.signals?.length));
+  ok(typeof g.why === "string" && g.why.includes("板块"), "板块 HTTP：理由是板块级的", (g.why ?? "").slice(0, 20));
+  ok(Array.isArray(g.funds) && g.funds.length <= OTC_PICK_CONFIG.fundsPerIndustry, "板块 HTTP：每板块最多 3 只", String(g.funds?.length));
+  ok(Array.isArray(g.mine), "板块 HTTP：mine 一定是数组（空也要给）", JSON.stringify(g.mine));
+  ok(typeof g.line === "string" && g.line.length > 8, "板块 HTTP：有一句结论", (g.line ?? "").slice(0, 20));
+  // 只有「到位」的板块排在「最接近」的前面
+  const firstWatch = picks.groups.findIndex((x) => x.state === "watch");
+  ok(firstWatch === -1 || picks.groups.slice(firstWatch).every((x) => x.state === "watch"),
+    "板块 HTTP：到位的板块排在「先别动」的前面", JSON.stringify(picks.groups.map((x) => x.state)));
   const f0 = g.funds?.[0];
   if (f0) {
-    ok(typeof f0.code === "string" && f0.code.startsWith("f") && /^f\d{6}$/.test(f0.code), "参考 HTTP：参考基金代码带 f 前缀", f0.code);
-    ok(typeof f0.verdictLabel === "string" && ["up", "down", "neutral"].includes(f0.verdictTone), "参考 HTTP：位置徽标字段齐全", `${f0.verdictLabel}/${f0.verdictTone}`);
-    ok(Number.isFinite(f0.score) && ["A", "B", "C"].includes(f0.grade), "参考 HTTP：分数/评级齐全", `${f0.score}${f0.grade}`);
-    ok(Array.isArray(f0.reasons) && f0.reasons.length <= 3, "参考 HTTP：理由最多 3 条", String(f0.reasons?.length));
-    ok(JSON.stringify(picks).includes("NaN") === false, "参考 HTTP：回包不含 NaN");
-    ok((g.funds ?? []).every((x, i, arr) => i === 0 || arr[i - 1].score >= x.score), "参考 HTTP：参考基金按同类分降序");
+    ok(/^f\d{6}$/.test(f0.code), "板块 HTTP：参考基金代码带 f 前缀（能直接跳看盘/加自选）", f0.code);
+    ok(typeof f0.verdictLabel === "string" && ["up", "down", "neutral"].includes(f0.verdictTone), "板块 HTTP：位置徽标字段齐全", `${f0.verdictLabel}/${f0.verdictTone}`);
+    ok(Number.isFinite(f0.score) && ["A", "B", "C"].includes(f0.grade), "板块 HTTP：分数/评级齐全", `${f0.score}${f0.grade}`);
+    ok(Array.isArray(f0.reasons) && f0.reasons.length <= 3, "板块 HTTP：理由最多 3 条", String(f0.reasons?.length));
+    ok((g.funds ?? []).every((x, i, arr) => i === 0 || arr[i - 1].score >= x.score), "板块 HTTP：基金按同类分降序");
+    ok(JSON.stringify(picks).includes("NaN") === false, "板块 HTTP：回包不含 NaN");
   }
   const u = picks.universe ?? {};
   ok(Number.isFinite(u.industries) && Number.isFinite(u.searched) && Number.isFinite(u.evaluated),
-    "参考 HTTP：底部计数三个数字都给全（前端会直接拼出来）", JSON.stringify(u));
-  ok(u.evaluated >= u.industries, "参考 HTTP：评估数不少于行业数", JSON.stringify(u));
+    "板块 HTTP：底部计数三个数字都给全", JSON.stringify(u));
   const pk2 = await get("opportunities", { scope: "mine", channel: "otc", user_id: pickUser });
-  ok(pk2.body?.picks?.cached === true, "参考 HTTP：一分钟内第二次请求走缓存");
-  const ex = await get("opportunities", { scope: "pool", channel: "exchange", user_id: pickUser });
-  ok(ex.body?.picks == null, "参考 HTTP：场内回包不带 picks（同行业参考只在场外）");
-  const poolOtc = await get("opportunities", { scope: "pool", channel: "otc", user_id: pickUser });
-  ok(poolOtc.body?.picks == null, "参考 HTTP：场外 scope=pool 不返参考清单（没有全市场精选池）", String(poolOtc.body?.picks));
+  ok(pk2.body?.picks?.cached === true, "板块 HTTP：一分钟内第二次请求走缓存");
 }
+const ex = await get("opportunities", { scope: "pool", channel: "exchange", user_id: pickUser });
+ok(ex.body?.picks == null, "板块 HTTP：场内回包不带 picks（按板块看只在场外）");
+const poolOtc = await get("opportunities", { scope: "pool", channel: "otc", user_id: pickUser });
+ok(poolOtc.body?.picks == null, "板块 HTTP：场外 scope=pool 不返板块清单（没有全市场精选池）", String(poolOtc.body?.picks));
 
 // ============ 5) 旧模块接口已下线 ============
 const gone = await Promise.all([

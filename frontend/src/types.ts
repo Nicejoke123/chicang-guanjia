@@ -1049,7 +1049,7 @@ export type OpportunityPayload = {
   picks?: OpportunityPicks | null;
 };
 
-// ---- 场外「同行业参考」（M22）：从用户手里那些基金所属的行业里，挑几只同行业更优质的作对比 ----
+// ---- 按板块看场外（M22）：板块到了补仓节点，再从同板块里挑几只数据更好的基金做参考 ----
 /** 当前净值位置：打折定投 / 超跌补仓 / 趋势持有 / 暂无位置（和 items 的类型是同一套口径） */
 export type OtcPickVerdict = "dca" | "dip" | "trendhold" | "none";
 
@@ -1088,23 +1088,52 @@ export type OtcPickFund = {
   reasons: string[];
 };
 
+/** 板块层面的节点判定：可以补仓（超跌 / 打折）、趋势还在、先别动 */
+export type BoardState = "dip" | "dca" | "trendhold" | "watch";
+
+/** 板块的一个观察指标（近一年回撤 / RSI / 距 60 日均线 / 20 日强弱 / 拥挤度） */
+export type PickSignal = { label: string; value: string; tone: OpportunityTone };
+
 export type OtcPickGroup = {
+  /** 行业 key，如 "semi" */
   industry: string;
+  /** 板块名，如「半导体」 */
   industryLabel: string;
-  /** 为什么给你看这个行业，如「你持有招商中证白酒指数(LOF)C」 */
+  /** 大类：科技 / 医药消费 / 金融地产 / 制造能源 / 防御 / 宽基 */
+  group?: string;
+  /** 板块层面的节点判定 */
+  state: BoardState;
+  /** 「可以补仓·超跌了」/「可以补仓·打折定投」/「趋势还在」/「先别动」 */
+  stateLabel: string;
+  stateTone: OpportunityTone;
+  /** 板块层面的理由（一句） */
   why: string;
-  /** 你持有的同行业基金（可能为空数组） */
-  mine: { code: string; name: string; ret1yPct: number | null; maxDrawdownPct: number | null; scaleYi: number | null }[];
-  /** 1-3 只参考基金（后端已按综合分降序，不含自己持有的） */
+  /** 3-5 个板块指标，chips 展示 */
+  signals: PickSignal[];
+  /** 你持有的同板块基金（可能为空数组） */
+  mine: {
+    code: string;
+    name: string;
+    ret1yPct: number | null;
+    maxDrawdownPct: number | null;
+    scaleYi: number | null;
+    /** 这只基金在同类里排第几 / 共几只（后端给，可能没有） */
+    rankInIndustry?: number | null;
+    totalInIndustry?: number | null;
+  }[];
+  /** 1-3 只同板块强势优质基金（后端已按同类分降序，不含自己持有的） */
   funds: OtcPickFund[];
   /** 一句对比结论 */
   line: string;
 };
 
 export type OpportunityPicks = {
-  /** false = 同类清单没取到（groups 为空、note 说明原因），页面整块不渲染 */
+  /** false = 板块清单没取到（groups 为空、note 说明原因）—— 页面照样留这块，显示 note 一句话 */
   ok: boolean;
+  /** 已按「到位程度」排序，最多 3 个，state 只会是 dip / dca / trendhold */
   groups: OtcPickGroup[];
+  /** 大盘闸门提醒（可能 null）：「闸门不让开新仓，先加自选别急着买」 */
+  gate: { label: string; text: string; tone: OpportunityTone } | null;
   universe: { industries: number; searched: number; evaluated: number };
   /** 底部口径说明，后端拼好 */
   note: string;

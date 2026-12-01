@@ -735,6 +735,113 @@ export function otcPickReasons({ ret1yPct, maxDrawdownPct, sharpe1y, scaleYi, ra
   return out.slice(0, 3);
 }
 
+// ==================== 场外「按板块看」：板块到了补仓节点才推荐，再挑同板块基金（M23）====================
+// 用户要的是：「根据不同板块，到了可以补仓的节点就显示这个板块，板块里给几只强势优质的基金，可以加自选」。
+// 所以判定在**板块指数**这一层（不是单只基金）：回撤够深 + RSI 进超卖 → 超跌；趋势没坏但跌破 MA60 → 打折定投；
+// 站上 MA60 且不超买 → 趋势还在。都不满足 → 先别动（不展示）。
+export const OTC_BOARD_CONFIG = {
+  maxBoards: 3,          // 一次最多给 3 个板块，多了变清单没用
+  dip: { dd250: -12, rsi: 38 },       // 超跌补仓：近一年回撤 ≥ 12% 且 RSI ≤ 38
+  dca: { dd250: -25, distMa60: -1 },   // 打折定投：趋势向上/修复中 + 至少跌破 60 日均线 1%（贴着线不算打折）
+  trendhold: { rsi: 68, distMa60: 2 }, // 趋势还在：站上 60 日均线但离它不超过 2%（离太远就是追高，不是补仓点）
+};
+
+const boardTone = (state) => (state === "dip" ? "down" : state === "watch" ? "neutral" : "up");
+const boardLabel = (state) =>
+  state === "dip" ? "可以补仓 · 超跌了"
+    : state === "dca" ? "可以补仓 · 打折定投"
+      : state === "trendhold" ? "趋势还在 · 回调可接"
+        : "先别动";
+
+/**
+ * 板块指数（trendOf 的结果）→ 补仓节点判定。
+ * @returns {{state, stateLabel, stateTone, priority, why, signals}|null}
+ */
+export function otcBoardState(t) {
+  if (!t || t.ok === false) return null;
+  const { trend, dd250, rsi14, above60, ret20, ret60, ma60, close, slope60 } = t;
+  const dd = dd250 ?? null;
+  const rsi = rsi14 ?? null;
+  const distMa60 = ma60 && close ? Number(((close / ma60 - 1) * 100).toFixed(1)) : null;
+  const signals = [
+    { label: "近一年回撤", value: dd == null ? "--" : `${dd}%`, tone: "down" },
+    { label: "RSI", value: rsi == null ? "--" : String(rsi), tone: rsi != null && rsi <= 38 ? "down" : rsi != null && rsi >= 70 ? "up" : "neutral" },
+    { label: "距60日线", value: distMa60 == null ? "--" : `${distMa60 > 0 ? "+" : ""}${distMa60}%`, tone: distMa60 == null ? "neutral" : distMa60 > 0 ? "up" : "down" },
+    { label: "20日", value: ret20 == null ? "--" : `${ret20 > 0 ? "+" : ""}${ret20}%`, tone: ret20 == null ? "neutral" : ret20 > 0 ? "up" : "down" },
+    { label: "60日", value: ret60 == null ? "--" : `${ret60 > 0 ? "+" : ""}${ret60}%`, tone: ret60 == null ? "neutral" : ret60 > 0 ? "up" : "down" },
+  ];
+
+  // ① 超跌补仓：跌够了才谈补，而且 RSI 得真的进超卖区（光跌不算）
+  if (dd != null && dd <= OTC_BOARD_CONFIG.dip.dd250 && rsi != null && rsi <= OTC_BOARD_CONFIG.dip.rsi) {
+    const depth = Math.abs(dd) - Math.abs(OTC_BOARD_CONFIG.dip.dd250);
+    return {
+      state: "dip",
+      stateLabel: boardLabel("dip"),
+      stateTone: boardTone("dip"),
+      // 到位程度：回撤越深、RSI 越低越靠前
+      priority: Number((100 + depth + (OTC_BOARD_CONFIG.dip.rsi - rsi)).toFixed(2)),
+      why: `板块较近一年高点回撤 ${Math.abs(dd).toFixed(1)}%、RSI ${rsi} 进了超卖区 —— 抛压在释放，但趋势未必已经转好，所以是「分批补」不是「一把梭」`,
+      signals,
+    };
+  }
+  // ② 打折定投：趋势没坏（向上/修复中），但已经跌破 60 日均线 —— 同样的钱能多买份额
+  const trendOk = trend === "up" || trend === "recover";
+  if (trendOk && above60 === false && distMa60 != null && distMa60 <= OTC_BOARD_CONFIG.dca.distMa60
+    && (dd == null || dd >= OTC_BOARD_CONFIG.dca.dd250)) {
+    return {
+      state: "dca",
+      stateLabel: boardLabel("dca"),
+      stateTone: boardTone("dca"),
+      priority: Number((80 + Math.abs(distMa60 ?? 0) + Math.max(0, slope60 ?? 0)).toFixed(2)),
+      why: `板块趋势还是${trend === "up" ? "向上" : "修复中"}，但已经跌破 60 日均线 ${Math.abs(distMa60 ?? 0)}% —— 同样一笔定投能买到更多份额（趋势坏了就停）`,
+      signals,
+    };
+  }
+  // ③ 趋势还在：站上 60 日均线、不超买 —— 回调可以按计划接，不用等更便宜
+  if (trend === "up" && above60 === true && distMa60 != null && distMa60 <= OTC_BOARD_CONFIG.trendhold.distMa60
+    && (rsi == null || rsi <= OTC_BOARD_CONFIG.trendhold.rsi)) {
+    return {
+      state: "trendhold",
+      stateLabel: boardLabel("trendhold"),
+      stateTone: boardTone("trendhold"),
+      priority: Number((50 + (slope60 ?? 0)).toFixed(2)),
+      why: `板块趋势向上、站上 60 日均线，RSI ${rsi ?? "--"} 还没超买 —— 回调可以按原计划接，追高就没必要了`,
+      signals,
+    };
+  }
+  return {
+    state: "watch",
+    stateLabel: boardLabel("watch"),
+    stateTone: boardTone("watch"),
+    priority: 0,
+    why: `还没到补仓位（回撤 ${dd == null ? "--" : `${dd}%`}、RSI ${rsi ?? "--"}、${above60 ? "在 60 日线上方" : "在 60 日线下方"}）—— 先加自选盯着`,
+    signals,
+  };
+}
+
+/**
+ * 板块离「最近的一个补仓节点」还差多远（0 = 已经到了）。单位大致是「几个百分点 / 几个 RSI 点」，
+ * 只用来给「还没到位」的板块排序（先看谁最接近），不参与任何阈值判定。
+ */
+export function otcBoardGap(t) {
+  if (!t || t.ok === false) return Infinity;
+  const dd = t.dd250 ?? 0;
+  const rsi = t.rsi14 ?? 50;
+  const distMa60 = t.ma60 && t.close ? (t.close / t.ma60 - 1) * 100 : null;
+  const gaps = [];
+  // 离「超跌」差多远：回撤还差多少、RSI 还高多少（RSI 1 点算 0.4 个百分点）
+  gaps.push(Math.max(0, dd - OTC_BOARD_CONFIG.dip.dd250) + Math.max(0, rsi - OTC_BOARD_CONFIG.dip.rsi) * 0.4);
+  // 离「打折」差多远：趋势得是对的，再看离 60 日线的距离
+  if (t.trend === "up" || t.trend === "recover") {
+    gaps.push(distMa60 == null ? 99 : Math.max(0, distMa60 - OTC_BOARD_CONFIG.dca.distMa60));
+  }
+  // 离「趋势还在」差多远：离 60 日线超过 2% 就是追高，差多少
+  if (t.trend === "up") {
+    gaps.push(distMa60 == null ? 99 : Math.max(0, distMa60 - OTC_BOARD_CONFIG.trendhold.distMa60));
+  }
+  return Number(Math.min(...gaps).toFixed(2));
+}
+
 /** 份额类别：末尾括号里的（含 LOF）A/C/E/I/Y/F/T，或直接挂在末尾的份额字母；ETF/LOF/QDII 这类词尾不算 */
 export function otcShareClass(name) {
   const n = String(name ?? "").trim();

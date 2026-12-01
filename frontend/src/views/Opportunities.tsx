@@ -10,13 +10,13 @@
 //   15:00 前申购算当日净值、之后算下一交易日，不能做 T）。两套口径的卡片标签/指标不同。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { apiGet } from "../api";
+import { apiGet, apiPost } from "../api";
 import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import type {
   OpportunityChannel, OpportunityEnv, OpportunityGate, OpportunityItem, OpportunityOtcMetrics,
   OpportunityPayload, OpportunityPicks, OpportunityScope, OpportunityTone, OpportunityType,
-  OpportunityTypeKey, OtcPickFund, OtcPickGroup,
+  OpportunityTypeKey, OtcPickFund, OtcPickGroup, WatchlistEntry,
 } from "../types";
 
 const SCOPE_KEY = "opps:scope";
@@ -293,9 +293,19 @@ function OppCard({ item, meta, channel, open, index, onToggle, onGotoWatch }: {
   );
 }
 
-/** 同行业参考里的一只基金：名字 + 份额类别 + 当前位置 + 三个数字（近一年 / 回撤 / 规模） */
-function PickRow({ fund, onGotoWatch }: { fund: OtcPickFund; onGotoWatch: (code: string) => void }) {
-  // 综合分/评级只放进 title，别占版面：这一块是「比一比」，不是第二份机会清单
+// 态度色（纯文字用这个；徽标继续用 TONE_CHIP）
+const toneText = (t: OpportunityTone) =>
+  t === "up" ? "text-up" : t === "down" ? "text-down" : "text-muted-foreground";
+
+/** 按板块看场外里的一只基金：名称 + 份额 + 位置 + 近一年/回撤/规模，行尾「加自选」「看盘 →」 */
+function PickRow({ fund, watched, watchReady, onToggleWatch, onGotoWatch }: {
+  fund: OtcPickFund;
+  watched: boolean;
+  watchReady: boolean;
+  onToggleWatch: (code: string, name?: string | null) => void;
+  onGotoWatch: (code: string) => void;
+}) {
+  // 综合分/评级/净值/夏普/费率只进 title，别占版面：这块是「比一比」，不是第二份机会清单
   const tips = [
     `${fund.name}（${fund.code6}）`,
     `同类综合分 ${Math.round(fund.score)} · 评级 ${fund.grade}`,
@@ -306,7 +316,7 @@ function PickRow({ fund, onGotoWatch }: { fund: OtcPickFund; onGotoWatch: (code:
   return (
     <div className="rounded-lg border border-border bg-secondary/25 px-2 py-1.5" title={tips}>
       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-        <span className="min-w-0 flex-1 basis-40 truncate text-[12px] font-medium" title={fund.name}>
+        <span className="min-w-0 flex-1 basis-32 truncate text-[12px] font-medium" title={fund.name}>
           {fund.name}
         </span>
         {fund.shareClass && (
@@ -329,51 +339,89 @@ function PickRow({ fund, onGotoWatch }: { fund: OtcPickFund; onGotoWatch: (code:
           <span className="num text-[11px] text-muted-foreground" title="基金规模（亿元），取不到时显示 --">
             规模 {fund.scaleYi == null ? "--" : `${fmtNum(fund.scaleYi, 2)} 亿`}
           </span>
+        </div>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        {fund.reasons.length > 0 ? (
+          <span className="min-w-0 flex-1 basis-40 text-[10px] leading-relaxed text-muted-foreground">
+            {fund.reasons.join(" · ")}
+          </span>
+        ) : <span />}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button size="xs" variant="outline" disabled={!watchReady}
+            onClick={() => onToggleWatch(fund.code, fund.name)}
+            title={!watchReady ? "正在读取你的自选…" : watched ? "从自选里去掉" : "加进自选，之后在看盘页能直接点开"}>
+            {watched ? "已在自选 ★" : "加自选 ☆"}
+          </Button>
           <Button size="xs" variant="outline" onClick={() => onGotoWatch(fund.code)}
             title={`去看 ${fund.name}（${fund.code6}）的净值走势`}>
             看盘 →
           </Button>
         </div>
       </div>
-      {fund.reasons.length > 0 && (
-        <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{fund.reasons.join(" · ")}</p>
-      )}
     </div>
   );
 }
 
-/** 一个行业一张卡：行业名 + 你持有的 + 1-3 只参考基金 + 一句对比结论 */
-function PickGroupCard({ g, index, onGotoWatch }: {
+/** 一个板块一张卡：板块名 + 节点徽标 + 理由 + 板块指标 chips + 你持有的 + 1-3 只参考基金 + 对比结论 */
+function PickGroupCard({ g, index, inWatch, watchReady, onToggleWatch, onGotoWatch }: {
   g: OtcPickGroup;
   index: number;
+  inWatch: (code: string) => boolean;
+  watchReady: boolean;
+  onToggleWatch: (code: string, name?: string | null) => void;
   onGotoWatch: (code: string) => void;
 }) {
+  const signals = g.signals ?? [];
+  const mine = g.mine ?? [];
   return (
     <article className={`card-lift anim-rise d${(index % 6) + 1} rounded-xl border border-border bg-card p-3 lg:p-4`}>
-      <div className="flex flex-wrap items-baseline justify-between gap-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-sm font-medium">{g.industryLabel || g.industry}</span>
-          <span className="num shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
-            同行业参考 {g.funds.length} 只
-          </span>
-        </div>
-        {g.mine.length > 0 ? (
-          <span className="min-w-0 text-[10px] leading-relaxed text-muted-foreground">
-            你持有：{g.mine.map((m, k) => (
-              <span key={m.code}>
-                {k > 0 && "、"}
-                <span className="text-foreground/80">{m.name}</span>
-                {m.ret1yPct != null && <span className={`num ${chgCls(m.ret1yPct)}`}> {fmtPct(m.ret1yPct)}</span>}
-              </span>
-            ))}
-          </span>
-        ) : (
-          <span className="min-w-0 text-[10px] leading-relaxed text-muted-foreground">{g.why}</span>
-        )}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="min-w-0 truncate text-sm font-medium">{g.industryLabel || g.industry}</span>
+        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${TONE_CHIP[g.stateTone]}`}
+          title={`板块节点：${g.stateLabel}`}>
+          {g.stateLabel}
+        </span>
+        {g.group && <span className="shrink-0 text-[10px] text-muted-foreground/70">{g.group}</span>}
+        <span className="num ml-auto shrink-0 text-[10px] text-muted-foreground">{g.funds.length} 只参考</span>
       </div>
 
-      <div className="mt-2 space-y-1.5">
-        {g.funds.map((f) => <PickRow key={f.code} fund={f} onGotoWatch={onGotoWatch} />)}
+      <p className="mt-1 text-[11px] leading-relaxed">{g.why}</p>
+
+      {signals.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+          {signals.map((x, k) => (
+            <span key={`${k}-${x.label}`} className="rounded bg-secondary/60 px-1.5 py-0.5 text-[10px]">
+              <span className="text-muted-foreground">{x.label}</span>{" "}
+              <span className={`num ${toneText(x.tone)}`}>{x.value}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {mine.length > 0 && (
+        <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
+          你持有：
+          {mine.map((m, k) => (
+            <span key={m.code}>
+              {k > 0 && "、"}
+              <span className="text-foreground/80">{m.name}</span>
+              {m.ret1yPct != null && <span className={`num ${chgCls(m.ret1yPct)}`}> {fmtPct(m.ret1yPct)}</span>}
+              {m.rankInIndustry != null && m.totalInIndustry != null && (
+                <span className="num text-muted-foreground/70">
+                  {` 同类 ${m.rankInIndustry}/${m.totalInIndustry}`}
+                </span>
+              )}
+            </span>
+          ))}
+        </p>
+      )}
+
+      <div className="mt-1.5 space-y-1.5">
+        {g.funds.map((f) => (
+          <PickRow key={f.code} fund={f} watched={inWatch(f.code)} watchReady={watchReady}
+            onToggleWatch={onToggleWatch} onGotoWatch={onGotoWatch} />
+        ))}
       </div>
 
       {g.line && (
@@ -383,26 +431,67 @@ function PickGroupCard({ g, index, onGotoWatch }: {
   );
 }
 
-/** 同行业参考整块：只在场外渠道出现；后端说 ok=false 或没有组就整块不渲染（不报错、不占位） */
-function PicksBlock({ picks, onGotoWatch }: {
+/** 块标题：标题 + 一句口径（两块共用，空状态也保留这一块） */
+function PicksHeader() {
+  return (
+    <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+      <h3 className="text-sm font-semibold">按板块看场外</h3>
+      <span className="text-[10px] text-muted-foreground">
+        板块到了可以补仓的节点，再从同板块里挑几只数据更好的 —— 先加自选盯着，别急着买
+      </span>
+    </div>
+  );
+}
+
+/** 按板块看场外整块：只在场外渠道出现；取不到数据也留着这块（显示一句话，不报错） */
+function PicksBlock({ picks, inWatch, watchReady, onToggleWatch, onGotoWatch }: {
   picks: OpportunityPicks;
+  inWatch: (code: string) => boolean;
+  watchReady: boolean;
+  onToggleWatch: (code: string, name?: string | null) => void;
   onGotoWatch: (code: string) => void;
 }) {
-  if (!picks.ok || picks.groups.length === 0) return null;
+  const groups = picks.groups ?? [];
+  if (!picks.ok || groups.length === 0) {
+    // 这是用户明确要的功能位：没数据也留一块虚线卡说明「现在为什么没得看」，不整块消失
+    return (
+      <section className="space-y-2">
+        <PicksHeader />
+        <div className="rounded-xl border border-dashed border-border bg-card p-3">
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {picks.note || "现在没有可以按板块参考的场外基金 —— 先把持仓或自选里的场外基金加几只。"}
+          </p>
+        </div>
+      </section>
+    );
+  }
   return (
     <section className="space-y-2">
-      <div className="flex flex-wrap items-baseline justify-between gap-1.5">
-        <h3 className="text-sm font-semibold">同行业参考</h3>
-        <span className="text-[10px] text-muted-foreground">从同行业里挑几只优质的，比一比 —— 不是让你换基金</span>
-      </div>
+      <PicksHeader />
+
+      {/* 大盘闸门提醒：闸门不让开新仓时，这里的意思就是「先加自选，别急着买」 */}
+      {picks.gate && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-secondary/30 px-2 py-1">
+          <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${TONE_CHIP[picks.gate.tone]}`}>
+            {picks.gate.label}
+          </span>
+          <span className="min-w-0 text-[11px] leading-relaxed text-muted-foreground">{picks.gate.text}</span>
+        </div>
+      )}
+
       <div className="grid items-start gap-2.5 lg:grid-cols-2">
-        {picks.groups.map((g, i) => <PickGroupCard key={`${g.industry}-${i}`} g={g} index={i} onGotoWatch={onGotoWatch} />)}
+        {groups.map((g, i) => (
+          <PickGroupCard key={`${g.industry}-${i}`} g={g} index={i}
+            inWatch={inWatch} watchReady={watchReady}
+            onToggleWatch={onToggleWatch} onGotoWatch={onGotoWatch} />
+        ))}
       </div>
+
       {picks.note && (
         <p className="text-[10px] leading-relaxed text-muted-foreground">
           {picks.note}
           <span className="num ml-1 text-muted-foreground/75">
-            （行业 {picks.universe.industries} · 搜到 {picks.universe.searched} · 评估 {picks.universe.evaluated}
+            （板块 {picks.universe?.industries ?? "--"} · 搜到 {picks.universe?.searched ?? "--"} · 评估 {picks.universe?.evaluated ?? "--"}
             {picks.cached ? " · 缓存" : ""}）
           </span>
         </p>
@@ -435,6 +524,10 @@ export default function Opportunities({ userId, onGotoWatch, onGotoPositions }: 
   // 展开明细可以同时开多条：记在 map 里，不占接口数据
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const reqId = useRef(0);
+  // 自选（= 设置 → 自选，存的是 settings.watchlist）：按板块参考里能直接「加自选」，逻辑照 Watch 页
+  const [settingsRaw, setSettingsRaw] = useState<Record<string, unknown> | null>(null);
+  const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
+  const [watchReady, setWatchReady] = useState(false);
 
   // 场外没有统一候选池（后端 scope=pool 恒返回空），范围固定走「我的基金」= scope=mine
   const effScope: OpportunityScope = channel === "otc" ? "mine" : scope;
@@ -471,6 +564,58 @@ export default function Opportunities({ userId, onGotoWatch, onGotoPositions }: 
 
   // 进入页面、切范围、切渠道（load 变了）都重新扫描一次；还没选渠道时不扫
   useEffect(() => { if (channel) void load(false); }, [channel, load]);
+
+  // 自选：进页面拉一次（取不到就当空，不打扰）；只在第一次进页面请求，切渠道不重拉
+  useEffect(() => {
+    if (!userId) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const r = (await apiGet("settings", { user_id: userId })) as unknown as { settings?: Record<string, unknown> };
+        if (!alive) return;
+        const st = r?.settings ?? {};
+        setSettingsRaw(st);
+        setWatchlist(Array.isArray(st.watchlist) ? (st.watchlist as WatchlistEntry[]) : []);
+      } catch {
+        if (alive) setWatchlist([]);
+      } finally {
+        if (alive) setWatchReady(true);
+      }
+    })();
+    return () => { alive = false; };
+  }, [userId]);
+
+  // 提示：本文件没有 App 传来的 notify（不加 props），用项目统一的 sonner toast
+  const notify = useCallback((msg: string, kind: "ok" | "err" = "ok") => {
+    if (kind === "err") toast.error(msg);
+    else toast.success(msg);
+  }, []);
+
+  const inWatch = useCallback((c: string) => watchlist.some((w) => w.code === c), [watchlist]);
+
+  // 加/取消自选：乐观更新 + 失败回滚（set_settings 是整份覆盖，所以带上原 settings 一起提交）
+  const toggleWatch = useCallback(async (c: string, name?: string | null) => {
+    if (!userId) return;
+    if (!watchReady) { notify("自选还在读取，稍等一下再点", "err"); return; }
+    const has = watchlist.some((w) => w.code === c);
+    const next: WatchlistEntry[] = has
+      ? watchlist.filter((w) => w.code !== c)
+      : [...watchlist, { code: c, name: String(name ?? c).trim().slice(0, 24) || c }];
+    if (next.length > 20) {
+      notify("自选已满 20 个，先去「看盘」删一个", "err");
+      return;
+    }
+    const prev = watchlist;
+    setWatchlist(next);
+    try {
+      await apiPost("set_settings", { user_id: userId, data: { ...(settingsRaw ?? {}), watchlist: next } });
+      setSettingsRaw((v) => ({ ...(v ?? {}), watchlist: next }));
+      notify(has ? "已从自选移除" : "已加自选");
+    } catch (e) {
+      setWatchlist(prev);
+      notify(e instanceof Error ? e.message : "自选保存失败", "err");
+    }
+  }, [userId, watchlist, settingsRaw, watchReady, notify]);
 
   const pickChannel = useCallback((next: OpportunityChannel) => {
     if (next === channel) return;
@@ -595,7 +740,7 @@ export default function Opportunities({ userId, onGotoWatch, onGotoPositions }: 
                     我的基金
                   </span>
                   <span className="text-[10px] leading-relaxed text-muted-foreground">
-                    场外没有统一候选池，只扫自己持仓 / 自选里的基金
+                    机会只扫你自己的基金；下面按板块给参考
                   </span>
                 </>
               ) : (
@@ -697,7 +842,10 @@ export default function Opportunities({ userId, onGotoWatch, onGotoPositions }: 
           )}
 
           {/* 同行业参考（只在场外出现）：自己的机会清单可以是 0 条，这里照样有得比一比 */}
-          {isOtc && data.picks && <PicksBlock picks={data.picks} onGotoWatch={onGotoWatch} />}
+          {isOtc && data.picks && (
+            <PicksBlock picks={data.picks} inWatch={inWatch} watchReady={watchReady}
+              onToggleWatch={toggleWatch} onGotoWatch={onGotoWatch} />
+          )}
 
           {/* 底部口径：候选清单不是信号 */}
           <div className="anim-rise d3 rounded-xl border border-border bg-card p-3 text-[10px] leading-relaxed text-muted-foreground">
