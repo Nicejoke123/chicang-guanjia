@@ -1360,6 +1360,8 @@ const otcPickTypeOk = (ftype, name = "") => {
 };
 // 只跟「被动型」比：增强/量化/优选/精选是主动下注，和跟踪同一个指数的被动基金不是一个比法
 const otcPickPassiveOnly = (name) => !/增强|量化|优选|精选|主动/.test(String(name ?? ""));
+// 港股 / 海外 / 纳指这类联接跟 A 股同行业指数不是一个市场，别混在一起比
+const otcPickSameMarket = (name) => !/港股|香港|海外|纳斯达克|标普|美国|日经|德国|法国|东南亚|全球/.test(String(name ?? ""));
 // A 类排前面（长期持有申购费更低），C 类次之，其它份额（E/I/Y/F/T/D 等机构/养老金份额）最后
 const shareRank = (name) => {
   const c = String(name ?? "").match(/\(([A-Z]{1,3})\)\s*$/)?.[1] ?? "";
@@ -1405,7 +1407,8 @@ async function otcIndustryCandidates(supabase, group) {
   ]);
   const seen = new Map();
   for (const f of [...byLian, ...byName]) {
-    if (!isOtcShareCode(f.code) || !otcPickTypeOk(f.ftype, f.name) || !otcPickPassiveOnly(f.name)) continue;
+    if (!isOtcShareCode(f.code) || !otcPickTypeOk(f.ftype, f.name) || !otcPickPassiveOnly(f.name)
+      || !otcPickSameMarket(f.name)) continue;
     if (!group.match.some((m) => f.name.includes(m))) continue;
     if (seen.has(f.code)) continue;
     seen.set(f.code, f);
@@ -1437,7 +1440,11 @@ async function buildOtcPickGroup(supabase, group, mineList, stat) {
     .filter((r) => r.navs.length >= OTC_PICK_CONFIG.minBars);
   if (!rows.length) return null;
   // 规模/夏普/回撤要一次请求，只给候选里的前 8 只（自己的那只本来就有净值，不需要再花请求）
-  const allBasic = await mapLimit(rows.slice(0, OTC_PICK_CONFIG.basicLookups), 6, async (r) => ({
+  // 自己那只永远要补基本信息（要拿它的名次才能说清「要不要换」），其余按净值排名补前几只
+  const heldRows = rows.filter((r) => mineList.some((x) => x.code6 === r.code6));
+  const otherRows = rows.filter((r) => !mineList.some((x) => x.code6 === r.code6));
+  const basicRows = [...heldRows, ...otherRows].slice(0, OTC_PICK_CONFIG.basicLookups + heldRows.length);
+  const allBasic = await mapLimit(basicRows, 6, async (r) => ({
     ...r, basic: await cachedFundBasic(supabase, r.code6),
   }));
   stat.evaluated += allBasic.length;
