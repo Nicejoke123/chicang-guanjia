@@ -1299,8 +1299,11 @@ async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {
   const rows = cand.map((x) => {
     const bars = barsByCode[x.code] ?? [];
     const q = quotes?.[x.code] ?? null;
-    // 只有开盘时段用现价，收盘后用最后一根日线的收盘价（避免盘后价格不动还反复刷新）
-    const quote = q && mk.isOpen && q.price > 0 ? q : (bars.length ? { price: bars[bars.length - 1].close } : null);
+    const lastClose = bars.length ? bars[bars.length - 1].close : null;
+    // 价格：盘中用实时价，收盘后用最后一根日线收盘价（盘后价格不动，别拿它反复刷新指标）；
+    // 但涨跌幅 / 成交额这些「当日场况」照常带上 —— 否则收盘后每张卡的涨跌都变成「--」。
+    const price = (q && mk.isOpen && q.price > 0 ? q.price : null) ?? lastClose ?? q?.price ?? null;
+    const quote = price != null ? { ...(q ?? {}), price } : null;
     return { ...x, bars, quote };
   });
   const env = buildEnv({ market, breadth });
