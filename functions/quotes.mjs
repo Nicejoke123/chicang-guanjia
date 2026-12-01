@@ -566,6 +566,66 @@ export async function fetchFundNavHistory(fundCode, days = 60) {
   return rows.reverse(); // oldest first
 }
 
+// ---- 场外基金搜索（东财基金搜索，给「同行业参考」找同类基金）----
+// 返回 [{ code: "161725", name, ftype: "指数型-股票", company }]；接口偶尔返回空体，一律当「没搜到」
+export async function searchFundsByKeyword(keyword) {
+  const kw = String(keyword ?? "").trim();
+  if (!kw) return [];
+  const res = await get(
+    `https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx?m=1&key=${encodeURIComponent(kw)}&_=${Date.now()}`,
+  );
+  const text = await res.text();
+  if (!text.trim()) return [];
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  return (json?.Datas ?? [])
+    .filter((d) => d?.CATEGORYDESC === "基金" && d?.FundBaseInfo?.FTYPE)
+    .map((d) => ({
+      code: String(d.CODE ?? "").trim(),
+      name: String(d.NAME ?? d.FundBaseInfo?.SHORTNAME ?? "").trim(),
+      ftype: String(d.FundBaseInfo?.FTYPE ?? ""),
+      company: String(d.FundBaseInfo?.JJGS ?? ""),
+    }))
+    .filter((x) => /^\d{6}$/.test(x.code) && x.name);
+}
+
+// ---- 单只基金基本信息（规模 / 费率 / 近一年风险指标，一次请求）----
+// ENDNAV 是「元」，这里换成年（亿元，2 位）；MAXRETRA1 是正数的回撤百分比，这里转成负数口径
+export async function fetchFundBasic(fundCode) {
+  const res = await get(
+    `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNNBasicInformation?FCODE=${fundCode}&${FUND_QS}`,
+  );
+  const d = (await res.json())?.Datas;
+  if (!d || !d.FCODE) return null;
+  const pct = (v) => nnum(String(v ?? "").replace("%", ""));
+  const endNav = nnum(d.ENDNAV);
+  return {
+    code: String(d.FCODE),
+    name: dash(d.SHORTNAME),
+    ftype: dash(d.FTYPE),
+    company: dash(d.JJGS),
+    nav: nnum(d.DWJZ),
+    navDate: dash(d.FSRQ),
+    dayPct: nnum(d.RZDF),
+    scaleYi: endNav == null ? null : Number((endNav / 1e8).toFixed(2)),
+    ratePct: pct(d.RATE),
+    sourceRatePct: pct(d.SOURCERATE),
+    maxDrawdown1yPct: (() => {
+      const v = pct(d.MAXRETRA1);
+      return v == null ? null : -Math.abs(v);
+    })(),
+    sharpe1y: nnum(d.SHARP1),
+    stddev1y: nnum(d.STDDEV1),
+    indexName: dash(d.INDEXNAME),
+    estabDate: dash(d.ESTABDATE),
+    buyable: d.BUY === true,
+  };
+}
+
 // ---- Fund name (Eastmoney pingzhongdata, UTF-8) ----
 export async function fetchFundName(fundCode) {
   const res = await get(`https://fund.eastmoney.com/pingzhongdata/${fundCode}.js`);

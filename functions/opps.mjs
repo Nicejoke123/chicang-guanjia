@@ -681,3 +681,148 @@ export function buildOtcOpportunities({ rows = [], env = null } = {}) {
   for (const t of OPP_TYPES_OTC) byType[t.key] = top.filter((it) => it.type === t.key).length;
   return { items: top, counts: { total: top.length, byType }, failed };
 }
+
+// ================= 场外「同行业参考」（M22） =================
+// 用户原话：「场外的也提供参考建议，从待选同行业挑出几个优质的作为建议」。
+// 所以除了扫自己的基金，还要在**同一个行业里**挑几只数据更好的场外基金，摆在一起让用户比。
+// 口径：只用公开数据（近一年收益 / 近一年最大回撤 / 夏普 / 规模 / 费率），**不是推荐买入**，也预测不了收益。
+export const OTC_PICK_CONFIG = {
+  maxIndustries: 3,       // 一次最多看三个行业，扫太多上游顶不住
+  candidatesPerIndustry: 8, // 每个行业先取 8 只算指标，挑前 3
+  fundsPerIndustry: 3,
+  minBars: 250,           // 近一年都不到一岁的基金没有「近一年」可比
+  minScaleYi: 1,          // 规模 < 1 亿单独标注（有清盘风险），但不直接丢
+  weights: { ret: 40, drawdown: 30, sharpe: 20, scale: 10 },
+  grade: { a: 75, b: 60 },
+};
+
+/** 综合分：同类相对好坏，不是收益预测。40% 近一年收益 + 30% 回撤 + 20% 夏普 + 10% 规模 */
+export function otcQualityScore({ ret1yPct = null, maxDrawdownPct = null, sharpe1y = null, scaleYi = null } = {}) {
+  const w = OTC_PICK_CONFIG.weights;
+  const retN = ret1yPct == null ? 0.5 : clamp((clamp(ret1yPct, -30, 40) + 30) / 70, 0, 1);
+  const ddN = maxDrawdownPct == null ? 0.5 : 1 - clamp(Math.abs(maxDrawdownPct), 0, 60) / 60;
+  const shN = sharpe1y == null ? 0.5 : clamp((sharpe1y + 1.5) / 3, 0, 1);
+  const scN = scaleYi == null ? 0.5 : clamp(Math.log10(Math.max(scaleYi, 0.5) / 0.5) / 2, 0, 1);
+  // 保留两位小数：同类里差 0.1 分也要能排出先后（先取整会把大家挤成同一个分）
+  const score = Number((retN * w.ret + ddN * w.drawdown + shN * w.sharpe + scN * w.scale).toFixed(2));
+  const grade = score >= OTC_PICK_CONFIG.grade.a ? "A" : score >= OTC_PICK_CONFIG.grade.b ? "B" : "C";
+  return { score: Number(clamp(score, 0, 100).toFixed(2)), grade };
+}
+
+/** 近 245 个净值里的区间最大回撤（%），和东财的 MAXRETRA1 不同源，所以统一自己算，别混着比 */
+function otcMaxDrawdownPct(navs = [], days = 245) {
+  const win = navs.slice(-days);
+  let peak = -Infinity;
+  let dd = 0;
+  for (const d of win) {
+    peak = Math.max(peak, d.nav);
+    if (peak > 0) dd = Math.min(dd, ((d.nav - peak) / peak) * 100);
+  }
+  return Number(dd.toFixed(1));
+}
+
+/** 同行业参考里的一条理由（1-3 条，只讲数据，不讲「会涨」） */
+export function otcPickReasons({ ret1yPct, maxDrawdownPct, sharpe1y, scaleYi, ratePct } = {}) {
+  const out = [];
+  if (ret1yPct != null) out.push(`近一年 ${ret1yPct > 0 ? "+" : ""}${ret1yPct}%`);
+  if (maxDrawdownPct != null) out.push(`近一年最大回撤 ${maxDrawdownPct}%`);
+  // 第三条只挑一条最有信息量的：规模太小要提醒、申购费 0 要说明、夏普好要夸一句，其余给规模
+  if (scaleYi != null && scaleYi < OTC_PICK_CONFIG.minScaleYi) out.push(`规模只有 ${scaleYi} 亿，偏小（有清盘风险）`);
+  else if (ratePct != null && ratePct === 0) out.push("申购费 0（C 类按销售服务费计）");
+  else if (sharpe1y != null && sharpe1y > 0.3) out.push(`夏普 ${sharpe1y}，波动换来的收益还算划算`);
+  else if (scaleYi != null) out.push(`规模 ${scaleYi} 亿`);
+  return out.slice(0, 3);
+}
+
+/** 份额类别：末尾括号里的（含 LOF）A/C/E/I/Y/F/T，或直接挂在末尾的份额字母；ETF/LOF/QDII 这类词尾不算 */
+export function otcShareClass(name) {
+  const n = String(name ?? "").trim();
+  if (!n) return "";
+  const inParen = n.match(/\(([A-Z]{1,3})\)\s*$/);
+  if (inParen) return inParen[1];
+  if (/(ETF|LOF|QDII|FOF)\s*$/.test(n)) return "";
+  const tail = n.match(/([A-Z])\s*$/);
+  return tail ? tail[1] : "";
+}
+
+/** 把一组基金的综合分换成「同类百分位」（100 = 同类最好，0 = 最差），评级也按百分位给 */
+export function applyOtcPercentiles(funds = []) {
+  const n = funds.length;
+  if (!n) return [];
+  const sorted = [...funds].sort((a, b) => (b.rawScore ?? b.score ?? 0) - (a.rawScore ?? a.score ?? 0));
+  const out = [];
+  sorted.forEach((f, i) => {
+    const pct = n === 1 ? 100 : Math.round(((n - 1 - i) / (n - 1)) * 100);
+    out.push({
+      ...f,
+      score: pct,
+      grade: pct >= 66 ? "A" : pct >= 33 ? "B" : "C",
+      rankInIndustry: i + 1,
+      totalInIndustry: n,
+    });
+  });
+  return out;
+}
+
+/**
+ * 同行业候选排序（纯函数）。
+ * rows = [{ code6, name, navs, basic }]，basic 可缺（缺就只用净值口径）。
+ * 返回按综合分降序的基金对象（已算好 verdict / reasons / 指标），最多 limit 条。
+ */
+export function rankOtcPickFunds(rows = [], { limit = OTC_PICK_CONFIG.fundsPerIndustry, exclude = [], scoring = "percentile" } = {}) {
+  const skip = new Set(exclude.map((c) => String(c).replace(/\D/g, "").slice(-6)));
+  const out = [];
+  for (const row of rows) {
+    const code6 = String(row?.code6 ?? "").replace(/\D/g, "").slice(-6);
+    if (!/^\d{6}$/.test(code6) || skip.has(code6)) continue;
+    const navs = Array.isArray(row?.navs) ? row.navs : [];
+    if (navs.length < OTC_PICK_CONFIG.minBars) continue;
+    let m = null;
+    try {
+      m = otcMetrics({ navs });
+    } catch {
+      m = null;
+    }
+    if (!m) continue;
+    const basic = row?.basic ?? null;
+    // 近一年收益直接按净值算（约 244 个交易日），不依赖东财的区间收益字段
+    const first = navs[Math.max(0, navs.length - 1 - 244)];
+    const ret1yCalc = first?.nav ? Number((((m.nav - first.nav) / first.nav) * 100).toFixed(2)) : null;
+    const q = {
+      code6,
+      code: `f${code6}`,
+      name: String(basic?.name ?? row?.name ?? code6),
+      shareClass: otcShareClass(basic?.name ?? row?.name),
+      nav: m.nav,
+      navDate: m.navDate,
+      ret1yPct: ret1yCalc,
+      maxDrawdownPct: otcMaxDrawdownPct(navs),
+      sharpe1y: basic?.sharpe1y ?? null,
+      scaleYi: basic?.scaleYi ?? null,
+      ratePct: basic?.ratePct ?? null,
+    };
+    const { score: rawScore } = otcQualityScore(q);
+    let verdict = "none";
+    try {
+      const it = evalOtcOpportunity({ code: q.code, name: q.name, navs, env: null });
+      if (it) verdict = it.type;
+    } catch {
+      verdict = "none";
+    }
+    const meta = OPP_TYPES_OTC.find((t) => t.key === verdict);
+    out.push({
+      ...q,
+      verdict,
+      verdictLabel: meta?.label ?? "暂无位置",
+      verdictTone: meta?.tone ?? "neutral",
+      rawScore,
+      score: rawScore,
+      grade: "C",
+      reasons: otcPickReasons(q),
+    });
+  }
+  // 默认把「综合分」换成同类里的百分位（100 = 同类最好）：绝对分在熊市里全挤在中位数，看不出谁强
+  const scored = scoring === "percentile" ? applyOtcPercentiles(out) : out;
+  scored.sort((a, b) => b.score - a.score || (b.ret1yPct ?? -999) - (a.ret1yPct ?? -999) || a.code6.localeCompare(b.code6));
+  return scored.slice(0, limit);
+}

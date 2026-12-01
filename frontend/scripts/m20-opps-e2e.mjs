@@ -4,6 +4,7 @@
 import {
   OPP_TYPES, OPP_CONFIG, oppMetrics, evalOpportunity, buildOpportunities, buildEnv,
   OPP_TYPES_OTC, OPP_CONFIG_OTC, otcMetrics, evalOtcOpportunity, buildOtcOpportunities, OTC_RR_NOTE,
+  OTC_PICK_CONFIG, otcShareClass, otcQualityScore, otcPickReasons, applyOtcPercentiles, rankOtcPickFunds,
 } from "../../functions/opps.mjs";
 import { buildReview } from "../../functions/watch.mjs";
 
@@ -346,7 +347,7 @@ const otcPool = await get("opportunities", { scope: "pool", channel: "otc", user
 ok(otcPool.status === 200 && otcPool.body?.ok === true, "场外 HTTP：scope=pool 也 200", String(otcPool.status));
 ok((otcPool.body?.items ?? []).length === 0, "场外 HTTP：场外没有精选池，返回 0 条", String(otcPool.body?.items?.length));
 ok(otcPool.body?.channel === "otc", "场外 HTTP：回包标 channel=otc", String(otcPool.body?.channel));
-ok(typeof otcPool.body?.note === "string" && otcPool.body.note.includes("候选池"), "场外 HTTP：说明为什么没有候选池", String(otcPool.body?.note).slice(0, 40));
+ok(typeof otcPool.body?.note === "string" && /精选池|候选池/.test(otcPool.body.note), "场外 HTTP：说明为什么没有全市场精选池", String(otcPool.body?.note).slice(0, 40));
 ok(otcPool.body?.types?.length === 3, "场外 HTTP：类型元数据是场外三类", String(otcPool.body?.types?.length));
 const badChannel = await get("opportunities", { scope: "mine", channel: "stock", user_id: uid });
 ok(badChannel.status === 400 && badChannel.body?.error === "invalid_channel", "场外 HTTP：非法 channel 直接 400", `${badChannel.status} ${badChannel.body?.error ?? ""}`);
@@ -408,6 +409,107 @@ ok(typeof revLive.stats?.ma20GapPct === "number", "复盘 HTTP：带距 MA20 的
 const watchFund = await get("watch", { code: "f110020", scale: "240" });
 const revFundLive = watchFund.body?.review ?? {};
 ok(revFundLive.ok === true && revFundLive.headline.includes("净值"), "复盘 HTTP：场外基金也给复盘（净值口径）", String(revFundLive.headline).slice(0, 40));
+
+// ============ 9) 场外「同行业参考」：同类里挑几只优质的 ============
+ok(otcShareClass("招商中证白酒指数(LOF)A") === "A", "份额类别：括号里的 A（含 LOF）", otcShareClass("招商中证白酒指数(LOF)A"));
+ok(otcShareClass("华夏沪深300ETF联接A") === "A", "份额类别：直接挂在末尾的 A", otcShareClass("华夏沪深300ETF联接A"));
+ok(otcShareClass("半导体ETF") === "" && otcShareClass("创业板LOF") === "" && otcShareClass("") === "",
+  "份额类别：ETF/LOF 这类词尾不算份额，空名给空串");
+
+const qGood = otcQualityScore({ ret1yPct: 20, maxDrawdownPct: -10, sharpe1y: 1.2, scaleYi: 80 });
+const qBad = otcQualityScore({ ret1yPct: -20, maxDrawdownPct: -50, sharpe1y: -1.2, scaleYi: 0.4 });
+ok(qGood.score > qBad.score, "同类分：收益高/回撤小/夏普高/规模大的分数更高", `${qGood.score} vs ${qBad.score}`);
+ok(qGood.score <= 100 && qBad.score >= 0, "同类分：永远落在 0-100", `${qGood.score}/${qBad.score}`);
+ok(otcQualityScore({ ret1yPct: 20 }).score > otcQualityScore({ ret1yPct: 10 }).score, "同类分：只给收益时也单调");
+ok(otcQualityScore({ ret1yPct: 5, maxDrawdownPct: -20 }).score < otcQualityScore({ ret1yPct: 5, maxDrawdownPct: -8 }).score,
+  "同类分：其他条件相同时回撤小的分更高");
+ok(otcQualityScore({}).score === otcQualityScore({ ret1yPct: null, maxDrawdownPct: null }).score, "同类分：全空也给出确定分数（不 NaN）");
+ok(Number.isFinite(otcQualityScore({ ret1yPct: 999, maxDrawdownPct: -999, sharpe1y: 99, scaleYi: 99999 }).score),
+  "同类分：极端输入也不会算出 NaN / Infinity");
+
+const reasonsSmall = otcPickReasons({ ret1yPct: -3.2, maxDrawdownPct: -20, scaleYi: 0.4, sharpe1y: -0.2 });
+ok(reasonsSmall.length <= 3, "理由：最多 3 条", String(reasonsSmall.length));
+ok(reasonsSmall.some((r) => r.includes("偏小")), "理由：规模 < 1 亿要说「偏小」", JSON.stringify(reasonsSmall));
+const reasonsC = otcPickReasons({ ret1yPct: 3, maxDrawdownPct: -12, scaleYi: 12, ratePct: 0 });
+ok(reasonsC.some((r) => r.includes("申购费 0")), "理由：C 类申购费 0 要说清", JSON.stringify(reasonsC));
+
+const pcts = applyOtcPercentiles([
+  { code6: "000001", rawScore: 50.03, score: 50, grade: "C" },
+  { code6: "000002", rawScore: 49.67, score: 50, grade: "C" },
+  { code6: "000003", rawScore: 47.74, score: 48, grade: "C" },
+]);
+ok(pcts[0].score === 100 && pcts[0].grade === "A", "同类百分位：第一名 100 分 A", `${pcts[0].score}${pcts[0].grade}`);
+ok(pcts[2].score === 0 && pcts[2].grade === "C", "同类百分位：最后一名 0 分 C", `${pcts[2].score}${pcts[2].grade}`);
+ok(pcts.map((x) => x.rankInIndustry).join(",") === "1,2,3", "同类百分位：名次 1/2/3", pcts.map((x) => x.rankInIndustry).join(","));
+ok(pcts.every((x) => x.totalInIndustry === 3), "同类百分位：都带同类总数");
+ok(applyOtcPercentiles([{ code6: "000004", rawScore: 49, score: 49 }])[0].score === 100, "同类百分位：只有一只时给 100（不和别人比）");
+ok(applyOtcPercentiles([]).length === 0, "同类百分位：空列表不炸");
+
+const pickNavs = navSeries((i) => Math.pow(1.0012, i) * wobble(i));
+const shortNavs = navSeries((i) => 1 + i * 0.001, 100);
+const pickRows = [
+  { code6: "161725", name: "招商中证白酒指数(LOF)A", navs: pickNavs, basic: { name: "招商中证白酒指数(LOF)A", scaleYi: 209.47, sharpe1y: 0.62, maxDrawdown1yPct: -36.2, ratePct: 0.1 } },
+  { code6: "012414", name: "招商中证白酒指数(LOF)C", navs: pickNavs, basic: null },
+  { code6: "032137", name: "新发的白酒T", navs: shortNavs, basic: null },
+];
+const pickRanked = rankOtcPickFunds(pickRows, { limit: 3 });
+ok(pickRanked.length === 2, "同行业排序：净值不足 250 根的基金直接不参与（新基金没有近一年）", String(pickRanked.length));
+ok(pickRanked[0].code === "f161725", "同行业排序：分数高的在前，code 带 f 前缀（能直接跳看盘）", pickRanked[0].code);
+ok(pickRanked.every((x) => /^(dca|dip|trendhold|none)$/.test(x.verdict)), "同行业排序：位置判定只在这四种里", pickRanked.map((x) => x.verdict).join(","));
+ok(pickRanked.every((x) => x.verdictLabel && ["up", "down", "neutral"].includes(x.verdictTone)),
+  "同行业排序：位置徽标的中文名与颜色一定给全（前端不做映射）");
+ok(pickRanked.every((x) => x.score >= 0 && x.score <= 100 && ["A", "B", "C"].includes(x.grade)), "同行业排序：分数与评级合法");
+ok(pickRanked.every((x) => Number.isFinite(x.ret1yPct) && String(x.maxDrawdownPct).split(".")[1]?.length !== 3 || x.maxDrawdownPct == null),
+  "同行业排序：近一年收益是数字，回撤保留一位小数");
+ok(rankOtcPickFunds(pickRows, { exclude: ["f161725", "161725"] }).every((x) => x.code6 !== "161725"),
+  "同行业排序：exclude 支持带/不带 f 前缀");
+const noBasicRank = rankOtcPickFunds([{ code6: "110020", name: "易方达沪深300ETF联接A", navs: pickNavs, basic: null }]);
+ok(noBasicRank[0].scaleYi === null && noBasicRank[0].sharpe1y === null, "同行业排序：没取到基本信息时规模/夏普给 null（不编）");
+ok(noBasicRank[0].name === "易方达沪深300ETF联接A", "同行业排序：没有 basic.name 时用搜索结果里的名字");
+ok(OTC_PICK_CONFIG.maxIndustries === 3 && OTC_PICK_CONFIG.fundsPerIndustry === 3, "同行业参考：一次最多 3 个行业 × 每个 3 只", JSON.stringify([OTC_PICK_CONFIG.maxIndustries, OTC_PICK_CONFIG.fundsPerIndustry]));
+
+// ============ 10) 场外「同行业参考」HTTP ============
+const pickUser = (await post("create_user", { name: `参考${Date.now()}` })).body.user.id;
+await post("add_position", {
+  user_id: pickUser, asset_type: "fund", code: "110020", name: "我的基金",
+  quantity: "1000", cost_price: "1.5", opened_date: "2026-06-01",
+});
+const pk = await get("opportunities", { scope: "mine", channel: "otc", user_id: pickUser });
+const picks = pk.body?.picks ?? null;
+ok(picks !== null && typeof picks === "object", "参考 HTTP：场外回包带 picks 字段", String(picks === null));
+ok(typeof picks?.note === "string" && picks.note.length > 10, "参考 HTTP：一定有一句口径说明（取不到也要说清）");
+ok(typeof picks?.ok === "boolean", "参考 HTTP：ok 是布尔（取不到 = false，页面不渲染空块）");
+if (picks?.ok) {
+  ok(Array.isArray(picks.groups) && picks.groups.length >= 1, "参考 HTTP：至少给一个行业", String(picks.groups?.length));
+  ok(picks.groups.length <= OTC_PICK_CONFIG.maxIndustries, "参考 HTTP：行业数不超过 3", String(picks.groups.length));
+  const g = picks.groups[0];
+  ok(typeof g.industryLabel === "string" && g.industryLabel.length > 0, "参考 HTTP：行业有中文名", g.industryLabel);
+  ok(Array.isArray(g.funds) && g.funds.length <= OTC_PICK_CONFIG.fundsPerIndustry, "参考 HTTP：每个行业最多 3 只", String(g.funds?.length));
+  ok(typeof g.line === "string" && g.line.length > 10, "参考 HTTP：有一句对比结论", (g.line ?? "").slice(0, 30));
+  ok(Array.isArray(g.mine) && g.mine.length >= 1 && g.mine[0].name, "参考 HTTP：说清你持有的是哪只", JSON.stringify(g.mine?.map((m) => m.name)));
+  ok(g.mine[0].ret1yPct == null || Number.isFinite(g.mine[0].ret1yPct), "参考 HTTP：你那只也有近一年收益（算不出来给 null）");
+  // 自起名「我的基金」也能靠东财正式名认出行业 → 不该走到 3 个宽基兜底
+  ok(picks.groups.length === 1 && g.industryLabel.includes("300"), "参考 HTTP：用户自己起的名字也能认出行业（沪深300）", `${picks.groups.length}/${g.industryLabel}`);
+  const f0 = g.funds?.[0];
+  if (f0) {
+    ok(typeof f0.code === "string" && f0.code.startsWith("f") && /^f\d{6}$/.test(f0.code), "参考 HTTP：参考基金代码带 f 前缀", f0.code);
+    ok(typeof f0.verdictLabel === "string" && ["up", "down", "neutral"].includes(f0.verdictTone), "参考 HTTP：位置徽标字段齐全", `${f0.verdictLabel}/${f0.verdictTone}`);
+    ok(Number.isFinite(f0.score) && ["A", "B", "C"].includes(f0.grade), "参考 HTTP：分数/评级齐全", `${f0.score}${f0.grade}`);
+    ok(Array.isArray(f0.reasons) && f0.reasons.length <= 3, "参考 HTTP：理由最多 3 条", String(f0.reasons?.length));
+    ok(JSON.stringify(picks).includes("NaN") === false, "参考 HTTP：回包不含 NaN");
+    ok((g.funds ?? []).every((x, i, arr) => i === 0 || arr[i - 1].score >= x.score), "参考 HTTP：参考基金按同类分降序");
+  }
+  const u = picks.universe ?? {};
+  ok(Number.isFinite(u.industries) && Number.isFinite(u.searched) && Number.isFinite(u.evaluated),
+    "参考 HTTP：底部计数三个数字都给全（前端会直接拼出来）", JSON.stringify(u));
+  ok(u.evaluated >= u.industries, "参考 HTTP：评估数不少于行业数", JSON.stringify(u));
+  const pk2 = await get("opportunities", { scope: "mine", channel: "otc", user_id: pickUser });
+  ok(pk2.body?.picks?.cached === true, "参考 HTTP：一分钟内第二次请求走缓存");
+  const ex = await get("opportunities", { scope: "pool", channel: "exchange", user_id: pickUser });
+  ok(ex.body?.picks == null, "参考 HTTP：场内回包不带 picks（同行业参考只在场外）");
+  const poolOtc = await get("opportunities", { scope: "pool", channel: "otc", user_id: pickUser });
+  ok(poolOtc.body?.picks == null, "参考 HTTP：场外 scope=pool 不返参考清单（没有全市场精选池）", String(poolOtc.body?.picks));
+}
 
 // ============ 5) 旧模块接口已下线 ============
 const gone = await Promise.all([

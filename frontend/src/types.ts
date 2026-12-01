@@ -1045,4 +1045,68 @@ export type OpportunityPayload = {
   pool: { candidates: number; evaluated: number; failed: number };
   /** 免责/口径说明 */
   note: string;
+  /** 场外才有：同行业参考（从同行业里挑几只更优质的场外基金给用户比一比）；场内没有这个字段 */
+  picks?: OpportunityPicks | null;
+};
+
+// ---- 场外「同行业参考」（M22）：从用户手里那些基金所属的行业里，挑几只同行业更优质的作对比 ----
+/** 当前净值位置：打折定投 / 超跌补仓 / 趋势持有 / 暂无位置（和 items 的类型是同一套口径） */
+export type OtcPickVerdict = "dca" | "dip" | "trendhold" | "none";
+
+export type OtcPickFund = {
+  /** "f161725"（带 f，可直接喂 onGotoWatch） */
+  code: string;
+  /** "161725" */
+  code6: string;
+  /** 基金全名，如「招商中证白酒指数(LOF)A」 */
+  name: string;
+  /** 份额类别 "A" | "C" | "E" | "I" | "Y" | "F" | "T"，名字末尾括号里取不到时给 "" */
+  shareClass: string;
+  /** 单位净值 */
+  nav: number;
+  /** "2026-11-30" */
+  navDate: string;
+  /** 近一年收益 %（净值口径） */
+  ret1yPct: number | null;
+  /** 近一年最大回撤 %（负数，如 -22.1） */
+  maxDrawdownPct: number | null;
+  /** 东财口径近一年夏普 */
+  sharpe1y: number | null;
+  /** 规模（亿元），null = 取不到 */
+  scaleYi: number | null;
+  /** 申购费率 %，null = 取不到 / 为 0 */
+  ratePct: number | null;
+  /** 当前净值位置 */
+  verdict: OtcPickVerdict;
+  /** 「打折定投」「超跌补仓」「趋势持有」「暂无位置」 */
+  verdictLabel: string;
+  verdictTone: OpportunityTone;
+  /** 0-100，同类里综合分（收益 + 回撤 + 规模） */
+  score: number;
+  grade: OpportunityGrade;
+  /** 1-2 条中文短句 */
+  reasons: string[];
+};
+
+export type OtcPickGroup = {
+  industry: string;
+  industryLabel: string;
+  /** 为什么给你看这个行业，如「你持有招商中证白酒指数(LOF)C」 */
+  why: string;
+  /** 你持有的同行业基金（可能为空数组） */
+  mine: { code: string; name: string; ret1yPct: number | null; maxDrawdownPct: number | null; scaleYi: number | null }[];
+  /** 1-3 只参考基金（后端已按综合分降序，不含自己持有的） */
+  funds: OtcPickFund[];
+  /** 一句对比结论 */
+  line: string;
+};
+
+export type OpportunityPicks = {
+  /** false = 同类清单没取到（groups 为空、note 说明原因），页面整块不渲染 */
+  ok: boolean;
+  groups: OtcPickGroup[];
+  universe: { industries: number; searched: number; evaluated: number };
+  /** 底部口径说明，后端拼好 */
+  note: string;
+  cached?: boolean;
 };
