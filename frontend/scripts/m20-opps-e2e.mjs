@@ -246,7 +246,7 @@ ok(pb.counts?.byType && Object.values(pb.counts.byType).reduce((a, b) => a + b, 
 ok(["ok", "caution", "pause"].includes(pb.env?.regime?.gate), "HTTP：环境带闸门三态", String(pb.env?.regime?.gate));
 ok(typeof pb.env?.note === "string" && pb.env.note.length > 8, "HTTP：环境带一句人话");
 ok(typeof pb.as_of === "string" && /\d{4}-\d{2}-\d{2}/.test(pb.as_of), "HTTP：带数据时间 as_of", String(pb.as_of));
-ok(typeof pb.note === "string" && pb.note.includes("不是买入信号"), "HTTP：口径说明写明「不是买入信号」", String(pb.note).slice(0, 60));
+ok(typeof pb.note === "string" && pb.note.includes("阈值"), "HTTP：底部说明写清扫描口径", String(pb.note).slice(0, 60));
 
 // 60 秒缓存：立刻再请求应命中缓存（盘中 TTL 60s / 收盘 5min，都在这之内）
 const again = await get("opportunities", { scope: "pool", user_id: uid });

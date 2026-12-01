@@ -1339,7 +1339,8 @@ async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {
       evaluated: rows.filter((r) => r.bars.length >= OPP_CONFIG.minBars).length,
       failed: final.failed,
     },
-    note: "机会 = 值得打开看一眼的候选，不是买入信号：每条都给了失效价，跌破就认错；不含点位预测，不构成投资建议。",
+    // 页面底部已有固定的「不是买入信号」免责，这里只补扫描口径，别重复同一句话
+    note: "扫描口径：日线结构 + 当日行情 + 主力资金，同一套阈值对池子里所有标的生效（不按单只调参）；一次最多列 12 条。",
   };
   // 成功率太低不写缓存，避免把一次网络抖动固化 5 分钟
   if (scope === "pool" && payload.pool.evaluated >= Math.max(3, Math.ceil(cand.length * 0.4))) {
