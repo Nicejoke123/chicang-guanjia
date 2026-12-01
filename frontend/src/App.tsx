@@ -7,10 +7,9 @@ import Entry from "./views/Entry";
 import Dashboard from "./views/Dashboard";
 import Market from "./views/Market";
 import Watch from "./views/Watch";
-import Signals from "./views/Signals";
+import Opportunities from "./views/Opportunities";
 import Today from "./views/Today";
 import Positions from "./views/Positions";
-import History from "./views/History";
 import Settings from "./views/Settings";
 
 const USER_KEY = "cc_user";
@@ -18,10 +17,9 @@ const TABS = [
   { id: "dash", label: "总览" },
   { id: "market", label: "市场" },
   { id: "watch", label: "看盘" },
-  { id: "signals", label: "信号" },
+  { id: "opps", label: "找机会" },
   { id: "today", label: "今日" },
   { id: "positions", label: "持仓" },
-  { id: "history", label: "建议记录" },
   { id: "settings", label: "设置" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
@@ -160,9 +158,13 @@ export default function App() {
       return "dash";
     }
   });
+  // 找机会页点「看盘 →」时带来的代码：先存这儿，再切到看盘页；Watch 只在挂载时读 initialCode。
+  // 离开看盘页就清空，否则下次直接点「看盘」会被上一次的跳转代码抢走（看盘页自己也记着 watch:code）。
+  const [watchCode, setWatchCode] = useState<string | null>(null);
   const rememberScroll = useScrollMemory(tab);
   const setTab = useCallback((id: TabId) => {
     rememberScroll(); // 先把当前滚动位置存进「旧 Tab」名下，再切内容
+    if (id !== "watch") setWatchCode(null);
     setTabState(id);
     try {
       localStorage.setItem(TAB_KEY, id);
@@ -177,6 +179,7 @@ export default function App() {
     const onHash = () => {
       const fromHash = readHashTab();
       if (!fromHash || fromHash === tab) return;
+      setWatchCode(null); // 手改地址/前进后退这次没有「带代码跳看盘」的意图，别拿旧代码顶替
       setTabState(fromHash);
       try {
         localStorage.setItem(TAB_KEY, fromHash);
@@ -387,18 +390,17 @@ export default function App() {
         ) : tab === "market" ? (
           <Market />
         ) : tab === "watch" ? (
-          <Watch userId={user.id} notify={notify} positions={annotatedPositions} onChanged={onChanged} />
-        ) : tab === "signals" ? (
-          <Signals userId={user.id} notify={notify} onChanged={onChanged}
-            onGotoPositions={() => { setTab("positions"); setAddSignal((n) => n + 1); }} />
+          <Watch userId={user.id} notify={notify} positions={annotatedPositions} onChanged={onChanged}
+            initialCode={watchCode ?? undefined} />
+        ) : tab === "opps" ? (
+          <Opportunities userId={user.id}
+            onGotoWatch={(code) => { setWatchCode(code); setTab("watch"); }} />
         ) : tab === "today" ? (
           <Today userId={user.id} />
         ) : tab === "positions" ? (
           <Positions userId={user.id} positions={annotatedPositions}
             feeDefaults={data.fee_defaults} feeCfgByPos={data.fee_cfg_by_pos}
             onChanged={onChanged} notify={notify} addSignal={addSignal} />
-        ) : tab === "history" ? (
-          <History userId={user.id} />
         ) : (
           <Settings userId={user.id} notify={notify} onChanged={onChanged} />
         )}

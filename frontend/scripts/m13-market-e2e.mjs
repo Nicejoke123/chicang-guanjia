@@ -139,9 +139,14 @@ const sig2 = (dash2.body.advices ?? []).map((a) => `${a.rule_id}|${a.action}|${a
 ok(refresh2.body.ok === true && sig1 === sig2, "同日重算幂等（建议集合不变）", `${sig1} → ${sig2}`);
 ok((dash2.body.advices ?? []).length === advices.length, "同日重算建议条数不变", `${(dash2.body.advices ?? []).length} vs ${advices.length}`);
 
-// signals 也带趋势市
-const sig = await get("signals", { user_id: uid });
-ok(sig.body.ok === true && sig.body.regime?.state === m.regime.state, "signals 附带趋势市字段", JSON.stringify(sig.body.regime?.state));
+// 找机会（M20 取代 signals）也带同一份趋势市，且闸门口径由它派生
+const opp = await get("opportunities", { scope: "pool", user_id: uid });
+ok(opp.body.ok === true, "opportunities 正常返回", JSON.stringify(opp.body).slice(0, 120));
+ok(opp.body.env?.regime?.label === m.regime.label, "找机会附带同一份趋势市标签",
+  `${opp.body.env?.regime?.label} vs ${m.regime.label}`);
+ok(Math.abs((opp.body.env?.regime?.score ?? -1) - m.regime.score) < 0.01, "趋势分与 market 一致",
+  `${opp.body.env?.regime?.score} vs ${m.regime.score}`);
+ok(["ok", "caution", "pause"].includes(opp.body.env?.regime?.gate), "闸门是三态之一", String(opp.body.env?.regime?.gate));
 
 // ---------- 3) 建议页/前端契约 ----------
 ok(dash.body.advice_date === today || typeof dash.body.advice_date === "string", "advice_date 形状", String(dash.body.advice_date));

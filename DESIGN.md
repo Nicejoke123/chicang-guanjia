@@ -39,6 +39,7 @@
 | M13（2026-11-04） | 趋势市判定 + 建议闸门：空头/偏弱市场里补仓类建议降级限流；新「市场」页趋势市卡片 + 18 个板块趋势与拐点（§6.16） | 无 DDL；run_state 增 `mkt:v1`（快照 10 分钟）、`mkt:k:{code}`（21 码 K 线 40 分钟） |
 | M14（2026-11-25） | 行业宽度：申万一级 31 行业 × 全部成分股的当日涨跌结构（上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额）+ 全市场宽度分五档；18 个 ETF 板块挂行业宽度小标（§6.17） | 无 DDL；run_state 增 `mkt:bw:v1`（宽度快照 15 分钟 + 12 日历史） |
 | M19（2026-11-30） | 日 K 预测三档由 1/3/5 个交易日改为未来 1/2/3 天（`HORIZONS_DAILY` 改 d1/d2/d3 + aggregate 1/2/3，只动常量与文案）§6.23 | 无 DDL |
+| M20（2026-12-01） | 删「信号」与「建议记录」两个 Tab；新增「找机会」：22 只精选池（4 宽基 ETF + 18 行业 ETF 代理）按五类模板（突破回踩/趋势延续/超跌反弹/资金异动/做 T 窗口）打分，产出带观察价·支撑·压力·失效价的候选清单（§6.24） | 无 DDL；进程内 60 秒缓存；复用 `sig:kline:*` 日线缓存（改名 `opp:k:*` 口径不变） |
 | M18（2026-11-30） | 删做 T 助手；修放大后波段线错位（绝对/相对下标）；波段拐点判定改成「先更新极值再判反转」；新增波段解读 `buildSwingRead` + 「波段」tab（§6.22） | 无 DDL；`swingRead` 随 `action=watch` 回传 |
 | M17b（2026-11-30） | 做 T 闸门（行情烂 / 量少 / 抛压重 → 暂停低吸）+ K 线下四块内容收成 tab（§6.21） | 无 DDL；上证报价并入同一批腾讯请求 |
 | M17（2026-11-30） | 实时播报：看盘点开任一标的，实时播报「量能是否萎缩 / 资金是否在撤 / 贴着哪个关键位」并给一句建议（阈值见 §6.20） | 无 DDL；复用当前 K 线与一次新浪资金流向（15 秒缓存内不重复请求） |
@@ -301,13 +302,11 @@ snapshots（按 code 全局共享，跨用户）
 | `trades` | `user_id` | 流水（倒序）+持仓名 | |
 | `dcas` | `user_id` | 定投计划+freq_label+持仓名/码 | |
 | `settings` | `user_id` | `settings.data` | |
-| `advice_history` | `user_id` | 建议历史 ≤200 条（倒序） | |
 | `etfflow`（M11） | `days`≤20（默认 6） | 宽基族净申赎/规模/流入率/族内 ETF 明细 + 近 N 日逐日序列 + 连续天数 | **公开市场指标，免 user_id**；上交所份额 × 东财净值，三级缓存（§6.14） |
 | `market`（M13/M14） | – | `regime`（趋势市四档/分数/闸门）+ `indices[]` + `sectors[]`（18 板块趋势/拐点 + **`bw` 行业宽度小标**）+ `benchmark` + `universe` + **`breadth`**（申万一级 31 行业宽度：`market` 汇总 / `industries[]` / `sector_bw` / `hist`） | **公开市场指标，免 user_id**；趋势快照 10 分钟 + 宽度快照 15 分钟，两者并行取（§6.16 / §6.17） |
 | `watch`（M15） | `code`（须带 sh/sz/bj 前缀，默认 `sh000001`）、`scale`∈{1,5,15,30,60,240}（默认 5） | `name` + `quote`（实时快照）+ `candles[]`（240 根 OHLCV）+ `ma`（5/10/20 三条，与 candles 等长）+ `swing`（当前周期波段拐点 `points[]` + 阈值 + 免责声明）+ `forecast`（1/5/10 分钟三档：`dir/dirLabel/score/probUp/votes[]` + `levels` 支撑压力 + `indicators` 指标快照 + `overall` + `disclaimer`）+ `market`（盘中/已收盘 + `as_of`）+ `sources`（数据源标记） | **公开行情，免 user_id**；一条请求并行取「目标周期分钟线 + 1 分钟 + 5 分钟 + 日线 + 实时快照」；盘中缓存 15 秒、收盘后 5 分钟（§6.18） |
 | `watchsearch`（M15） | `q`（可空，支持中文） | `results[]`（`code/name/kind/note`），预置指数 + 18 板块 ETF 代理 + smartbox 个股/ETF/指数，按 code 去重 | **免 user_id**；上游失败时退化成只返回本地预置清单（§6.18） |
-| `signals`（M12） | `user_id` | `market`（时段）+ `items[]`（现价/涨跌/量比/三策略状态/理由/指标/stance）+ `banner`（未读触发） | 持仓 stock/etf ∪ 自选 ≤30 只；触发按 `code+策略+方向+交易日` 去重落 `sig:v1:{userId}`（§6.15） |
-| `backtest`（M12） | `code`（须带 sh/sz/bj 前缀） | 近 300 根日线上三策略回测：笔数/胜率/均收益/均持有/最大回撤 + 同期买入持有基准 | **免 user_id**；结果缓存半天（`sig:bt:{code}`） |
+| `opportunities`（M20） | `scope`=`pool`\|`mine`（默认 pool）+ `user_id` | `env`（大盘闸门/宽度/最挤行业/一句人话）+ `types[]`（五类口径）+ `items[]`（观察价/支撑/压力/失效价/盈亏比/理由/失效条件/历史胜率/指标）+ `counts` + `pool`（候选/评估/取数失败）+ `note` | 「精选池」= 4 宽基 ETF + 18 行业 ETF 代理（去重 22 只）；「我的自选」= 持仓 stock/etf ∪ 自选（≤30）；进程内 60 秒缓存（只缓存精选池）、日线复用 20 分钟缓存（§6.24） |
 
 ### 5.3 POST 接口
 
@@ -324,7 +323,6 @@ snapshots（按 code 全局共享，跨用户）
 | `delete_dca` | `id` | 计划删除后**已生成流水保留**（改历史请删流水） |
 | `delete_trade` | `id` | 删流水 → **重放剩余流水重算** quantity/cost 并返回 |
 | `set_settings` | `data` | 白名单 sanitize 后整存（§5.4，M12 起含 `watchlist` ≤20 只场内代码） |
-| `ack_signal`（M12） | `id`（省略=全部） | 触发记录标记已读，提示条不再展示；返回 `acked` 条数 |
 
 ### 5.4 输入净化（sanitize）
 
@@ -796,6 +794,8 @@ snapshots（按 code 全局共享，跨用户）
 
 ### 6.15 交易系统·买卖点与回测（M12，2026-10-28 用户提出「把股票那块做成自己的交易系统，实时监测买卖点」）
 
+> **⚠️ 本节页面已在 M20（2026-12-01）下线**：「信号」Tab 和它背后的 `action=signals / backtest / ack_signal`、`sig:v1:*` 触发记录全部移除。保留本节是因为 `functions/signals.mjs` 的三策略回测**没有删**——找机会页每条候选的「历史胜率」就是用它算的（§6.24）。下面描述的是当时的页面设计，供追溯。
+
 **定位**：在既有「持仓 + 规则引擎」之上加一层**多策略买卖点监测**——只做信号、不做自动下单（无券商接口，
 资金自动化风险也高于收益）；监测范围 = 持仓中的股票与场内 ETF ∪ 设置里的自选股（≤30 只）。
 
@@ -1218,6 +1218,70 @@ T 点价位本身是客观的（支撑压力 + ATR 换算），这一版不动�
 - 样本门槛仍是「聚合后 ≥ 25 根」。60 根日线时：1 天档 60 根、2 天档 30 根都够，3 天档只剩 20 根 → **只有末档自己降级**为「样本不足」，结构仍是三档。
 - 概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。
 
+### 6.24 找机会：把「现在价格到位、结构说得清」的标的列成候选清单（M20，2026-12-01 用户提出「删掉信号和建议记录模块，加个找机会的模块，功能你自己设计一下」）
+
+**为什么删旧的两个**：「信号」页给的是三个策略的**买卖点约定**（跌破 MA20 就卖、RSI≤32 就买），跑了一个多月，
+用户的实际动作还是「先看看哪些标的有戏」——信号页却要求先有自选/持仓，且一次只回答一只票的买卖点，
+缺少「今天整体该看哪几只」这一层；「建议记录」页则是规则引擎的流水，用户从不回看。所以两个都删，换成**候选清单**。
+
+**定位（页面文案与后端口径必须一致）**：
+
+- 机会 = **值得打开看一眼的候选**，不是买入信号、不是点位预测、不自动下单；底部固定写「不构成投资建议」。
+- 每条机会必须同时给出**观察价 / 支撑 / 压力 / 失效价**：没有失效条件的机会等于没有纪律，所以 `invalidate` 是必填字段（后端拼好中文句子，前端只展示）。
+- **盈亏比 < 1 的机会直接不算**（赚 1 块要冒 1 块以上风险的不看），这是硬门槛而不是扣分项。
+
+**候选池（`scope`）**：
+
+| 范围 | 组成 | 说明 |
+| --- | --- | --- |
+| `pool` 精选池（默认） | 4 只宽基 ETF（沪深300 `sh510300`、中证500 `sh510500`、创业板 `sz159915`、科创50 `sh588000`）+ 18 个行业 ETF 代理（复用 `SECTOR_UNIVERSE`，红利 ETF 只算一次）→ 共 22 只 | 都能直接交易、都有 260+ 根日线；不扫个股：全市场 5000 只 × 日线在当前 2C 机器上取不全，硬扫只会超时 |
+| `mine` 我的自选 | 持仓里的 stock/etf ∪ `settings.watchlist`（去重，≤30 只） | 想让某个个股进扫描，去看盘点 ☆ 加自选即可 |
+
+**五类机会（互斥，一只标的只出一个类型，取分最高的那类）**：
+
+| 类型 | 什么时候算 | 关键门槛（`OPP_CONFIG`） | 观察价 / 失效价 |
+| --- | --- | --- | --- |
+| 突破回踩 `breakout` | 最近 6 根里突破过 20 日高点，回踩到突破位附近且**缩量** | 距 20 日高点 ∈ [−2%, +0.8%]；量比 ≤ 1.0；距 MA20 ≥ −4% | 观察价 = min(现价, 突破位)；失效 = 突破位 ×0.985；目标 = 突破位 + 区间高度 ×0.5（等距测量，不预测点位） |
+| 趋势延续 `trend` | 波段结构**上升**（高点抬高、低点抬高），价格回到支撑附近 | 波段 `trend=up`；距 MA20 ∈ [−4%, +6%]；RSI ≤ 72 | 观察价 = 波段支撑（或 MA20）；失效 = 支撑 ×0.985；压力 = 波段压力（或 20 日高点） |
+| 超跌反弹 `rebound` | 5 日跌 ≥4%、RSI 进超卖区、**缩量**贴着 20 日低点 | 5 日跌幅 ≤ −4%；RSI ≤ 36；距 20 日低点 ≤ 3%；量比 ≤ 1.05 | 观察价 = 20 日低点；失效 = 低点 ×0.985；压力 = MA20 |
+| 资金异动 `flow` | 主力资金净流入占当日成交额 ≥3%，但**价格还没反应** | 净流入占比 ≥ 3%；当日涨幅 < 3.5%；距 MA20 ≥ −4% | 观察价 = 现价；失效 = 现价 ×0.97（就近 3%，不拿远处的 MA20 当止损）；压力 = 20 日高点 |
+| 做 T 窗口 `twindow` | 波段结构是**震荡**，区间宽度够覆盖双边成本 | 区间宽度 ∈ [1.2%, 7%]；T 价差 ≥ 3 倍双边成本（`T_CONFIG.costPct`：ETF 0.06%/边） | 观察价 = 区间下沿；失效 = 下沿 ×0.98；压力 = 区间上沿 |
+
+**打分（0–100）**：每类一个 56–64 的基准分 + 该类特征的加权小项（如突破回踩看缩量程度、超跌反弹看 RSI 有多低），
+再扣**环境分**（大盘闸门 `pause` −10、`caution` −4）、按盈亏比微调（<1.2 −10、<1.6 −4、≥2.5 +3）；
+最后 `minScore=55` 才进清单，按分数降序、同分比盈亏比，最多 12 条。
+评级 A（≥76）/ B（≥62）/ C（其余）——**评级只表示「结构清不清楚」，不是赚钱概率**。
+
+**环境（`env`）**：复用 M13 的趋势市快照（`mkt:v1`）与 M14 的宽度快照（`mkt:bw:v1`），只读缓存、不触发 21 次上游拉取。
+
+- 闸门三态沿用 M13 口径：`gated`（<40 分）→ `pause`「暂停开新仓」；40–52 或**取不到分数**→ `caution`「谨慎」（没数据时宁可少动手）；否则 `ok`「可做」。
+- 宽度 = 全市场**上涨 / 下跌家数**（取不到给 null，页面显示 `--`）。
+- 「最挤」= 宽度快照里拥挤度最高的 3 个行业（`crowding.score` + 档位）。只当情绪参考：「人多的地方别追」。
+- `note` 由后端拼一句人话（如「大盘趋势偏弱、闸门不让开新仓——这里的机会先看着，别急着动」），前端只展示不再判断。
+
+**性能与缓存**：
+
+- 一次 `fetchRealtimeByCodes` 取全部候选的当日行情（22 码一次请求）；日线走既有的 20 分钟 `run_state` 缓存（`sig:kline:*`，300 根，`mapLimit(4)` 并发）。
+- 主力资金（新浪 `vip.stock.finance.sina.com.cn` 资金流向）**只给第一遍评分排前 10 只**拉：22 只全拉要 22 次上游请求，收益很小。第二遍带上资金再打一次分（纯函数，重复打分不花钱）。
+- 进程内 `Map` 缓存：盘中 60 秒、收盘 5 分钟；**只缓存精选池**——自选会被用户随时改，缓存 60 秒会让人以为刚加的标的没生效。取数成功率不到 40% 时不写缓存，避免把一次网络抖动固化 5 分钟。
+- 页面**不轮询**：进入 / 切范围 / 手动点「重新扫描」才请求（扫描是重活，且后端已有缓存）。
+
+**降级**：
+
+- 大盘/宽度取不到 → `env.regime.ok=false` 但闸门按 `caution` 兜底，页面照常出清单并写明「大盘趋势分取不到，闸门按谨慎处理」。
+- 某只标的日线不足 80 根 → 计入 `pool.failed`，不影响其它标的。
+- 全网取数失败 → `503 {ok:false, error:"opportunities_unavailable"}`，前端保留上一份清单 + toast，不清空。
+- 自选为空 → `200` + `items: []` + 一句「去『看盘』搜一个标的，点 ☆ 加进自选」，不留白屏。
+
+**已知局限（页脚与本节都写明）**：五类门槛是**全池共用的一套阈值**（没有按标的单独拟合，否则就是曲线拟合）；
+`winRate` 是同类策略在该标的历史胜率（回测样本 <3 次时不给，页面写「胜率样本不足」），不是这次的概率；
+池子里只有 ETF，个股要看只能加自选；不含交易成本以外的滑点。
+
+**验证**：`frontend/scripts/m20-opps-e2e.mjs` **87 条断言** —— 指标口径（量比剔除当日、低价 ETF 保留三位小数、横盘/单边下跌）、
+五类各自「该触发 / 反例不触发」（放量回踩、放量下跌、净流入占比太小、当日已大涨、区间太窄）、评分与分级、盈亏比硬门槛、
+环境闸门三态与拥挤度排序、批量排序与 12 条上限、内部字段不外泄、HTTP 回包形状与两种 scope、缓存命中、
+旧接口（`signals`/`backtest`/`advice_history`/`ack_signal`）已不再返回数据。
+
 ## 7. 存储层（mysql-supabase.mjs）
 
 - 仅实现 handler 用到的链式子集：`from().select/insert/update/delete + eq/in/order/limit/single/maybeSingle`，thenable 返回 `{data, error}`（supabase-js 语义）。
@@ -1246,10 +1310,9 @@ React SPA + Tailwind（暗色主题）+ recharts 图表；**移动优先、≥10
 | 总览 | `dash` | 总资产/今日盈亏/累计浮动盈亏 + 资产配置饼图 + **趋势市说明条**（M13：空头时琥珀警示「补仓类建议已限流」，§6.16）+ 建议卡片（被闸门降级的显示「已限流」徽标）+ 持仓卡片（点击进持仓抽屉：K 线、盘中估算、定投、交易记录） |
 | 市场（M11/M13/M14） | `market` | **页内 4 个子 Tab**：趋势市 / 行业宽度 / 板块趋势 / 资金流（Tab 上带角标：趋势分、上涨占比、拐点数、当日净申赎；资金流首次切到才拉取）；原为同页纵向堆叠。**Tab 状态以 URL hash 为准（`#/market`、`#/market/breadth`）：刷新时浏览器把地址原样带回，不依赖 localStorage 是否被清、也不依赖 webview 的存储策略；localStorage 只当「URL 没带 tab 时」的兜底**，滚动位置在切 Tab 前与页面隐藏时快照进 sessionStorage（见附录 C 2026-11-25/26）；页脚还印了 `构建 <YYYY-MM-DD HH:mm>`，用来一眼确认线上跑的是哪一次构建（见附录 C 2026-11-26）。四个子 Tab 分别对应下面四块：**趋势市卡片**（0–100 分 + 多头/震荡/偏弱/空头四档 + 指数趋势分/板块广度/补仓闸门状态 + 三指数趋势行，§6.16）→ **板块趋势列表**（18 个行业/主题 ETF 代理：向上/修复中/震荡/向下 + ⚡拐点徽标与依据 + 20/60 日涨幅 + 相对沪深300 超额 + RSI + 距高，可筛「全部/向上/修复中/向下/拐点」）→ **行业宽度卡片**（M14/M16：全市场上涨/下跌/平家数 + 宽度分与五档分布 + 全市场情绪度 + 31 个申万一级行业宽度条，每行附**情绪度 / 拥挤度 / 成交额占比**，可按「宽/中性/窄」筛选、按「宽度/情绪/拥挤」排序并展开全部，§6.17/§6.19）→ 宽基 ETF 当日净申赎大数字 + 近5日累计/总规模/流入率 + 连续净流入天数 + 近 N 日柱状图 + 7 个宽基族明细（点开逐只 ETF 的净值/份额变化/规模）+ 口径与覆盖范围脚注（§6.14） |
 | 看盘（M15） | `watch` | **实时看盘**（§6.18）：搜索框（板块/指数/个股/ETF，支持中文）+ 四大指数一键（上证/深成/创业板/科创50，默认上证）+「板块」展开 9 个常用板块（ETF 代理）+ 周期 1/5/15/30/60 分与日 K + 实时快照（开高低/均价/量比/成交额/更新时刻）+ **手绘 SVG 蜡烛图**（成交量副图、MA5/10/20、支撑压力虚线带标签、日内均价、悬停十字光标读数）+ 三张方向卡（未来 1/5/10 分钟：方向、−100~100 评分条、偏多概率、前三条依据、压力支撑量比 RSI）+ 最近价位（含「N 次触及」）+ 指标快照（RSI/MACD 柱/EMA/布林/日线 MA20·MA60）+ **日内 T 点卡**（低吸/高抛价位与区间、距现价、触及次数、依据、今日是否已触及、理论价差与双边成本倍数、T+1 说明）+ 图上叠加 T 点粗虚线与右列价签 + **我的买卖点**（买 ▲/卖 ▼，按 `trades` 对齐）+ 买入均价虚线 + 场外基金 `f` 代码走净值折线 + 免责声明；刷新节奏：盘中 15 秒、收盘 3 分钟、后台不刷 |
-| 信号（M12） | `signals` | **交易系统**：未读触发提示条（可一键已读）+ 监测状态（时段/数量/自动刷新节奏）+ 信号卡列表（卖点>买点>临近>观望，三策略徽标 + 触发理由 + 指标行 + 回测面板 + 按信号记交易）+ 趋势市提示行（M13，§6.16）（§6.15） |
+| 找机会（M20） | `opps` | **候选清单**（§6.24）：扫描时刻 + 重新扫描 + 大盘环境条（趋势市标签/闸门/涨跌家数/最挤行业 + 一句怎么做）+ 范围 chips（精选池 / 我的自选）+ 类型 chips（五类，带条数）+ 机会卡列表（名称/代码/现价与涨跌、类型徽标、评分与 A/B/C 评级、观察价·支撑·压力·失效价·盈亏比五格、2–4 条人话理由、失效条件、历史胜率、指标明细展开、「看盘 →」跳转）+ 空状态（没机会时明确说「等它自己跌下来」，并引导切另一个范围）+ 底部口径（候选/评估/取数失败 + 不是买入信号） |
 | 今日 | `today` | M6 今日收益：总览（金额/百分比）→ 四资产分组小计（实时/确认/估算分列）→ 行卡片（状态徽章 估算/待更新/无数据、当日金额、累计盈亏、持有天数、关联建议抽屉、QDII 提示、银行金渠道） |
 | 持仓 | `positions` | 持仓列表（现价来源 realtime/snapshot、当日涨跌、市值、累计盈亏、持有天数、**持有<7 天基金红色 fee_warning**）、总额/当日盈亏（当日盈亏=Σ(价−昨收)×量，仅交易所+黄金实时贡献）、建议卡片（紧急/建议/知悉 三级）、添加持仓（代码搜索、资产类型、成本/日期）、交易录入（含申购/赎回费展示：「赎回费 ¥x 到账约 ¥y」「申购费约 ¥z」） |
-| 建议记录 | `history` | 建议历史（倒序，≤200）+ 规则名映射 |
 | 设置 | `settings` | 目标配置（四资产占比，合计须=100%）、目标黄金占比、全局规则阈值覆盖（按规则 ID 表单，含 ladder 编辑）、**费率覆盖 FEE**（申购费率 % + 赎回分档）、持仓级覆盖与积存金报价渠道选择、**自选股**（M12，≤20 只，买卖点监测范围）（保存即重算，「设置已保存并重算报价渠道即时生效」） |
 
 ### 8.3 规则名映射（前端展示）
@@ -1417,7 +1480,7 @@ docker run -d --name chicang --restart unless-stopped --network cc-net -p 8082:8
 
 ### 12.2 中期（一致性/可用性）
 6. **关键写路径事务化**：扣费、删流水重算、建议重建包进 `BEGIN/COMMIT`（mysql-supabase 层加 `withTransaction`）；
-7. **买卖点信号推送**（M12 后续）：云托管定时触发器在盘中整点/收盘调 `action=signals`，新增触发走企业微信机器人/Server酱 webhook；需要外部 key 配置；
+7. **找机会推送**（M20 后续）：盘中整点/收盘调 `action=opportunities`，出现新的 A 级候选时走企业微信机器人/Server酱 webhook；需要外部 key 配置；
 7. **原子幂等**：run_state 占位改 `INSERT … ON DUPLICATE KEY UPDATE`，根除双扣窗口（§11-3）；
 8. ~~**交易日历**~~ 已完成（M6.3，静态休市日表 + 指数日线反推核对；每年 11 月补次年）；
 9. **基金净值批量化**：dashboard 的基金实时改批量/缓存（分钟级内存缓存 + run_state 兜底），压低 P95；
@@ -1444,11 +1507,12 @@ POST refresh   ─→ fetchRealtimeByCodes(全码) → 快照写入(run_state幂
 add_trade(基金) ─→ buildBuyLots → sellFeeEstimate (FIFO)
 GET etfflow    ─→ fetchSseEtfShareMap(STAT_DATE, run_state 缓存) + fetchFundNavHistory(逐只缓存)
                  ─→ broadEtfFlow：Δ份额×净值 → 分族汇总/连续天数/逐日序列
-GET signals    ─→ signalTargets(positions ∪ settings.watchlist) → fetchRealtimeByCodes
-                 ─→ cachedKline(300根, run_state 20min) → evaluateCode(signals.mjs 三策略)
-                 ─→ 触发去重落 sig:v1:{userId} → banner
-GET backtest   ─→ fetchKlineHistory(300根) → backtestAll(signals.mjs) → sig:bt:{code} 缓存半天
-POST ack_signal ─→ sig:v1:{userId} 标已读
+GET opportunities ─→ oppCandidates(pool: 4 宽基 + 18 行业 ETF / mine: 持仓 ∪ 自选)
+                 ─→ fetchRealtimeByCodes(一次性) + cachedKline(300根, run_state 20min) 逐码 mapLimit(4)
+                 ─→ marketSnapshot/breadthSnapshot（并行，读缓存）→ buildEnv 出闸门与宽度
+                 ─→ buildOpportunities(五类门槛 → 打分 → 排序取前 12)
+                 ─→ 头部 10 只 fetchMoneyFlow → 第二遍补「资金异动」与 backtestStrategy 历史胜率
+                 ─→ 进程内 Map 缓存 60 秒（只缓存精选池）
 GET market     ─→ marketSnapshot：21 码(3 指数+18 板块ETF) cachedBars(mkt:k:{code}, 40min)
                  ─→ trendOf/sectorTrend + turningPoint(regime.mjs) → marketRegime → mkt:v1 快照(10min)
                  ─→ breadthSnapshot（与上并行）：31 个申万一级行业 fetchSw1Constituents 翻页 → industryBreadth/marketBreadth
@@ -1472,7 +1536,8 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 趋势市判定与建议闸门（M13） | `functions/regime.mjs`（`trendOf/marketRegime/turningPoint/sectorTrend/gateAdvices` + `INDEX_UNIVERSE/SECTOR_UNIVERSE/GATE_CONFIG`，纯函数）；`functions/handler.mjs` `marketSnapshot()/cachedMarketBrief()/cachedBars()`（§6.16） |
 | 行业宽度（M14） | `functions/breadth.mjs`（`INDUSTRY_UNIVERSE/SECTOR_INDUSTRY_MAP/statsOf/scoreOf/zoneOf/industryBreadth/marketBreadth/mergeIndustries/sectorBreadthMap/withHistory`，纯函数）；`functions/handler.mjs` `breadthSnapshot()`；`functions/quotes.mjs` `fetchSw1Constituents()/fetchTradingDate()`（§6.17） |
 | 实时看盘（M15） | `functions/watch.mjs`（`HORIZONS/STRATEGY_WEIGHTS/INDEX_PRESETS/SECTOR_PROXIES/aggregateBars/emaSeries/macdSeries/atrSeries/bollingerSeries/swingPoints/supportResistance/buildForecast/SWING_CONFIG/buildSwingLine`，纯函数）；`functions/handler.mjs` `watchPayload()/watchPresetHits()/searchWatch()`；`functions/quotes.mjs` `fetchMinuteKline()/fetchMinuteKlineSina()/fetchMinuteKlineTencent()/searchSymbols()`（§6.18） |
-| 买卖点引擎与回测（M12） | `functions/signals.mjs`（STRATEGIES/SIGNAL_CONFIG/evaluateCode/backtestAll，纯函数）；`functions/handler.mjs` `computeSignals()/codeBacktest()/marketState()`（§6.15） |
+| 找机会（M20） | `functions/opps.mjs`（`OPP_TYPES/OPP_CONFIG/oppMetrics/gate*/evalOpportunity/buildOpportunities/buildEnv`，纯函数）；`functions/handler.mjs` `opportunitiesPayload()/oppCandidates()/cnStamp()`（§6.24） |
+| 三策略回测（M12 引擎，M20 复用） | `functions/signals.mjs`（STRATEGIES/SIGNAL_CONFIG/evaluateCode/backtestAll/backtestStrategy，纯函数）——页面已下线，只被找机会页的「历史胜率」调用（§6.15/§6.24） |
 | 查询兼容层 | `mysql-supabase.mjs` |
 | 建表/迁移 | `schema.sql` / `migrate-m4.sql` / `migrate-m5.sql` |
 
@@ -1484,6 +1549,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | M5 | 场外基金手续费：trades.fee/net_amount；成本含申购费；FIFO 赎回费 |
 | M4 | 定投 dca_plans；trades.source；盘中估算 |
 | M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
+| 2026-12-01 · M20 找机会替代信号/建议记录 | 按用户「删掉信号和建议记录模块，加个找机会的模块」：**删** `views/Signals.tsx`、`views/History.tsx` 与后端 `action=signals / backtest / ack_signal / advice_history`（含 `computeSignals()`、`sig:v1:*` 触发记录、`sig:bt:*` 回测缓存）；**加**「找机会」页，精选池 22 只（4 宽基 + 18 行业 ETF）按五类模板打分，每条给观察价/支撑/压力/失效价/盈亏比 + 2–4 条理由 + 失效条件 + 历史胜率（复用 `functions/signals.mjs` 的 `backtestStrategy`）。新增 `functions/opps.mjs` 纯函数模块与 `action=opportunities`，进程内 60 秒缓存（只缓存精选池，自选随用户改动不缓存）。`frontend/scripts/m20-opps-e2e.mjs` 87 条断言（含旧接口已下线、盈亏比 <1 硬门槛、四类反例），替换 m12 的 34 条；全套 854 条全过（m13 +4、m14 +3 的断言改为校验找机会的环境） |
 | 2026-10-12 · 前端源码入仓 | `frontend/` 收录 React+Vite 源码（修复 §8.4 缺口）；部署产物仍是仓库根 `dist/`；新增根 `.dockerignore` 排除 frontend |
 | 2026-10-12 · M6.1/M6.2/M6.4 前端接线 | §6.11：金额式申购切换、价格留空走自动净值（含 15:00 顺延勾选）、场内佣金输入框、`navwait` 待补单文案与徽标、删除流水后重取列表；纯前端 + `scripts/m6-trade-e2e.mjs`，无 DDL |
 | 2026-10-13 · 金额显示精确到分 | `fmtMoney`/`fmtY2`（原 `fmtY0` 取整到元）统一两位小数；流水/费用预估文案金额显式两位；净值/价格/份额精度不变（行业口径 4 位/3 位）；纯前端，无 DDL |

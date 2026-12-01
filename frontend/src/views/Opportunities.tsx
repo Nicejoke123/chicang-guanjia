@@ -1,0 +1,439 @@
+// M18 找机会：把「现在价格到位、结构清楚」的候选标的列成一张清单，点一下就能去看盘。
+//
+// 口径（页面文案必须与后端一致，别把候选说成信号）：
+// - score 是「此刻值不值得看」的启发式打分，不是上涨概率；
+// - 每条都有 entry（观察价）/ 支撑 / 压力 / stop（失效价），stop 跌破了就认错；
+// - winRate 是同类策略在该标的历史胜率，样本不足时只写「胜率样本不足」；
+// - 机会卡按 score 降序由后端排好，前端不重排（重排会让「为什么这条在前」变得不可解释）；
+// - 页面只在进入/切范围/手动点「重新扫描」时拉取，不做轮询：扫描是重活，交给人决定什么时候扫。
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { apiGet } from "../api";
+import { Button } from "@/components/ui/button";
+import { fmtNum, fmtPct } from "../shared";
+import type {
+  OpportunityEnv, OpportunityGate, OpportunityItem, OpportunityPayload, OpportunityScope,
+  OpportunityTone, OpportunityType, OpportunityTypeKey,
+} from "../types";
+
+const SCOPE_KEY = "opps:scope";
+const SCOPES: { key: OpportunityScope; label: string }[] = [
+  { key: "pool", label: "精选池" },
+  { key: "mine", label: "我的自选" },
+];
+
+const KIND_LABEL: Record<OpportunityItem["kind"], string> = {
+  etf: "ETF",
+  stock: "股票",
+  index: "指数",
+  fund: "基金",
+};
+
+// 闸门：安全=绿、谨慎=琥珀、暂停=红（与做 T 闸门、播报卡片同一套颜色语义）
+const GATE_STYLE: Record<OpportunityGate, string> = {
+  ok: "bg-emerald-500/15 text-down",
+  caution: "bg-amber-500/15 text-amber-600",
+  pause: "bg-red-500/15 text-red-500",
+};
+
+// 类型 tone：up 用红（顺势/偏多）、down 用绿（超跌/反向）、neutral 用灰
+const TONE_CHIP: Record<OpportunityTone, string> = {
+  up: "bg-red-500/15 text-up",
+  down: "bg-emerald-500/15 text-down",
+  neutral: "bg-secondary text-muted-foreground",
+};
+
+// 评级：A 金、B 中性、C 灰（只有徽标上色，卡片整体不上色，免得一屏全是红绿块）
+const GRADE_STYLE: Record<OpportunityItem["grade"], string> = {
+  A: "border-amber-500/50 bg-amber-500/15 text-amber-600",
+  B: "border-border bg-secondary/60 text-muted-foreground",
+  C: "border-border bg-secondary/30 text-muted-foreground/80",
+};
+
+const chgCls = (n: number | null | undefined) =>
+  n == null ? "text-muted-foreground" : n > 0 ? "text-up" : n < 0 ? "text-down" : "text-muted-foreground";
+
+const typeCls = (key: OpportunityTypeKey) =>
+  key === "breakout" || key === "trend" ? "text-up" : key === "rebound" ? "text-down" : "text-muted-foreground";
+
+/** 环境条：大盘标签 + 闸门 + 宽度 + 最挤的行业，再把「今天该怎么做」写成一句人话 */
+function EnvBar({ env }: { env: OpportunityEnv }) {
+  const r = env.regime;
+  const b = env.breadth;
+  return (
+    <div className="card-lift anim-rise d1 rounded-xl border border-border bg-card p-3 lg:p-4">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-sm font-medium">大盘 · {r.label}</span>
+        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${GATE_STYLE[r.gate]}`}
+          title="闸门决定今天能不能动手：安全=按纪律做，谨慎=轻仓试，暂停=别动手">
+          {r.gateLabel}
+        </span>
+        {r.score != null && (
+          <span className="num rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
+            趋势分 {fmtNum(r.score, 1)}
+          </span>
+        )}
+        {b && (
+          <span className="num rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground"
+            title="全市场上涨 / 下跌家数">
+            {b.label} · 涨 <span className="text-up">{b.up ?? "--"}</span> / 跌 <span className="text-down">{b.down ?? "--"}</span>
+          </span>
+        )}
+      </div>
+      {env.note && <p className="mt-1.5 text-[11px] leading-relaxed">{env.note}</p>}
+      {env.hot.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <span className="text-[10px] text-muted-foreground">最挤</span>
+          {env.hot.map((h) => (
+            <span key={h.name}
+              className="num rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-600"
+              title={`${h.name} 拥挤度 ${h.crowd == null ? "--" : Math.round(h.crowd)} /100${h.chg != null ? ` · 今日 ${fmtPct(h.chg)}` : ""}：人多的地方别追，只当情绪参考`}>
+              {h.name} {h.crowdLabel ?? "拥挤"} {h.crowd == null ? "--" : Math.round(h.crowd)}
+              {h.chg != null && <span className={chgCls(h.chg)}> {fmtPct(h.chg)}</span>}
+            </span>
+          ))}
+        </div>
+      )}
+      {!r.ok && <p className="mt-1 text-[10px] text-muted-foreground">大盘趋势分取不到，闸门按「谨慎」处理</p>}
+    </div>
+  );
+}
+
+/** 展开后的指标明细：只是解释「为什么入选」，不改变买卖判断 */
+function MetricGrid({ id, m }: { id: string; m: OpportunityItem["metrics"] }) {
+  const rows: { label: string; value: string; cls?: string }[] = [
+    { label: "量比", value: fmtNum(m.volRatio, 2) },
+    { label: "RSI", value: fmtNum(m.rsi, 1) },
+    { label: "距 MA20", value: fmtPct(m.ma20GapPct), cls: chgCls(m.ma20GapPct) },
+    { label: "主力净流入占成交额", value: fmtPct(m.flowPct), cls: chgCls(m.flowPct) },
+    { label: "20 日区间宽度", value: m.rangePct == null ? "--" : `${fmtNum(m.rangePct, 2)}%` },
+    { label: "T 成本倍数", value: m.tCostMult == null ? "--" : `${fmtNum(m.tCostMult, 1)} 倍` },
+  ];
+  return (
+    <div id={id} className="anim-fade mt-1.5 grid grid-cols-2 gap-1.5 rounded-lg border border-border bg-secondary/30 p-2 sm:grid-cols-3">
+      {rows.map((x) => (
+        <div key={x.label} className="min-w-0">
+          <p className="truncate text-[10px] text-muted-foreground">{x.label}</p>
+          <p className={`num text-[11px] font-medium ${x.cls ?? ""}`}>{x.value}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function OppCard({ item, meta, open, index, onToggle, onGotoWatch }: {
+  item: OpportunityItem;
+  meta: OpportunityType | undefined;
+  open: boolean;
+  index: number;
+  onToggle: () => void;
+  onGotoWatch: (code: string) => void;
+}) {
+  const panelId = `opp-metrics-${item.code}`;
+  const levels: { label: string; value: string; cls: string }[] = [
+    { label: "观察价", value: fmtNum(item.entry, item.decimals), cls: "text-foreground" },
+    { label: "支撑", value: fmtNum(item.support, item.decimals), cls: "text-down" },
+    { label: "压力", value: fmtNum(item.resistance, item.decimals), cls: "text-up" },
+    { label: "失效", value: fmtNum(item.stop, item.decimals), cls: "text-down" },
+    { label: "盈亏比", value: item.rr == null ? "--" : `1 : ${item.rr.toFixed(1)}`, cls: "text-foreground" },
+  ];
+  const hasWin = item.winRate != null && item.samples != null;
+  return (
+    <article
+      className={`card-lift anim-rise d${(index % 6) + 1} rounded-xl border bg-card p-3 lg:p-4 ${
+        open ? "border-primary/35" : "border-border"
+      }`}>
+      {/* 卡主体：鼠标点哪儿都能展开/收起明细；键盘和读屏走下方那个「指标明细」真按钮 */}
+      <div onClick={onToggle} className="cursor-pointer">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-sm font-medium">{item.name}</span>
+              <span className="num shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">{item.code}</span>
+              <span className="shrink-0 rounded bg-secondary/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                {KIND_LABEL[item.kind] ?? item.kind}
+              </span>
+            </div>
+            <div className="mt-1 flex items-baseline gap-2">
+              <span className="num text-sm font-medium">{fmtNum(item.price, item.decimals)}</span>
+              <span className={`num text-[11px] ${chgCls(item.chg)}`}>{fmtPct(item.chg)}</span>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className={`rounded px-1.5 py-0.5 text-[10px] ${TONE_CHIP[meta?.tone ?? "neutral"]}`}
+              title={meta ? `${meta.desc} —— ${meta.action}` : undefined}>
+              {item.typeLabel}
+            </span>
+            <span className="num text-lg font-semibold leading-none">{Math.round(item.score)}</span>
+            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none ${GRADE_STYLE[item.grade]}`}
+              title={`评级 ${item.grade}：A=结构最清楚，B=可以看，C=只在没别的选择时看`}>
+              {item.grade}
+            </span>
+          </div>
+        </div>
+
+        {/* 关键位小网格：全都是价格，null 一律 -- */}
+        <div className="mt-2 grid grid-cols-3 gap-1.5 sm:grid-cols-5">
+          {levels.map((x) => (
+            <div key={x.label} className="rounded-lg border border-border bg-secondary/30 px-2 py-1">
+              <p className="text-[10px] text-muted-foreground">{x.label}</p>
+              <p className={`num text-[11px] font-medium ${x.cls}`}>{x.value}</p>
+            </div>
+          ))}
+        </div>
+
+        {/* 为什么是现在：2-4 条人话 */}
+        <ul className="mt-1.5 space-y-0.5">
+          {item.reasons.map((r, k) => (
+            <li key={`${k}-${r}`} className="flex gap-1.5 text-[11px] leading-relaxed">
+              <i className="mt-1.5 size-1 shrink-0 rounded-full bg-primary/60" />
+              <span>{r}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={panelId}
+        className="mt-1 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
+        {open ? "收起指标明细 ▴" : "指标明细 ▾"}
+      </button>
+
+      {open && <MetricGrid id={panelId} m={item.metrics} />}
+
+      {/* 失效条件 + 历史胜率 + 去看盘 */}
+      <div className="mt-2 flex flex-wrap items-end justify-between gap-2 border-t border-border pt-2">
+        <p className="min-w-0 flex-1 basis-40 text-[10px] leading-relaxed text-muted-foreground">
+          失效：{item.invalidate || "--"}
+        </p>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="num text-[10px] text-muted-foreground"
+            title="同类策略在该标的历史胜率，只是参考，不是这次的概率">
+            {hasWin ? `胜率 ${Math.round(item.winRate as number)}%（${item.samples} 次）` : "胜率样本不足"}
+          </span>
+          <Button size="xs" variant="outline" onClick={() => onGotoWatch(item.code)}
+            title={`去看 ${item.name}（${item.code}）的盘面`}>
+            看盘 →
+          </Button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+export default function Opportunities({ userId, onGotoWatch }: {
+  userId: string;
+  /** 点「看盘 →」：把代码交给 App，由 App 切到看盘页并带上这个标的 */
+  onGotoWatch: (code: string) => void;
+}) {
+  const [scope, setScope] = useState<OpportunityScope>(() => {
+    try { return localStorage.getItem(SCOPE_KEY) === "mine" ? "mine" : "pool"; } catch { return "pool"; }
+  });
+  const [typeKey, setTypeKey] = useState<"all" | OpportunityTypeKey>("all");
+  const [data, setData] = useState<OpportunityPayload | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState(false);
+  // 展开明细可以同时开多条：记在 map 里，不占接口数据
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const reqId = useRef(0);
+
+  // keepOld：手动重扫时失败就保留上一次的清单（只弹一句提示），首屏/切范围失败才整块报错
+  const load = useCallback(async (keepOld = false) => {
+    const my = ++reqId.current;
+    setBusy(true);
+    try {
+      const d = (await apiGet("opportunities", { scope, user_id: userId })) as unknown as OpportunityPayload;
+      if (my !== reqId.current) return;
+      setData(d);
+      setError(false);
+      // 选中的类型在这批数据里 0 条就回到「全部」，否则会看到「有 12 个候选但列表空白」
+      setTypeKey((prev) => (prev !== "all" && (d.counts?.byType?.[prev] ?? 0) <= 0 ? "all" : prev));
+    } catch (e) {
+      if (my !== reqId.current) return;
+      if (keepOld) {
+        toast.error("这次扫描没成功，先看上次的清单", {
+          description: e instanceof Error ? e.message : undefined,
+          duration: 6000,
+        });
+      } else {
+        setError(true);
+        setData(null);
+      }
+    } finally {
+      if (my === reqId.current) setBusy(false);
+    }
+  }, [scope, userId]);
+
+  // 进入页面、切范围（scope 变了 load 就变了）都重新扫描一次
+  useEffect(() => { void load(false); }, [load]);
+
+  const pickScope = useCallback((next: OpportunityScope) => {
+    setScope(next);
+    setTypeKey("all"); // 换候选集合时回到「全部」，别让旧筛选把新结果藏起来
+    try { localStorage.setItem(SCOPE_KEY, next); } catch { /* 隐私模式忽略 */ }
+  }, []);
+
+  const refresh = useCallback(() => { void load(true); }, [load]);
+
+  const toggle = useCallback((code: string) => {
+    setExpanded((prev) => ({ ...prev, [code]: !prev[code] }));
+  }, []);
+
+  const typeMeta = useMemo(() => {
+    const map: Partial<Record<OpportunityTypeKey, OpportunityType>> = {};
+    for (const t of data?.types ?? []) map[t.key] = t;
+    return map;
+  }, [data]);
+
+  const items = useMemo(() => {
+    const list = data?.items ?? [];
+    return typeKey === "all" ? list : list.filter((x) => x.type === typeKey);
+  }, [data, typeKey]);
+
+  const typeLabel = typeKey === "all" ? "全部" : (typeMeta[typeKey]?.label ?? typeKey);
+  const scopeLabel = SCOPES.find((s) => s.key === scope)?.label ?? "精选池";
+
+  return (
+    <div className="space-y-3">
+      {/* 标题区：找机会 + 扫描时间 + 重新扫描 */}
+      <div className="card-lift anim-rise rounded-xl border border-border bg-card p-3 lg:p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">找机会</h2>
+          <div className="flex items-center gap-2">
+            <span className="num text-[10px] text-muted-foreground">
+              {data?.as_of ? `更新 ${data.as_of}` : "还没有扫描结果"}
+              {data?.cached ? "（缓存）" : ""}
+            </span>
+            <Button size="sm" variant="outline" onClick={refresh} disabled={busy} aria-busy={busy}>
+              {busy ? "扫描中…" : "重新扫描"}
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      {busy && !data ? (
+        // 首屏骨架：与 App 里的首屏骨架同一写法
+        <div className="space-y-3">
+          {[76, 96, 150].map((h, i) => (
+            <div key={i} className={`skeleton d${i + 1} rounded-xl`} style={{ height: h }} />
+          ))}
+          <p className="text-center text-xs text-muted-foreground">正在扫一遍价格和结构…</p>
+        </div>
+      ) : error && !data ? (
+        <div className="rounded-xl border border-destructive/40 bg-card p-6 text-center">
+          <p className="text-sm font-medium text-destructive">找机会暂时不可用</p>
+          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+            扫描接口没给结果（行情源偶发超时，或后端还没上线）。看盘、持仓不受影响。
+          </p>
+          <Button size="sm" variant="outline" className="mt-3" onClick={() => void load(false)} disabled={busy}>
+            重试
+          </Button>
+        </div>
+      ) : data ? (
+        <>
+          <EnvBar env={data.env} />
+
+          {/* 范围 + 类型 chips */}
+          <div className="card-lift anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] text-muted-foreground">范围</span>
+              {SCOPES.map((s) => (
+                <button key={s.key} type="button" onClick={() => pickScope(s.key)} aria-pressed={scope === s.key}
+                  className={`tab-pill rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                    scope === s.key
+                      ? "border-primary/50 bg-primary/10 font-medium text-primary"
+                      : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                  }`}>
+                  {s.label}
+                </button>
+              ))}
+              <span className="num ml-auto text-[10px] text-muted-foreground">{data.counts.total} 个候选</span>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
+              <span className="text-[10px] text-muted-foreground">类型</span>
+              <button type="button" onClick={() => setTypeKey("all")} aria-pressed={typeKey === "all"}
+                className={`tab-pill rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                  typeKey === "all"
+                    ? "border-primary/50 bg-primary/10 font-medium text-primary"
+                    : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                }`}>
+                全部 ({data.counts.total})
+              </button>
+              {data.types.map((t) => {
+                const n = data.counts.byType?.[t.key] ?? 0;
+                const on = typeKey === t.key;
+                return (
+                  <button key={t.key} type="button" onClick={() => setTypeKey(t.key)} disabled={n <= 0}
+                    aria-pressed={on} aria-disabled={n <= 0}
+                    title={`${t.desc} —— ${t.action}`}
+                    className={`tab-pill rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                      n <= 0
+                        ? "cursor-not-allowed border-border/60 text-muted-foreground/40"
+                        : on
+                          ? "border-primary/50 bg-primary/10 font-medium text-primary"
+                          : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                    }`}>
+                    <span className={n <= 0 ? "" : typeCls(t.key)}>{t.label}</span> ({n})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 机会卡列表：后端已按 score 降序，前端不重排 */}
+          {items.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-border p-6 text-center">
+              <p className="text-sm leading-relaxed text-muted-foreground">
+                {data.counts.total > 0 && typeKey !== "all"
+                  ? `「${typeLabel}」这一类今天没有符合条件的标的 —— 价格都没到位置。`
+                  : scope === "mine"
+                    ? "你的自选里现在没有值得动手的机会 —— 价格没到位置，等它自己跌下来 / 站上去。"
+                    : "现在没有值得动手的机会 —— 价格没到位置，等它自己跌下来 / 站上去。"}
+              </p>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                {scope === "pool" ? (
+                  <>
+                    也可以切到
+                    <button type="button" onClick={() => pickScope("mine")}
+                      className="mx-1 underline underline-offset-2 hover:text-foreground">
+                      我的自选
+                    </button>
+                    看看自己盯着的那几只；没机会的时候空仓也是一种持仓。
+                  </>
+                ) : (
+                  <>
+                    在
+                    <button type="button" onClick={() => pickScope("pool")}
+                      className="mx-1 underline underline-offset-2 hover:text-foreground">
+                      精选池
+                    </button>
+                    里也没看到合适的？那就今天不动手，盯着就行。
+                  </>
+                )}
+              </p>
+            </div>
+          ) : (
+            <div className={`grid items-start gap-2.5 transition-opacity lg:grid-cols-2 2xl:grid-cols-3 ${busy ? "opacity-60" : ""}`}>
+              {items.map((it, i) => (
+                <OppCard key={it.code} item={it} meta={typeMeta[it.type]} index={i}
+                  open={!!expanded[it.code]} onToggle={() => toggle(it.code)} onGotoWatch={onGotoWatch} />
+              ))}
+            </div>
+          )}
+
+          {/* 底部口径：候选清单不是信号 */}
+          <div className="anim-rise d3 rounded-xl border border-border bg-card p-3 text-[10px] leading-relaxed text-muted-foreground">
+            {data.note && <p>{data.note}</p>}
+            <p className={data.note ? "mt-1" : ""}>
+              机会是候选清单，不是买入信号；每条都有失效条件，跌破就认错，不构成投资建议。
+            </p>
+            <p className="num mt-1 text-muted-foreground/75">
+              候选 {data.pool.candidates} · 评估 {data.pool.evaluated} · 取数失败 {data.pool.failed}
+              <span className="ml-1">（范围：{scopeLabel}）</span>
+            </p>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}

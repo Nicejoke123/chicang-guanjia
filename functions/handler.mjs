@@ -11,7 +11,7 @@ import {
   fetchMinuteKline, fetchTencentRealtime, searchSymbols, fetchMoneyFlow,
 } from "./quotes.mjs";
 import { evaluatePosition, evaluateAllocation, feeConfig, buildBuyLots, sellFeeEstimate } from "./rules.mjs";
-import { evaluateCode, backtestAll, STRATEGIES } from "./signals.mjs";
+
 import { marketRegime, sectorTrend, trendOf, gateAdvices, INDEX_UNIVERSE, SECTOR_UNIVERSE, GATE_CONFIG } from "./regime.mjs";
 import {
   INDUSTRY_UNIVERSE, BREADTH_CONFIG, SENTIMENT_CONFIG, CROWDING_CONFIG,
@@ -21,6 +21,7 @@ import {
   buildForecast, buildTPoints, buildSwingLine, buildSwingRead, buildWatchSignals, buildTGuard, classifyCode,
   supportResistance, INDEX_PRESETS, SECTOR_PROXIES,
 } from "./watch.mjs";
+import { OPP_TYPES, OPP_CONFIG, buildOpportunities, buildEnv } from "./opps.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -1177,8 +1178,6 @@ export async function broadEtfFlow(supabase, days = 6) {
 
 // ---------- 交易系统·买卖点（M12，design 6.15） ----------
 const SIG_KLINE_TTL_MS = 20 * 60 * 1000; // 日线缓存：盘中最后一根由实时价覆盖，20 分钟足够
-const SIG_BT_TTL_MS = 12 * 3600 * 1000; // 回测缓存：半天生鲜
-const SIG_HIST_KEEP = 120; // 每用户保留的触发记录条数
 const SIG_MAX_CODES = 30;
 const SIG_CODE_RE = /^(sh|sz|bj)\d{6}$/;
 
@@ -1224,113 +1223,127 @@ async function signalTargets(supabase, uid) {
 }
 
 // 组装单用户的买卖点面板：现价/量比 → 覆盖最后一根日线 → 三策略判定 → 触发记录去重落库
-async function computeSignals(supabase, uid) {
-  const targets = await signalTargets(supabase, uid);
-  const codes = targets.map((t) => t.code);
-  const quotes = codes.length ? await fetchRealtimeByCodes(codes) : {};
-  const mk = marketState();
-  const tradeDate = cnParts().today;
-  const items = [];
-  for (const t of targets) {
-    const q = quotes[t.code] ?? null;
-    let bars = [];
-    try {
-      bars = await cachedKline(supabase, t.code);
-    } catch {
-      bars = [];
-    }
-    // 只有开盘时段才用现价覆盖（收盘后一律以收盘价口径，避免「盘后信号反复横跳」）
-    const quote = q && mk.isOpen && q.price > 0
-      ? { price: q.price, volume: q.volume, volumeRatio: q.volumeRatio, pct: q.pct, intraday: true }
-      : null;
-    const ev = bars.length >= 62
-      ? evaluateCode(bars, quote)
-      : { ok: false, error: "kline_too_short", items: [], stance: { side: null, level: "idle", strategies: [] } };
-    items.push({
+// ---------- M20 找机会：候选池 → 日线指标 + 当日行情 + 主力资金 → 五个类型打分 ----------
+// 「精选池」= 5 只宽基 ETF + 18 个行业 ETF 代理：都能直接交易，且都有 260+ 根日线。
+const OPP_INDEX_POOL = [
+  { code: "sh510300", name: "沪深300ETF", kind: "etf" },
+  { code: "sh510500", name: "中证500ETF", kind: "etf" },
+  { code: "sz159915", name: "创业板ETF", kind: "etf" },
+  { code: "sh588000", name: "科创50ETF", kind: "etf" },
+]; // 红利ETF 已在行业池（SECTOR_UNIVERSE.dividend），别重复
+const OPP_POOL = [
+  ...OPP_INDEX_POOL,
+  ...SECTOR_UNIVERSE.map((x) => ({ code: x.code, name: x.name, kind: "etf" })),
+];
+const OPP_TTL_OPEN = 60 * 1000; // 盘中 60 秒（页面上手动刷新也就这个粒度）
+const OPP_TTL_CLOSED = 5 * 60 * 1000;
+const OPP_FLOW_TOP = 10; // 只给分最高的 10 只拉主力资金（每只一次上游请求）
+const oppCache = new Map(); // `${scope}|${uid}` → { at, payload }
+
+// 东八区的「YYYY-MM-DD HH:MM」：页面标题上显示的扫描时刻
+function cnStamp(now = new Date()) {
+  const p = cnParts(now);
+  return `${p.today} ${String(Math.floor(p.minutes / 60)).padStart(2, "0")}:${String(p.minutes % 60).padStart(2, "0")}`;
+}
+
+async function oppCandidates(supabase, scope, uid) {
+  if (scope === "mine") {
+    const targets = await signalTargets(supabase, uid);
+    return targets.map((t) => ({
       code: t.code,
-      name: t.name,
-      asset_type: t.asset_type,
-      held: t.held,
-      position_id: t.position_id ?? null,
-      price: q?.price ?? ev.price ?? null,
-      prevClose: q?.prevClose ?? ev.prevClose ?? null,
-      pct: q?.pct ?? ev.pct ?? null,
-      quoteTime: q?.quoteTime ?? null,
-      volumeRatio: q?.volumeRatio ?? null,
-      turnover: q?.turnover ?? null,
-      vwap: q?.avgPrice ?? null,
-      limitUp: q?.limitUp ?? null,
-      limitDown: q?.limitDown ?? null,
-      intraday: Boolean(quote?.intraday),
-      lastDate: ev.lastDate ?? null,
-      ok: ev.ok === true,
-      stance: ev.stance ?? { side: null, level: "idle", strategies: [] },
-      strategies: ev.items ?? [],
-      metrics: ev.metrics ?? {},
-      error: ev.error ?? null,
-    });
+      name: t.name || t.code,
+      kind: t.asset_type === "stock" ? "stock" : "etf",
+    }));
   }
-  // 触发记录：同一 code+策略+方向+交易日 只记一条；acked 后不再进提示条
-  const storeKey = `sig:v1:${uid}`;
-  const store = (await getRunState(supabase, storeKey)) ?? { history: [] };
-  store.history = Array.isArray(store.history) ? store.history : [];
-  const nowIso = new Date().toISOString();
-  const fresh = [];
-  for (const it of items) {
-    for (const st of it.strategies ?? []) {
-      if (st.level !== "triggered" || !st.side) continue;
-      const dup = store.history.some(
-        (h) => h.code === it.code && h.strategy === st.key && h.side === st.side && h.trade_date === tradeDate,
-      );
-      if (dup) continue;
-      const rec = {
-        id: crypto.randomUUID(), code: it.code, name: it.name, strategy: st.key, side: st.side,
-        price: it.price, at: nowIso, trade_date: tradeDate, acked: false, reasons: st.reasons.slice(0, 3),
-      };
-      store.history.unshift(rec);
-      fresh.push(rec);
+  const seen = new Set();
+  return OPP_POOL.filter((x) => (seen.has(x.code) ? false : (seen.add(x.code), true)));
+}
+
+// 找机会主流程：一次批量取行情 + 逐码日线（20 分钟缓存）→ 打分 → 头部候选补主力资金再打一次分
+async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {}) {
+  const mk = marketState();
+  const ttl = mk.isOpen ? OPP_TTL_OPEN : OPP_TTL_CLOSED;
+  // 只缓存「精选池」：自选会被用户随时改，缓存会让人以为刚加的标的没生效
+  const cacheKey = `${scope}|${uid ?? ""}`;
+  const hit = scope === "pool" ? oppCache.get(cacheKey) : null;
+  if (hit && Date.now() - hit.at < ttl) return { ...hit.payload, cached: true };
+
+  const cand = await oppCandidates(supabase, scope, uid);
+  const emptyByType = Object.fromEntries(OPP_TYPES.map((t) => [t.key, 0]));
+  if (!cand.length) {
+    const payload = {
+      ok: true, as_of: cnStamp(), scope, cached: false,
+      env: buildEnv({}), counts: { total: 0, byType: emptyByType },
+      types: OPP_TYPES, items: [],
+      pool: { candidates: 0, evaluated: 0, failed: 0 },
+      note: "自选里还没有可以扫描的股票 / 场内 ETF —— 去「看盘」搜一个标的，点 ☆ 加进自选。",
+    };
+    if (scope === "pool") oppCache.set(cacheKey, { at: Date.now(), payload });
+    return payload;
+  }
+
+  const codes = cand.map((x) => x.code);
+  const [quotes, market, breadth] = await Promise.all([
+    fetchRealtimeByCodes(codes).catch(() => ({})),
+    marketSnapshot(supabase).catch(() => null),
+    breadthSnapshot(supabase).catch(() => null),
+  ]);
+  const barsPairs = await mapLimit(cand, 4, async (x) => {
+    try {
+      return [x.code, await cachedKline(supabase, x.code, 300)];
+    } catch {
+      return [x.code, null];
     }
-  }
-  if (fresh.length || store.history.length > SIG_HIST_KEEP) store.history = store.history.slice(0, SIG_HIST_KEEP);
-  if (fresh.length) await setRunState(supabase, storeKey, store);
-  const unacked = store.history.filter((h) => !h.acked);
-  let regime = null;
-  try {
-    regime = (await marketSnapshot(supabase)).regime;
-  } catch { /* 市场状态取不到不影响信号本身 */ }
-  return {
-    as_of: nowIso,
-    market: mk,
-    regime,
-    count: items.length,
-    items,
-    banner: { fresh_count: fresh.length, unacked_count: unacked.length, list: unacked.slice(0, 8) },
-    strategies: STRATEGIES.map(({ key, label, desc }) => ({ key, label, desc })),
-  };
-}
+  });
+  const barsByCode = Object.fromEntries(barsPairs);
+  const rows = cand.map((x) => {
+    const bars = barsByCode[x.code] ?? [];
+    const q = quotes?.[x.code] ?? null;
+    // 只有开盘时段用现价，收盘后用最后一根日线的收盘价（避免盘后价格不动还反复刷新）
+    const quote = q && mk.isOpen && q.price > 0 ? q : (bars.length ? { price: bars[bars.length - 1].close } : null);
+    return { ...x, bars, quote };
+  });
+  const env = buildEnv({ market, breadth });
 
-// 单只标的回测（同一套策略条件在近 300 根日线上跑）
-async function codeBacktest(supabase, code, days = 300) {
-  const key = `sig:bt:${code}`;
-  const cached = await getRunState(supabase, key);
-  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
-  if (Array.isArray(cached?.strategies) && cached.strategies.length && age < SIG_BT_TTL_MS) {
-    return { ...cached, cached: true };
-  }
-  const bars = await fetchKlineHistory(code, days);
-  const bt = backtestAll(bars);
+  // 第一遍：不拉资金（省上游请求），只为挑出头部候选
+  const first = buildOpportunities({ rows, env, withBacktest: false });
+  const flowPairs = await mapLimit(first.items.slice(0, OPP_FLOW_TOP).map((it) => it.code), 3, async (code) => {
+    try {
+      return [code, await fetchMoneyFlow(code)];
+    } catch {
+      return [code, null];
+    }
+  });
+  const flows = Object.fromEntries(flowPairs);
+  // 第二遍：带上资金 + 同类策略在这只标的历史胜率
+  const final = buildOpportunities({
+    rows: rows.map((r) => ({ ...r, flow: flows[r.code] ?? null })),
+    env,
+    withBacktest: true,
+  });
+
   const payload = {
-    at: new Date().toISOString(),
-    bars: bars.length,
-    from: bt[0]?.from ?? null,
-    to: bt[0]?.to ?? null,
-    benchmarkPct: bt.find((b) => b.benchmarkPct != null)?.benchmarkPct ?? null,
-    strategies: bt,
+    ok: true,
+    as_of: cnStamp(),
+    scope,
+    cached: false,
+    env,
+    types: OPP_TYPES,
+    counts: final.counts,
+    items: final.items,
+    pool: {
+      candidates: cand.length,
+      evaluated: rows.filter((r) => r.bars.length >= OPP_CONFIG.minBars).length,
+      failed: final.failed,
+    },
+    note: "机会 = 值得打开看一眼的候选，不是买入信号：每条都给了失效价，跌破就认错；不含点位预测，不构成投资建议。",
   };
-  await setRunState(supabase, key, payload);
-  return { ...payload, cached: false };
+  // 成功率太低不写缓存，避免把一次网络抖动固化 5 分钟
+  if (scope === "pool" && payload.pool.evaluated >= Math.max(3, Math.ceil(cand.length * 0.4))) {
+    oppCache.set(cacheKey, { at: Date.now(), payload });
+  }
+  return payload;
 }
-
 
 // ---------- M13 市场状态（趋势市闸门）+ 板块趋势/拐点 ----------
 const MKT_TTL_MS = 10 * 60 * 1000; // 市场快照 10 分钟
@@ -1603,17 +1616,6 @@ async function route(action, method, request, supabase, url) {
         return json({ ok: false, error: "etfflow_unavailable" }, 503);
       }
     }
-    if (action === "backtest") {
-      // 买卖点回测（M12）：公开行情推导、不含用户数据，免 user_id；结果缓存半天
-      const code = String(url.searchParams.get("code") ?? "").trim().toLowerCase();
-      if (!SIG_CODE_RE.test(code)) return json({ ok: false, error: "invalid_code" }, 400);
-      try {
-        const bt = await codeBacktest(supabase, code);
-        return json({ ok: true, code, ...bt });
-      } catch {
-        return json({ ok: false, error: "backtest_unavailable" }, 503);
-      }
-    }
     if (action === "market") {
       // 市场状态 + 板块趋势（M13）+ 行业宽度（M14）：公开行情推导、不含用户数据，免 user_id。
       // 趋势快照缓存 10 分钟、宽度快照 15 分钟；两者互不依赖，并行取（首次约 3-4 秒）。
@@ -1657,13 +1659,15 @@ async function route(action, method, request, supabase, url) {
     }
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
-    if (action === "signals") {
-      // 买卖点面板（M12）：持仓股票/ETF + 自选股，触发记录按交易日去重落 run_state
+    if (action === "opportunities") {
+      // M20 找机会：候选池筛出「现在值得看」的标的（不是买入信号）
+      const scope = String(url.searchParams.get("scope") ?? "pool").trim();
+      if (scope !== "pool" && scope !== "mine") return json({ ok: false, error: "invalid_scope" }, 400);
       try {
-        return json({ ok: true, ...(await computeSignals(supabase, uid)) });
+        return json(await opportunitiesPayload(supabase, { scope, uid }));
       } catch (e) {
-        console.error("signals_failed", e?.message ?? e);
-        return json({ ok: false, error: "signals_unavailable" }, 503);
+        console.error("opportunities_failed", e?.message ?? e);
+        return json({ ok: false, error: "opportunities_unavailable" }, 503);
       }
     }
     if (action === "dashboard") {
@@ -1950,11 +1954,6 @@ async function route(action, method, request, supabase, url) {
       const data = await selectWhere(supabase, "settings", "data", { user_id: uid });
       return json({ ok: true, settings: data[0]?.data ?? {} });
     }
-    if (action === "advice_history") {
-      const data = await selectWhere(supabase, "advices",
-        "code,name,asset_type,action,rule_id,severity,reason,advice_date", { user_id: uid }, ["advice_date", false]);
-      return json({ ok: true, advices: data.slice(0, 200) });
-    }
     return json({ error: "not_found", ok: false }, 404);
   }
 
@@ -1975,23 +1974,6 @@ async function route(action, method, request, supabase, url) {
   const uid = body.user_id;
   if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
   const parts = cnParts();
-
-  if (action === "ack_signal") {
-    // 确认提示条里的触发记录（id 省略 = 全部已读）
-    const id = String(body.id ?? "").trim();
-    const storeKey = `sig:v1:${uid}`;
-    const store = (await getRunState(supabase, storeKey)) ?? { history: [] };
-    let acked = 0;
-    for (const h of Array.isArray(store.history) ? store.history : []) {
-      if (h.acked) continue;
-      if (!id || h.id === id) {
-        h.acked = true;
-        acked++;
-      }
-    }
-    await setRunState(supabase, storeKey, store);
-    return json({ ok: true, acked });
-  }
 
   if (action === "refresh") {
     const positions = await selectWhere(supabase, "positions", "code", { user_id: uid });

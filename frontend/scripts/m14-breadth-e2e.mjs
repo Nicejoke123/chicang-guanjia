@@ -180,9 +180,15 @@ ok(dash.body.ok === true, "dashboard 正常返回（宽度不破坏既有接口�
 ok(dash.body.market?.regime?.state === m.regime.state, "dashboard 仍带趋势市（缓存一致）", String(dash.body.market?.regime?.state));
 ok(dash.body.market?.breadth?.market?.advRatio === mkts.advRatio, "dashboard 附带宽度摘要（读缓存，无额外拉取）",
   JSON.stringify(dash.body.market?.breadth?.market?.advRatio));
-const sig = await get("signals", { user_id: uid });
-ok(sig.body.ok === true && sig.body.regime?.state === m.regime.state, "signals 仍带趋势市（闸门不受宽度影响）",
-  JSON.stringify(sig.body.regime?.state));
+// 找机会（M20 取代 signals）的 env 直接读这两份缓存：趋势市 + 宽度
+const opp = await get("opportunities", { scope: "pool", user_id: uid });
+ok(opp.body.ok === true && opp.body.env?.regime?.label === m.regime.label, "找机会带同一份趋势市（闸门不受宽度影响）",
+  JSON.stringify(opp.body.env?.regime?.label));
+ok(opp.body.env?.breadth?.up === mkts.adv && opp.body.env?.breadth?.down === mkts.dec,
+  "找机会的宽度用上涨/下跌家数（与 market 一致）",
+  `${JSON.stringify(opp.body.env?.breadth)} vs ${mkts.adv}/${mkts.dec}`);
+ok(Array.isArray(opp.body.env?.hot) && opp.body.env.hot.length <= 3, "找机会带最挤行业（≤3 个）",
+  String(opp.body.env?.hot?.length));
 ok(BREADTH_CONFIG.cacheTtlMs === 15 * 60 * 1000 && bw?.universe?.cache_ttl_min === 15, "宽度快照 TTL=15 分钟",
   JSON.stringify([BREADTH_CONFIG.cacheTtlMs, bw?.universe?.cache_ttl_min]));
 ok(bw?.universe?.taxonomy?.includes("申万一级"), "响应自带分类口径说明（供 UI 展示）", String(bw?.universe?.taxonomy));

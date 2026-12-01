@@ -849,3 +849,116 @@ export type WatchSearchResult = {
   kind: string;
   note?: string;
 };
+
+// ---- 找机会（M18）：机会是候选清单，不是买入信号 ----
+// 字段口径冻结（后端 GET ?action=opportunities 契约），前端只读不改名：
+// - score 0-100 是「此刻值不值得看」的启发式打分，不是上涨概率；
+// - entry/support/resistance/stop 全是价格，stop 是失效价，跌破就认错；
+// - winRate 是同类策略在该标的历史胜率（0-100 的百分数），samples 是样本数；
+// - tab 恒为 "watch"：点「看盘」跳到看盘页看这张图。
+export type OpportunityScope = "pool" | "mine";
+export type OpportunityTypeKey = "breakout" | "trend" | "rebound" | "flow" | "twindow";
+export type OpportunityKind = "etf" | "stock" | "index" | "fund";
+export type OpportunityGrade = "A" | "B" | "C";
+export type OpportunityTone = "up" | "down" | "neutral";
+export type OpportunityGate = "ok" | "caution" | "pause";
+
+/** 大盘环境：趋势市标签 + 闸门（ok=可以做 / caution=轻仓 / pause=别动手） */
+export type OpportunityRegime = {
+  ok: boolean;
+  label: string;
+  score: number | null;
+  gate: OpportunityGate;
+  gateLabel: string;
+};
+
+/** 市场宽度：涨跌家数；取不到时为 null（整块不显示） */
+export type OpportunityBreadth = {
+  ok: boolean;
+  /** 后端在宽度快照缺 adv/dec 时会返回 null，页面按 -- 处理 */
+  up: number | null;
+  down: number | null;
+  score: number | null;
+  label: string;
+};
+
+/** 拥挤度最高的 2-3 个行业（crowd 0-100，越高越挤） */
+export type OpportunityHot = {
+  name: string;
+  chg: number | null;
+  crowd: number | null;
+  /** 拥挤度档位（极挤/拥挤/正常），后端给不出时为 null */
+  crowdLabel?: string | null;
+};
+
+export type OpportunityEnv = {
+  regime: OpportunityRegime;
+  breadth: OpportunityBreadth | null;
+  /** 一句人话：今天该怎么做 */
+  note: string;
+  hot: OpportunityHot[];
+};
+
+/** 五类机会的口径说明（desc=是什么，action=怎么用），counts.byType 里的键就是这里的 key */
+export type OpportunityType = {
+  key: OpportunityTypeKey;
+  label: string;
+  tone: OpportunityTone;
+  desc: string;
+  action: string;
+};
+
+/** 展开明细用的指标快照，全部可能为 null（样本不足/不适用） */
+export type OpportunityMetrics = {
+  ma20GapPct: number | null;
+  volRatio: number | null;
+  rsi: number | null;
+  flowPct: number | null;
+  rangePct: number | null;
+  tCostMult: number | null;
+};
+
+export type OpportunityItem = {
+  code: string;
+  name: string;
+  kind: OpportunityKind;
+  decimals: number;
+  price: number | null;
+  /** 当日涨跌 %（红涨绿跌） */
+  chg: number | null;
+  type: OpportunityTypeKey;
+  typeLabel: string;
+  score: number;
+  grade: OpportunityGrade;
+  entry: number | null;
+  support: number | null;
+  resistance: number | null;
+  /** 失效价：跌破（或站不回）就认错 */
+  stop: number | null;
+  /** 盈亏比，显示成 1 : rr */
+  rr: number | null;
+  /** 2-4 条人话：为什么是现在 */
+  reasons: string[];
+  /** 什么情况算看错了 */
+  invalidate: string;
+  winRate: number | null;
+  samples: number | null;
+  metrics: OpportunityMetrics;
+  tab: "watch";
+};
+
+export type OpportunityPayload = {
+  ok: true;
+  /** "2026-12-01 14:40"（东八区） */
+  as_of: string;
+  scope: OpportunityScope;
+  cached: boolean;
+  env: OpportunityEnv;
+  counts: { total: number; byType: Record<string, number> };
+  types: OpportunityType[];
+  /** 后端已按 score 降序排好，前端不重排 */
+  items: OpportunityItem[];
+  pool: { candidates: number; evaluated: number; failed: number };
+  /** 免责/口径说明 */
+  note: string;
+};
