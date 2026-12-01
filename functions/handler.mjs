@@ -23,6 +23,9 @@ import {
   supportResistance, INDEX_PRESETS, SECTOR_PROXIES, buildReview,
 } from "./watch.mjs";
 import {
+  yjbQrCreate, yjbQrState, yjbAccounts, yjbHoldings, mapYjbHoldings, diffYjbHolding,
+} from "./yjb.mjs";
+import {
   OPP_TYPES, OPP_CONFIG, buildOpportunities, buildEnv,
   OPP_TYPES_OTC, OPP_CONFIG_OTC, buildOtcOpportunities,
   OTC_PICK_CONFIG, rankOtcPickFunds, OTC_BOARD_CONFIG, otcBoardState, otcBoardGap,
@@ -2142,6 +2145,31 @@ async function route(action, method, request, supabase, url) {
     }
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
+    if (action === "yjb_qr_state") {
+      // 轮询扫码状态：pending / done / expired；done 时把 token 存进 settings 并回账户列表
+      const qrId = String(url.searchParams.get("id") ?? "").trim();
+      const st = await yjbQrState(qrId);
+      if (st.state !== "done") {
+        return json({ ok: st.ok !== false, state: st.state, message: st.message ?? null });
+      }
+      const acc = await yjbAccounts(st.token);
+      if (!acc.ok) return json({ ok: false, state: "error", error: acc.error, message: acc.message });
+      await writeYjb(supabase, uid, {
+        token: st.token, at: new Date().toISOString(), accounts: acc.accounts,
+      });
+      return json({ ok: true, state: "done", accounts: acc.accounts });
+    }
+
+    if (action === "yjb_status") {
+      const yjb = await readYjb(supabase, uid);
+      return json({
+        ok: true,
+        linked: Boolean(yjb),
+        at: yjb?.at ?? null,
+        accounts: yjb?.accounts ?? [],
+      });
+    }
+
     if (action === "opportunities") {
       // M20 找机会：候选池筛出「现在值得看」的标的（不是买入信号）
       // channel=exchange（场内 ETF/股票，默认）｜otc（场外基金，只看净值）
@@ -2439,7 +2467,14 @@ async function route(action, method, request, supabase, url) {
     }
     if (action === "settings") {
       const data = await selectWhere(supabase, "settings", "data", { user_id: uid });
-      return json({ ok: true, settings: data[0]?.data ?? {} });
+      const { yjb, ...rest } = data[0]?.data ?? {};
+      // token 不给前端（只给「有没有连上」这一个布尔 + 连的是哪个账户名）
+      return json({
+        ok: true,
+        settings: rest,
+        yjbLinked: Boolean(yjb?.token),
+        yjbAccounts: Array.isArray(yjb?.accounts) ? yjb.accounts : [],
+      });
     }
     return json({ error: "not_found", ok: false }, 404);
   }
@@ -2487,6 +2522,123 @@ async function route(action, method, request, supabase, url) {
     const navFilled = await resolvePendingNavTrades(supabase, uid, parts.today);
     const { totalValue } = await regenerateAdvices(supabase, uid, realtime, parts);
     return json({ ok: true, realtime, regenerated_at: parts.today, total_value: totalValue, dca_billed: billed, nav_filled: navFilled });
+  }
+
+  // ---------- 养基宝同步（只读 + 导入；不写回养基宝） ----------
+  if (action === "yjb_qr") {
+    const qr = await yjbQrCreate();
+    if (!qr.ok) return json({ ok: false, error: qr.error, message: qr.message }, 502);
+    return json({ ok: true, id: qr.id, url: qr.url, hint: "用养基宝 App 扫码，扫完页面会自动继续" });
+  }
+
+  if (action === "yjb_preview") {
+    // 拉账户持仓 → 映射到本项目持仓模型 → 和已有持仓对比给「新增/更新/跳过」
+    const yjb = await readYjb(supabase, uid);
+    if (!yjb) return json({ ok: false, error: "yjb_not_linked", message: "还没连养基宝，先扫码登录" }, 400);
+    let accountId = String(body.account_id ?? "").trim();
+    let accList = Array.isArray(yjb.accounts) ? yjb.accounts : [];
+    if (!accList.length) {
+      const acc = await yjbAccounts(yjb.token);
+      if (!acc.ok) return json({ ok: false, error: acc.error, message: acc.message }, 502);
+      accList = acc.accounts;
+      await writeYjb(supabase, uid, { ...yjb, accounts: accList });
+    }
+    if (!accountId) accountId = accList[0]?.id ?? "";
+    if (!accountId) return json({ ok: false, error: "yjb_no_account", message: "养基宝里没有基金账户" }, 404);
+    const hold = await yjbHoldings(yjb.token, accountId);
+    if (!hold.ok) {
+      if (hold.error === "yjb_unauthorized") {
+        await writeYjb(supabase, uid, null);
+        return json({ ok: false, error: "yjb_unauthorized", message: "养基宝登录过期了，重新扫码" }, 401);
+      }
+      return json({ ok: false, error: hold.error, message: hold.message }, 502);
+    }
+    const candidates = mapYjbHoldings(hold.rows);
+    const positions = await selectWhere(supabase, "positions", "code, name, quantity, cost_price, asset_type", { user_id: uid });
+    const byCode = new Map(positions.map((p) => [p.code, p]));
+    const rows = candidates.map((c) => {
+      const ex = byCode.get(c.code) ?? null;
+      return {
+        ...c,
+        status: diffYjbHolding(c, ex),
+        existing: ex ? { quantity: ex.quantity, cost_price: ex.cost_price } : null,
+      };
+    });
+    return json({
+      ok: true,
+      account: { id: accountId, name: accList.find((a) => a.id === accountId)?.name ?? "" },
+      accounts: accList,
+      rows,
+      counts: {
+        add: rows.filter((r) => r.status === "add").length,
+        update: rows.filter((r) => r.status === "update").length,
+        skip: rows.filter((r) => r.status === "skip").length,
+      },
+      // 映射不出代码/份额的行也报出来，便于排查养基宝改了字段名
+      unmapped: Math.max(0, (hold.rows?.length ?? 0) - candidates.length),
+      rawSample: candidates.length ? null : (hold.rows ?? []).slice(0, 2),
+    });
+  }
+
+  if (action === "yjb_apply") {
+    // 只写入用户勾选的条目；每一笔都走和 add_position 一样的口径（申购费进成本、记一条 buy 流水）
+    const yjb = await readYjb(supabase, uid);
+    if (!yjb) return json({ ok: false, error: "yjb_not_linked", message: "还没连养基宝" }, 400);
+    const items = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
+    if (!items.length) return json({ ok: false, error: "empty_items", message: "没有要导入的条目" }, 400);
+    const feeRows = await selectWhere(supabase, "settings", "data", { user_id: uid });
+    const subRate = (feeRows[0]?.data?.fee?.subscribePct ?? 0.15) / 100;
+    const existing = await selectWhere(supabase, "positions", "id, code, quantity, cost_price", { user_id: uid });
+    const byCode = new Map(existing.map((p) => [p.code, p]));
+    const today = new Date().toISOString().slice(0, 10);
+    const added = [];
+    const updated = [];
+    const skipped = [];
+    for (const it of items) {
+      const code6 = String(it?.code6 ?? it?.code ?? "").replace(/[^0-9]/g, "").slice(0, 6);
+      if (!/^\d{6}$/.test(code6)) { skipped.push({ code: String(it?.code ?? ""), reason: "invalid_code" }); continue; }
+      const code = `f${code6}`;
+      const share = Number(it?.share);
+      const cost = Number(it?.cost);
+      if (!Number.isFinite(share) || share <= 0 || !Number.isFinite(cost) || cost <= 0) {
+        skipped.push({ code, reason: "invalid_amount" });
+        continue;
+      }
+      const name = String(it?.name ?? "").trim().slice(0, 40) || `场外基金 ${code6}`;
+      const opened = DATE_RE.test(String(it?.openedDate ?? "")) ? String(it.openedDate) : today;
+      const quantity = String(Number(share.toFixed(4)));
+      const costWithFee = String(Number((cost * (1 + subRate)).toFixed(8)));
+      const ex = byCode.get(code);
+      if (ex) {
+        if (it.status === "skip") { skipped.push({ code, reason: "unchanged" }); continue; }
+        const r = await supabase.from("positions")
+          .update({ quantity, cost_price: costWithFee, name, updated_at: new Date().toISOString() })
+          .eq("id", ex.id).eq("user_id", uid);
+        if (r.error) { skipped.push({ code, reason: "db_update_failed" }); continue; }
+        updated.push({ code, name, quantity, cost_price: costWithFee });
+        continue;
+      }
+      const position = {
+        id: crypto.randomUUID(), user_id: uid, code, name, asset_type: "fund",
+        quantity, cost_price: costWithFee, opened_date: opened, overrides: null,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      };
+      await insertRow(supabase, "positions", position);
+      const net = round2(share * cost);
+      await insertRow(supabase, "trades", {
+        id: crypto.randomUUID(), user_id: uid, position_id: position.id, side: "buy",
+        price: String(Number(cost.toFixed(6))), quantity, trade_date: opened, source: "yjb",
+        fee: String(round2(net * subRate)), net_amount: String(net),
+        created_at: new Date().toISOString(),
+      });
+      added.push({ code, name, quantity, cost_price: costWithFee });
+    }
+    return json({ ok: true, added, updated, skipped, total: added.length + updated.length });
+  }
+
+  if (action === "yjb_unlink") {
+    await writeYjb(supabase, uid, null);
+    return json({ ok: true });
   }
 
   if (action === "add_position") {
@@ -2901,6 +3053,9 @@ async function route(action, method, request, supabase, url) {
 
   if (action === "set_settings") {
     const data = sanitizeSettings(body.data);
+    // 养基宝 token 由服务端管理：这里原样接回，避免前端全量覆盖时把它冲掉
+    const prevYjb = await readYjb(supabase, uid).catch(() => null);
+    if (prevYjb) data.yjb = prevYjb;
     const existing = await selectWhere(supabase, "settings", "id", { user_id: uid });
     if (existing.length) {
       const r = await supabase.from("settings").update({ data, updated_at: new Date().toISOString() }).eq("id", existing[0].id);
@@ -2980,6 +3135,29 @@ function sanitizeOverrides(o) {
   if (fee) out.FEE = fee;
   return out;
 }
+// ---------- 养基宝同步：token 存取 ----------
+// token 只落在 settings.data.yjb 里（不新建表）；`action=settings` 的响应会把它剥掉，
+// set_settings 全量覆盖时要先把库里的 yjb 原样接回来，否则前端一存自选就把登录态冲掉了。
+async function readYjb(supabase, uid) {
+  const rows = await selectWhere(supabase, "settings", "data", { user_id: uid });
+  const yjb = rows[0]?.data?.yjb;
+  return yjb && typeof yjb === "object" && yjb.token ? yjb : null;
+}
+
+async function writeYjb(supabase, uid, yjb) {
+  const rows = await selectWhere(supabase, "settings", "id, data", { user_id: uid });
+  const existing = rows[0];
+  const data = { ...(existing?.data ?? {}), yjb };
+  if (existing) {
+    const r = await supabase.from("settings").update({ data, updated_at: new Date().toISOString() }).eq("id", existing.id);
+    if (r.error) throw new Error("db_settings_update");
+  } else {
+    await insertRow(supabase, "settings", {
+      id: crypto.randomUUID(), user_id: uid, data, updated_at: new Date().toISOString(),
+    });
+  }
+}
+
 function sanitizeSettings(s) {
   if (typeof s !== "object" || s === null) return {};
   const out = {};

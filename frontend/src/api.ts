@@ -57,6 +57,10 @@ const MESSAGES: Readonly<Record<string, string>> = {
   db_positions_update: "保存失败，数据服务暂时不可用",
   db_positions_delete: "删除失败，数据服务暂时不可用",
   db_settings_update: "保存失败，数据服务暂时不可用",
+  yjb_not_linked: "还没连接养基宝，先扫码连接一下",
+  yjb_unauthorized: "养基宝登录态过期了，重新扫一次码",
+  yjb_no_account: "养基宝里没找到可读的账户",
+  yjb_holdings_failed: "养基宝持仓读取失败（对方接口偶发不稳定），稍后重试",
   internal_error: "服务开小差了，请稍后重试",
 };
 

@@ -4,9 +4,13 @@ import { Input } from "@/components/ui/input";
 import { apiGet, apiPost, ApiError } from "../api";
 import { TYPE_LABELS, TYPE_ORDER, fmtMoney, fmtNum, fmtMD, weekdayCN, fmtPct, pnlCls } from "../shared";
 import { DEFAULT_FEE, buildBuyLots, resolveFeeCfg, sellFeeEstimate } from "../fees";
+// @ts-expect-error 无类型声明的二维码库（qrcode 1.5 不带 d.ts，按约定不额外装 @types/qrcode）
+import QRCode from "qrcode";
 import {
   DEFAULT_THRESHOLDS, THRESHOLD_FIELDS,
   type DcaPlan, type FeeCfg, type LookupHit, type PositionView, type TradeRow,
+  type YjbAccount, type YjbApplyItem, type YjbPreview, type YjbPreviewRow, type YjbQrStart,
+  type YjbQrState, type YjbStatus,
 } from "../types";
 
 const ASSET_TYPES = ["stock", "etf", "fund", "gold"] as const;
@@ -56,6 +60,7 @@ export default function Positions({
   const [confirmDel, setConfirmDel] = useState<PositionView | null>(null);
   const [confirmTrade, setConfirmTrade] = useState<TradeRow | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [showYjb, setShowYjb] = useState(false);
   const [trades, setTrades] = useState<TradeRow[]>([]);
   const [tradesTick, setTradesTick] = useState(0);
   const [tab, setTab] = useState<string>("all");
@@ -111,7 +116,13 @@ export default function Positions({
 
   return (
     <div className="space-y-4 pb-4">
-      <Button className="w-full lg:w-auto" onClick={() => setShowAdd(true)}>+ 添加持仓</Button>
+      <div className="flex flex-wrap gap-2">
+        <Button className="w-full lg:w-auto" onClick={() => setShowAdd(true)}>+ 添加持仓</Button>
+        <Button variant="outline" className="w-full lg:w-auto" onClick={() => setShowYjb(true)}
+          title="从养基宝（第三方基金记账 App）扫码读取持仓，确认后才写入">
+          从养基宝同步
+        </Button>
+      </div>
 
       <section className="space-y-3">
         <h2 className="text-sm font-medium">持仓管理（{positions.length}）</h2>
@@ -258,6 +269,14 @@ export default function Positions({
           userId={userId}
           onClose={() => setShowAdd(false)}
           onDone={(msg) => { setShowAdd(false); notify(msg, "ok"); onChanged({ refresh: true }); }}
+          notify={notify}
+        />
+      )}
+      {showYjb && (
+        <YjbSync
+          userId={userId}
+          onClose={() => setShowYjb(false)}
+          onDone={() => { setShowYjb(false); onChanged({ refresh: true }); }}
           notify={notify}
         />
       )}
@@ -516,6 +535,353 @@ const Field = ({ label, children, className }: {
     {children}
   </label>
 );
+
+// ---------------- 养基宝同步（扫码登录 → 预览 → 勾选导入） ----------------
+// 口径（页面上也要写，用户在意诚实）：
+// - 只读：不写养基宝、不存账号密码；扫码登录后只在服务器存一个登录态 token；
+// - 导入和手工记一笔一致：申购费计入成本，并补一条 buy 流水；
+// - 预览不写库，用户勾选并点「导入」才落库。
+const YJB_BADGE: Record<YjbPreviewRow["status"], { label: string; cls: string }> = {
+  add: { label: "新增", cls: "bg-red-500/15 text-up" },
+  update: { label: "更新", cls: "bg-secondary text-muted-foreground" },
+  skip: { label: "跳过", cls: "bg-secondary/60 text-muted-foreground/70" },
+};
+
+function YjbSync({ userId, onClose, onDone, notify }: {
+  userId: string;
+  onClose: () => void;
+  /** 导入成功后由父组件刷新持仓（onChanged({refresh:true})） */
+  onDone: () => void;
+  notify: (m: string, k?: "ok" | "err") => void;
+}) {
+  const [loadingStatus, setLoadingStatus] = useState(true);
+  const [linked, setLinked] = useState(false);
+  const [accounts, setAccounts] = useState<YjbAccount[]>([]);
+  const [accountId, setAccountId] = useState<string | undefined>(undefined);
+  const [statusErr, setStatusErr] = useState<string | null>(null);
+
+  // 二维码：id + dataURL（url 是 weixin.qq.com 的登录串，交给 qrcode 画成图片）
+  const [qr, setQr] = useState<{ id: string; dataUrl: string } | null>(null);
+  const [qrState, setQrState] = useState<"idle" | "waiting" | "expired" | "error">("idle");
+  const [qrMsg, setQrMsg] = useState<string | null>(null);
+
+  // 预览（不写库）
+  const [preview, setPreview] = useState<YjbPreview | null>(null);
+  const [picked, setPicked] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState<"qr" | "preview" | "apply" | "unlink" | null>(null);
+
+  // 连接状态：进弹窗先问一次（顺带把已连接账户列表拿回来）
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const r = (await apiGet("yjb_status", { user_id: userId })) as unknown as YjbStatus;
+        if (!alive) return;
+        setLinked(!!r.linked);
+        setAccounts(r.accounts ?? []);
+        setAccountId((prev) => prev ?? r.accounts?.[0]?.id);
+      } catch (e) {
+        if (alive) setStatusErr(e instanceof ApiError ? e.message : "连接状态取不到");
+      } finally {
+        if (alive) setLoadingStatus(false);
+      }
+    })();
+    return () => { alive = false; };
+  }, [userId]);
+
+  /** 登录态过期的统一处理：退回未连接，让用户重新扫码 */
+  const handleAuthLost = (e: unknown, fallback: string) => {
+    if (e instanceof ApiError && e.code === "yjb_unauthorized") {
+      setLinked(false);
+      setPreview(null);
+      setQr(null);
+      setQrState("idle");
+      notify("养基宝登录态过期了，重新扫一次码", "err");
+      return true;
+    }
+    if (e instanceof ApiError && e.code === "yjb_not_linked") {
+      setLinked(false);
+      setPreview(null);
+      notify("还没连接养基宝，先扫码连接", "err");
+      return true;
+    }
+    notify(e instanceof ApiError ? e.message : fallback, "err");
+    return false;
+  };
+
+  // 预览：accountIdArg 显式传（扫码成功后立刻按第一个账户读一次）
+  const loadPreview = async (accountIdArg?: string) => {
+    if (busy) return;
+    setBusy("preview");
+    try {
+      const body: Record<string, unknown> = { user_id: userId };
+      const want = accountIdArg ?? accountId;
+      if (want) body.account_id = want;
+      const r = (await apiPost("yjb_preview", body)) as unknown as YjbPreview;
+      setPreview(r);
+      setAccounts(r.accounts ?? accounts);
+      setAccountId(r.account?.id ?? accountId);
+      // 默认只勾「新增 / 更新」，跳过的不勾（跳过本来也不给导）
+      const init: Record<string, boolean> = {};
+      for (const row of r.rows ?? []) init[row.code] = row.status !== "skip";
+      setPicked(init);
+    } catch (e) {
+      handleAuthLost(e, "持仓读取失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // 生成二维码
+  const genQr = async () => {
+    if (busy) return;
+    setBusy("qr");
+    setQrMsg(null);
+    try {
+      const r = (await apiPost("yjb_qr", { user_id: userId })) as unknown as YjbQrStart;
+      const dataUrl = (await QRCode.toDataURL(r.url, { margin: 1, width: 220 })) as string;
+      setQr({ id: r.id, dataUrl });
+      setQrState("waiting");
+    } catch (e) {
+      setQrState("error");
+      setQrMsg(e instanceof ApiError ? e.message : "二维码生成失败，稍后重试");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // 轮询扫码状态：每 2 秒一次；done / expired / 出错 / 满 3 分钟 / 卸载（关弹窗）都会停
+  useEffect(() => {
+    if (!qr || qrState !== "waiting") return;
+    const startedAt = Date.now();
+    let stopped = false;
+    const tick = async () => {
+      if (stopped) return;
+      if (Date.now() - startedAt > 3 * 60 * 1000) {
+        stopped = true;
+        setQrState("expired");
+        setQrMsg("二维码 3 分钟没扫到，已经失效，重新生成一个");
+        return;
+      }
+      try {
+        const r = (await apiGet("yjb_qr_state", { user_id: userId, id: qr.id })) as unknown as YjbQrState;
+        if (stopped) return;
+        if (r.state === "done") {
+          stopped = true;
+          const accs = r.accounts ?? [];
+          setLinked(true);
+          setAccounts(accs);
+          setAccountId(accs[0]?.id);
+          setQrState("idle");
+          setQr(null);
+          notify("养基宝已连接，正在读取持仓…", "ok");
+          void loadPreview(accs[0]?.id);
+        } else if (r.state === "expired") {
+          stopped = true;
+          setQrState("expired");
+          setQrMsg(r.message || "二维码过期了，重新生成一个");
+        }
+      } catch (e) {
+        if (stopped) return;
+        stopped = true;
+        setQrState("error");
+        setQrMsg(e instanceof ApiError ? e.message : "扫码状态取不到，重新生成一个");
+      }
+    };
+    const timer = setInterval(() => { void tick(); }, 2000);
+    void tick();
+    return () => { stopped = true; clearInterval(timer); };
+    // loadPreview 每次渲染都是新函数，故意不进依赖（进了会每 2 秒重建定时器）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qr, qrState, userId]);
+
+  // 断开连接：只删服务器上的登录态，不动持仓
+  const unlink = async () => {
+    if (busy) return;
+    setBusy("unlink");
+    try {
+      await apiPost("yjb_unlink", { user_id: userId });
+      setLinked(false);
+      setAccounts([]);
+      setPreview(null);
+      setQr(null);
+      setQrState("idle");
+      notify("已断开养基宝（服务器上的登录态已删，持仓没动）", "ok");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "断开失败，稍后重试", "err");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // 勾选后真正要导入的行（跳过的一律不带）
+  const chosen: YjbApplyItem[] = (preview?.rows ?? [])
+    .filter((r) => r.status !== "skip" && picked[r.code])
+    .map((r) => ({
+      code: r.code, code6: r.code6, name: r.name,
+      share: r.share, cost: r.cost, openedDate: r.openedDate, status: r.status,
+    }));
+
+  const apply = async () => {
+    if (busy || chosen.length === 0) return;
+    setBusy("apply");
+    try {
+      const r = (await apiPost("yjb_apply", { user_id: userId, items: chosen })) as unknown as { total: number };
+      notify(`导入 ${r.total ?? chosen.length} 条，已刷新持仓`, "ok");
+      onDone();
+    } catch (e) {
+      handleAuthLost(e, "导入失败，稍后重试");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const screen: "link" | "ready" | "preview" = preview ? "preview" : linked ? "ready" : "link";
+
+  return (
+    <Modal title="从养基宝同步" onClose={onClose}>
+      <div className="space-y-3">
+        {/* 口径：三屏都显示，写清楚只读与导入口径 */}
+        <div className="rounded-lg bg-secondary/50 p-3 text-[11px] leading-relaxed text-muted-foreground">
+          <p>只读：我们不写养基宝，也不保存你的账号密码（扫码登录，只存一个登录态 token 在服务器）。</p>
+          <p className="mt-1">导入口径和手工记一笔一致：申购费计入成本，并补一条 buy 流水。</p>
+        </div>
+
+        {loadingStatus ? (
+          <p className="text-xs text-muted-foreground">正在看连接状态…</p>
+        ) : screen === "link" ? (
+          // ---------- 第一屏：未连接（扫码授权） ----------
+          <div className="space-y-3">
+            <p className="text-xs leading-relaxed">
+              用养基宝 App 扫码授权，我们只读取持仓，不会改你在养基宝里的数据。
+            </p>
+            {statusErr && <p className="text-[11px] text-destructive">{statusErr}</p>}
+            {qrState === "idle" ? (
+              <Button className="w-full" onClick={() => void genQr()} disabled={busy === "qr"}>
+                {busy === "qr" ? "正在生成…" : "生成二维码"}
+              </Button>
+            ) : (
+              <div className="space-y-2 text-center">
+                {qr && (
+                  <img src={qr.dataUrl} alt="养基宝登录二维码"
+                    className="mx-auto block size-[220px] rounded-lg border border-border bg-white p-1" />
+                )}
+                {qrState === "waiting" && (
+                  <p className="text-xs text-muted-foreground">等待扫码…（打开养基宝 App 扫上面的码，最多等 3 分钟）</p>
+                )}
+                {qrState === "expired" && (
+                  <p className="text-xs text-amber-600">{qrMsg || "二维码过期了，重新生成一个"}</p>
+                )}
+                {qrState === "error" && (
+                  <p className="text-xs text-destructive">{qrMsg || "二维码状态取不到，重新生成一个"}</p>
+                )}
+                <Button variant="outline" size="sm" onClick={() => void genQr()} disabled={busy === "qr"}>
+                  {busy === "qr" ? "正在生成…" : "重新生成"}
+                </Button>
+              </div>
+            )}
+          </div>
+        ) : screen === "ready" ? (
+          // ---------- 第二屏：已连接 ----------
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="text-muted-foreground">已连接：</span>
+              {accounts.length > 1 ? (
+                <select
+                  className="rounded-lg border border-border bg-background px-2 py-1 text-xs"
+                  value={accountId ?? ""}
+                  onChange={(e) => setAccountId(e.target.value)}
+                  title="养基宝里读了多个账户，选一个来同步"
+                >
+                  {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              ) : (
+                <span className="font-medium">{accounts[0]?.name ?? "—"}</span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void loadPreview()} disabled={busy === "preview"}>
+                {busy === "preview" ? "正在读取…" : "读取持仓"}
+              </Button>
+              <Button variant="outline" onClick={() => void unlink()} disabled={busy === "unlink"}>
+                {busy === "unlink" ? "断开中…" : "断开连接"}
+              </Button>
+            </div>
+          </div>
+        ) : preview ? (
+          // ---------- 第三屏：预览（不写库，勾了才导） ----------
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="num">
+                新增 <span className="text-up">{preview.counts?.add ?? 0}</span>
+                {" / "}更新 <span className="text-foreground">{preview.counts?.update ?? 0}</span>
+                {" / "}跳过 <span className="text-muted-foreground">{preview.counts?.skip ?? 0}</span>
+              </span>
+              {(preview.accounts ?? []).length > 1 && (
+                <select
+                  className="rounded-lg border border-border bg-background px-2 py-1 text-[11px]"
+                  value={accountId ?? preview.account.id}
+                  onChange={(e) => { setAccountId(e.target.value); void loadPreview(e.target.value); }}
+                  title="换一个养基宝账户重新读"
+                >
+                  {(preview.accounts ?? []).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              )}
+            </div>
+            {(preview.unmapped ?? 0) > 0 && (
+              <p className="text-[11px] text-amber-600">
+                还有 {preview.unmapped} 条识别不出（字段对不上），先只同步上面这些。
+              </p>
+            )}
+            <div className="max-h-64 overflow-y-auto rounded-lg border border-border">
+              {(preview.rows ?? []).length === 0 && (
+                <p className="p-3 text-center text-xs text-muted-foreground">这个账户里没有可读的基金持仓</p>
+              )}
+              {(preview.rows ?? []).map((r) => {
+                const b = YJB_BADGE[r.status];
+                const disabled = r.status === "skip";
+                return (
+                  <label key={r.code}
+                    className={`flex items-start gap-2 border-b border-border px-2 py-1.5 last:border-b-0 ${disabled ? "opacity-60" : "cursor-pointer"}`}>
+                    <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]"
+                      checked={!!picked[r.code]} disabled={disabled}
+                      onChange={(e) => setPicked((v) => ({ ...v, [r.code]: e.target.checked }))} />
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-1">
+                        <span className="min-w-0 truncate text-[12px] font-medium" title={r.name}>{r.name}</span>
+                        <span className="num shrink-0 rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">{r.code}</span>
+                        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${b.cls}`}>{b.label}</span>
+                      </span>
+                      <span className="num mt-0.5 block text-[10px] text-muted-foreground">
+                        份额 {fmtNum(r.share, 2)} / 成本 {fmtNum(r.cost, 3)}
+                        {r.existing && (
+                          <span className="ml-1">
+                            · 现在：份额 {fmtNum(Number(r.existing.quantity), 2)} 成本 {fmtNum(Number(r.existing.cost_price), 3)}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              预览不会写库：勾选后点下面的「导入」才会落到持仓里（新增 + 更新各记一条 buy 流水）。
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void apply()} disabled={busy === "apply" || chosen.length === 0}>
+                {busy === "apply" ? "正在导入…" : `导入 ${chosen.length} 条`}
+              </Button>
+              <Button variant="outline" onClick={() => { setPreview(null); }} disabled={busy === "apply"}>
+                返回
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}
 
 // ---------------- add position ----------------
 function AddForm({ userId, onClose, onDone, notify }: {

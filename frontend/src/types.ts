@@ -213,7 +213,75 @@ export interface SettingsData {
   global?: Record<string, Record<string, number>>;
   fee?: Partial<FeeCfg>;
   watchlist?: WatchlistEntry[];
+  /** 养基宝是否已扫码连接（token 不会出现在任何响应里） */
+  yjbLinked?: boolean;
+  yjbAccounts?: YjbAccount[];
 }
+
+// ---- 养基宝同步（第三方基金记账 App）：扫码登录 → 预览（不写库）→ 用户勾选后导入 ----
+export type YjbAccount = { id: string; name: string };
+
+export type YjbStatus = {
+  ok: true;
+  linked: boolean;
+  /** 上次连接时间，如 "2026-12-01 17:20" */
+  at: string | null;
+  accounts: YjbAccount[];
+};
+
+/** 生成登录二维码：url 是 weixin.qq.com 的登录串，前端用 qrcode 渲染成图片给养基宝 App 扫 */
+export type YjbQrStart = { ok: true; id: string; url: string; hint: string };
+
+/** 轮询扫码状态：done 时后端已把 token 存好，并顺带给回账户列表 */
+export type YjbQrState = {
+  ok: true;
+  state: "pending" | "done" | "expired";
+  message?: string | null;
+  accounts?: YjbAccount[];
+};
+
+export type YjbPreviewRow = {
+  /** "f501060"（已带 f 前缀，和本项目的持仓 code 一致） */
+  code: string;
+  code6: string;
+  name: string;
+  share: number;
+  cost: number;
+  amount: number | null;
+  openedDate: string | null;
+  /** add = 本地没有；update = 本地已有（会覆盖份额/成本）；skip = 无法导入 */
+  status: "add" | "update" | "skip";
+  existing: { quantity: string | number; cost_price: string | number } | null;
+};
+
+export type YjbPreview = {
+  ok: true;
+  account: YjbAccount;
+  accounts: YjbAccount[];
+  rows: YjbPreviewRow[];
+  counts: { add: number; update: number; skip: number };
+  /** 养基宝里识别不出的条数（字段对不上时 > 0） */
+  unmapped: number;
+  rawSample?: unknown[] | null;
+};
+
+export type YjbApplyItem = {
+  code: string;
+  code6: string;
+  name: string;
+  share: number;
+  cost: number;
+  openedDate: string | null;
+  status: "add" | "update" | "skip";
+};
+
+export type YjbApplyResult = {
+  ok: true;
+  added: { code: string; name: string; quantity: string; cost_price: string }[];
+  updated: { code: string; name: string; quantity: string; cost_price: string }[];
+  skipped: { code: string; reason: string }[];
+  total: number;
+};
 
 // editable threshold fields per asset type
 export interface FieldDef { rule: string; key: string; label: string; unit?: string; integer?: boolean }
