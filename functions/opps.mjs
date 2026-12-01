@@ -688,7 +688,8 @@ export function buildOtcOpportunities({ rows = [], env = null } = {}) {
 // 口径：只用公开数据（近一年收益 / 近一年最大回撤 / 夏普 / 规模 / 费率），**不是推荐买入**，也预测不了收益。
 export const OTC_PICK_CONFIG = {
   maxIndustries: 3,       // 一次最多看三个行业，扫太多上游顶不住
-  candidatesPerIndustry: 8, // 每个行业先取 8 只算指标，挑前 3
+  candidatesPerIndustry: 6, // 每个行业先取 6 只算指标，挑前 3
+  basicLookups: 5,          // 规模/夏普/费率只给分数靠前的几只补，省上游请求
   fundsPerIndustry: 3,
   minBars: 250,           // 近一年都不到一岁的基金没有「近一年」可比
   minScaleYi: 1,          // 规模 < 1 亿单独标注（有清盘风险），但不直接丢

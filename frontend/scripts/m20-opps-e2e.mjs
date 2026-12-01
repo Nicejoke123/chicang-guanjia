@@ -488,8 +488,10 @@ if (picks?.ok) {
   ok(typeof g.line === "string" && g.line.length > 10, "参考 HTTP：有一句对比结论", (g.line ?? "").slice(0, 30));
   ok(Array.isArray(g.mine) && g.mine.length >= 1 && g.mine[0].name, "参考 HTTP：说清你持有的是哪只", JSON.stringify(g.mine?.map((m) => m.name)));
   ok(g.mine[0].ret1yPct == null || Number.isFinite(g.mine[0].ret1yPct), "参考 HTTP：你那只也有近一年收益（算不出来给 null）");
-  // 自起名「我的基金」也能靠东财正式名认出行业 → 不该走到 3 个宽基兜底
-  ok(picks.groups.length === 1 && g.industryLabel.includes("300"), "参考 HTTP：用户自己起的名字也能认出行业（沪深300）", `${picks.groups.length}/${g.industryLabel}`);
+  // 自起名「我的基金」也能靠东财正式名认出行业 → 第一个行业就是沪深300（后面可能用行业强弱补齐）
+  ok(g.industryLabel.includes("300"), "参考 HTTP：用户自己起的名字也能认出行业（沪深300 排第一组）", g.industryLabel);
+  const filler = picks.groups.find((x) => (x.mine ?? []).length === 0);
+  ok(!filler || filler.why.includes("最近 20 个交易日"), "参考 HTTP：补出来的行业要说明「按最近 20 个交易日强弱挑的」", (filler?.why ?? "").slice(0, 30));
   const f0 = g.funds?.[0];
   if (f0) {
     ok(typeof f0.code === "string" && f0.code.startsWith("f") && /^f\d{6}$/.test(f0.code), "参考 HTTP：参考基金代码带 f 前缀", f0.code);

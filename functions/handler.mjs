@@ -1352,7 +1352,12 @@ const otcIndustryOf = (key) => OTC_PICK_INDUSTRIES.find((g) => g.key === key) ??
 // 场外份额代码：6 位且不是场内 ETF/LOF（5xxxxx 沪市、15xxxx 深市）。16xxxx 的 LOF 场外也能申购，保留
 const isOtcShareCode = (code) => /^\d{6}$/.test(code) && !/^(5\d|15)/.test(code);
 // 指数基金里挑：货币/债券/QDII/FOF 不要（QDII 净值晚一天，跟场外的「今天」对不上）
-const otcPickTypeOk = (ftype) => !/货币|债券|理财|QDII|海外|FOF/.test(String(ftype ?? ""));
+const otcPickTypeOk = (ftype, name = "") => {
+  const t = String(ftype ?? "");
+  if (/货币|债券|理财|QDII|海外|FOF/.test(t)) return false;
+  // 必须是指数类：FTYPE 明说「指数」，或名字里带指数/ETF联接/联接（主动混合基金不算同行业可比的「指数基金」）
+  return /指数/.test(t) || /指数|ETF联接|联接/.test(String(name ?? ""));
+};
 // 只跟「被动型」比：增强/量化/优选/精选是主动下注，和跟踪同一个指数的被动基金不是一个比法
 const otcPickPassiveOnly = (name) => !/增强|量化|优选|精选|主动/.test(String(name ?? ""));
 // A 类排前面（长期持有申购费更低），C 类次之，其它份额（E/I/Y/F/T/D 等机构/养老金份额）最后
@@ -1400,14 +1405,14 @@ async function otcIndustryCandidates(supabase, group) {
   ]);
   const seen = new Map();
   for (const f of [...byLian, ...byName]) {
-    if (!isOtcShareCode(f.code) || !otcPickTypeOk(f.ftype) || !otcPickPassiveOnly(f.name)) continue;
+    if (!isOtcShareCode(f.code) || !otcPickTypeOk(f.ftype, f.name) || !otcPickPassiveOnly(f.name)) continue;
     if (!group.match.some((m) => f.name.includes(m))) continue;
     if (seen.has(f.code)) continue;
     seen.set(f.code, f);
   }
   return [...seen.values()]
     .sort((a, b) => shareRank(a.name) - shareRank(b.name) || a.code.localeCompare(b.code))
-    .slice(0, 8);
+    .slice(0, OTC_PICK_CONFIG.candidatesPerIndustry);
 }
 
 const pctStr = (v) => (v == null ? "--" : `${v > 0 ? "+" : ""}${v}%`);
@@ -1419,7 +1424,7 @@ async function buildOtcPickGroup(supabase, group, mineList, stat) {
     .map((x) => ({ code6: x.code6, name: x.name, navs: x.navs }));
   if (!cand.length && !mineRows.length) return null;
   stat.searched += cand.length;
-  const fill = async (list) => mapLimit(list, 4, async (f) => {
+  const fill = async (list) => mapLimit(list, 6, async (f) => {
     let navs = [];
     try {
       navs = await cachedNavs(supabase, f.code);
@@ -1432,7 +1437,7 @@ async function buildOtcPickGroup(supabase, group, mineList, stat) {
     .filter((r) => r.navs.length >= OTC_PICK_CONFIG.minBars);
   if (!rows.length) return null;
   // 规模/夏普/回撤要一次请求，只给候选里的前 8 只（自己的那只本来就有净值，不需要再花请求）
-  const allBasic = await mapLimit(rows.slice(0, OTC_PICK_CONFIG.candidatesPerIndustry + 1), 4, async (r) => ({
+  const allBasic = await mapLimit(rows.slice(0, OTC_PICK_CONFIG.basicLookups), 6, async (r) => ({
     ...r, basic: await cachedFundBasic(supabase, r.code6),
   }));
   stat.evaluated += allBasic.length;
@@ -1487,14 +1492,26 @@ async function buildOtcPickGroup(supabase, group, mineList, stat) {
   return {
     industry: group.key,
     industryLabel: group.label,
-    why: mine.length ? `你持有同行业的 ${mine.map((x) => x.name).join("、")}` : "你还没持有这个行业的场外基金，这里按同类综合分挑的",
+    why: mine.length
+      ? `你持有同行业的 ${mine.map((x) => x.name).join("、")}`
+      : "你还没持有这个行业的场外基金 —— 按最近 20 个交易日这个行业的强弱挑出来给你看看，同类里这几只数据更好",
     mine,
     funds,
     line,
   };
 }
 
-async function buildOtcPicks(supabase, { uid = null, cand = null } = {}) {
+// 用户自己涉及的行业不足 3 个时，用「最近 20 日行业强弱」补几个（趋势不是向下的才补），
+// 这样只有一只基金的用户也能看到别的行业里同类的情况 —— 和场内精选池多行业是一个意思。
+function otcFillerIndustries(market, excludeKeys = []) {
+  const skip = new Set(excludeKeys);
+  const rows = (market?.sectors ?? [])
+    .filter((x) => x?.ok && x.trend !== "down" && !skip.has(x.key))
+    .sort((a, b) => (b.rel20 ?? b.ret20 ?? -999) - (a.rel20 ?? a.ret20 ?? -999));
+  return rows.map((x) => otcIndustryOf(x.key)).filter(Boolean);
+}
+
+async function buildOtcPicks(supabase, { uid = null, cand = null, market = null } = {}) {
   const cacheKey = `otcpicks|${uid ?? ""}`;
   const hit = otcPickCache.get(cacheKey);
   if (hit && Date.now() - hit.at < OTC_PICK_TTL) return { ...hit.payload, cached: true };
@@ -1517,10 +1534,17 @@ async function buildOtcPicks(supabase, { uid = null, cand = null } = {}) {
   }
   // 先把「我持有的同行业基金」的指标算出来（用于对比那句），再去同行业里挑
   const plan = [...byIndustry.keys()].slice(0, OTC_PICK_CONFIG.maxIndustries).map(otcIndustryOf).filter(Boolean);
-  const fallback = plan.length ? [] : OTC_PICK_FALLBACK.map(otcIndustryOf).filter(Boolean);
+  // 还不够 3 个行业：先用市场里最强的几个行业补；市场数据也没有就退回三个宽基
+  const fillers = plan.length >= OTC_PICK_CONFIG.maxIndustries
+    ? []
+    : otcFillerIndustries(market, plan.map((g) => g.key)).slice(0, OTC_PICK_CONFIG.maxIndustries - plan.length);
+  const fallback = fillers.length || plan.length
+    ? fillers
+    : OTC_PICK_FALLBACK.map(otcIndustryOf).filter(Boolean);
   const groups = [];
   const stat = { searched: 0, evaluated: 0 };
-  for (const g of [...plan, ...fallback]) {
+  // 三个行业并发生成：串行时要 9 秒，并发后大约一半（行业之间没有依赖）
+  const built = await mapLimit([...plan, ...fallback], 3, async (g) => {
     const mineRaw = byIndustry.get(g.key) ?? [];
     const mineList = await mapLimit(mineRaw, 2, async (x) => {
       let navs = [];
@@ -1531,9 +1555,9 @@ async function buildOtcPicks(supabase, { uid = null, cand = null } = {}) {
       }
       return { code6: x.pure, code: x.code, name: x.name, navs };
     });
-    const group = await buildOtcPickGroup(supabase, g, mineList, stat).catch(() => null);
-    if (group) groups.push(group);
-  }
+    return buildOtcPickGroup(supabase, g, mineList, stat).catch(() => null);
+  });
+  for (const g of built) if (g) groups.push(g);
   const payload = {
     ok: groups.length > 0,
     groups,
@@ -1572,7 +1596,8 @@ async function otcOpportunitiesPayload(supabase, { scope = "mine", uid = null } 
       note: "持仓和自选里还没有场外基金 —— 去「持仓」加一笔，或到「看盘」搜基金代码（f 开头）加进自选。",
     };
   }
-  const [navPairs, market, breadth, picks] = await Promise.all([
+  const market = await marketSnapshot(supabase).catch(() => null);
+  const [navPairs, breadth, picks] = await Promise.all([
     mapLimit(cand, 3, async (x) => {
       try {
         return [x.code, await cachedNavs(supabase, x.pure)];
@@ -1580,9 +1605,8 @@ async function otcOpportunitiesPayload(supabase, { scope = "mine", uid = null } 
         return [x.code, []];
       }
     }),
-    marketSnapshot(supabase).catch(() => null),
     breadthSnapshot(supabase).catch(() => null),
-    buildOtcPicks(supabase, { uid, cand }).catch(() => null),
+    buildOtcPicks(supabase, { uid, cand, market }).catch(() => null),
   ]);
   const navsByCode = Object.fromEntries(navPairs);
   const rows = cand.map((x) => ({ code: x.code, name: x.name, navs: navsByCode[x.code] ?? [] }));
