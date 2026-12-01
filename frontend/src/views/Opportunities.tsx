@@ -16,7 +16,7 @@ import { fmtNum, fmtPct } from "../shared";
 import type {
   OpportunityChannel, OpportunityEnv, OpportunityGate, OpportunityItem, OpportunityOtcMetrics,
   OpportunityPayload, OpportunityPicks, OpportunityScope, OpportunityTone, OpportunityType,
-  OpportunityTypeKey, OtcPickFund, OtcPickGroup, WatchlistEntry,
+  OpportunityTypeKey, OtcPickFund, OtcPickGroup, OtcSellBoard, PickSignal, WatchlistEntry,
 } from "../types";
 
 const SCOPE_KEY = "opps:scope";
@@ -388,16 +388,7 @@ function PickGroupCard({ g, index, inWatch, watchReady, onToggleWatch, onGotoWat
 
       <p className="mt-1 text-[11px] leading-relaxed">{g.why}</p>
 
-      {signals.length > 0 && (
-        <div className="mt-1.5 flex flex-wrap items-center gap-1">
-          {signals.map((x, k) => (
-            <span key={`${k}-${x.label}`} className="rounded bg-secondary/60 px-1.5 py-0.5 text-[10px]">
-              <span className="text-muted-foreground">{x.label}</span>{" "}
-              <span className={`num ${toneText(x.tone)}`}>{x.value}</span>
-            </span>
-          ))}
-        </div>
-      )}
+      <SignalChips signals={signals} className="mt-1.5" />
 
       {mine.length > 0 && (
         <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
@@ -431,13 +422,96 @@ function PickGroupCard({ g, index, inWatch, watchReady, onToggleWatch, onGotoWat
   );
 }
 
+/** 板块指标 chips：买侧 / 卖侧共用同一套样式（label 灰、value 按 tone 上色） */
+function SignalChips({ signals, className = "" }: { signals: PickSignal[]; className?: string }) {
+  if (signals.length === 0) return null;
+  return (
+    <div className={`flex flex-wrap items-center gap-1 ${className}`}>
+      {signals.map((x, k) => (
+        <span key={`${k}-${x.label}`} className="rounded bg-secondary/60 px-1.5 py-0.5 text-[10px]">
+          <span className="text-muted-foreground">{x.label}</span>{" "}
+          <span className={`num ${toneText(x.tone)}`}>{x.value}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** 该减的板块：一张卡一个板块（竖排单列，这是要动手的事，比参考清单更显眼） */
+function SellBoardCard({ b, onGotoWatch }: { b: OtcSellBoard; onGotoWatch: (code: string) => void }) {
+  const mine = (b.mine ?? []).slice(0, 3);
+  return (
+    <article className="card-lift anim-rise rounded-xl border border-border bg-card p-3 lg:p-4">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="min-w-0 truncate text-sm font-medium">{b.industryLabel || b.industry}</span>
+        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${TONE_CHIP[b.stateTone]}`}
+          title={`板块节点：${b.stateLabel}`}>
+          {b.stateLabel}
+        </span>
+        {b.group && <span className="shrink-0 text-[10px] text-muted-foreground/70">{b.group}</span>}
+      </div>
+
+      <p className="mt-1 text-[11px] leading-relaxed">{b.why}</p>
+
+      <SignalChips signals={b.signals ?? []} className="mt-1.5" />
+
+      {mine.length > 0 && (
+        <div className="mt-1.5 space-y-0.5">
+          <p className="text-[10px] text-muted-foreground">你持有：</p>
+          {mine.map((m) => (
+            <div key={m.code} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className="min-w-0 truncate text-[11px] text-foreground/80" title={m.name}>{m.name}</span>
+              {m.ret1yPct != null && (
+                <span className={`num shrink-0 text-[10px] ${chgCls(m.ret1yPct)}`} title="近一年收益（净值口径）">
+                  {fmtPct(m.ret1yPct)}
+                </span>
+              )}
+              {m.code && (
+                <Button size="xs" variant="outline" className="ml-auto shrink-0"
+                  onClick={() => onGotoWatch(m.code)} title={`去看 ${m.name} 的净值走势`}>
+                  看盘 →
+                </Button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {b.action && (
+        <p className={`mt-1.5 text-[11px] leading-relaxed ${toneText(b.stateTone)}`} title="动作建议：先按这个顺序做，别一次全砍">
+          → {b.action}
+        </p>
+      )}
+    </article>
+  );
+}
+
+/** 卖出侧小区块：「该减的板块」；只提醒自己持有的板块 —— sells 为空时整块（含小标题）不渲染 */
+function SellBoards({ sells, onGotoWatch }: {
+  sells: OtcSellBoard[];
+  onGotoWatch: (code: string) => void;
+}) {
+  if (sells.length === 0) return null;
+  return (
+    <section className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+        <h4 className="text-[13px] font-semibold">该减的板块</h4>
+        <span className="text-[10px] text-muted-foreground">只提醒你自己持有的板块</span>
+      </div>
+      <div className="space-y-2">
+        {sells.map((b, i) => <SellBoardCard key={`${b.industry}-${i}`} b={b} onGotoWatch={onGotoWatch} />)}
+      </div>
+    </section>
+  );
+}
+
 /** 块标题：标题 + 一句口径（两块共用，空状态也保留这一块） */
 function PicksHeader() {
   return (
     <div className="flex flex-wrap items-baseline justify-between gap-1.5">
       <h3 className="text-sm font-semibold">按板块看场外</h3>
       <span className="text-[10px] text-muted-foreground">
-        板块到了可以补仓的节点，再从同板块里挑几只数据更好的 —— 先加自选盯着，别急着买
+        板块到了可以开仓 / 补仓的节点，再从同板块里挑几只数据更好的 —— 先加自选盯着，别急着买
       </span>
     </div>
   );
@@ -452,11 +526,14 @@ function PicksBlock({ picks, inWatch, watchReady, onToggleWatch, onGotoWatch }: 
   onGotoWatch: (code: string) => void;
 }) {
   const groups = picks.groups ?? [];
+  const sells = picks.sells ?? [];
   if (!picks.ok || groups.length === 0) {
     // 这是用户明确要的功能位：没数据也留一块虚线卡说明「现在为什么没得看」，不整块消失
+    // （买侧没得看的时候，卖出侧提醒照样要显示 —— 该减的板块和有没有买点无关）
     return (
       <section className="space-y-2">
         <PicksHeader />
+        <SellBoards sells={sells} onGotoWatch={onGotoWatch} />
         <div className="rounded-xl border border-dashed border-border bg-card p-3">
           <p className="text-[11px] leading-relaxed text-muted-foreground">
             {picks.note || "现在没有可以按板块参考的场外基金 —— 先把持仓或自选里的场外基金加几只。"}
@@ -478,6 +555,9 @@ function PicksBlock({ picks, inWatch, watchReady, onToggleWatch, onGotoWatch }: 
           <span className="min-w-0 text-[11px] leading-relaxed text-muted-foreground">{picks.gate.text}</span>
         </div>
       )}
+
+      {/* 该减的板块排在最前面（买侧卡片之前）：要动手的事先看到 */}
+      <SellBoards sells={sells} onGotoWatch={onGotoWatch} />
 
       <div className="grid items-start gap-2.5 lg:grid-cols-2">
         {groups.map((g, i) => (

@@ -1103,6 +1103,8 @@ export type OtcPickGroup = {
   group?: string;
   /** 板块层面的节点判定 */
   state: BoardState;
+  /** 你手上有没有这个板块（后端据此把 stateLabel 说成「可开仓」/「可补仓」） */
+  holds?: boolean;
   /** 「可以补仓·超跌了」/「可以补仓·打折定投」/「趋势还在」/「先别动」 */
   stateLabel: string;
   stateTone: OpportunityTone;
@@ -1127,11 +1129,38 @@ export type OtcPickGroup = {
   line: string;
 };
 
+/** 卖出侧：该减 / 该卖的板块（只提醒你自己持有的板块） */
+export type BoardSellState = "exit" | "reduce";
+
+export type OtcSellBoard = {
+  /** 行业 key，如 "baijiu" */
+  industry: string;
+  /** 板块名，如「白酒」 */
+  industryLabel: string;
+  /** 大类，如「医药消费」 */
+  group?: string;
+  state: BoardSellState;
+  /** 「趋势坏了 · 该减」/「走弱了 · 先减一点」/「涨到高位 · 分批减」 */
+  stateLabel: string;
+  /** 实际只会给 down / neutral */
+  stateTone: OpportunityTone;
+  /** 板块级理由，如「板块跌破 60/120 日均线、中期斜率转负」 */
+  why: string;
+  /** 复用买侧的板块指标 chips */
+  signals: PickSignal[];
+  /** 一句动作建议，如「跌破 60 日线就别再补了，先减一半，剩下的看 120 日线」 */
+  action: string;
+  /** 你持有的同板块基金（可能为空数组） */
+  mine: { code: string; name: string; ret1yPct: number | null; maxDrawdownPct: number | null; scaleYi: number | null }[];
+};
+
 export type OpportunityPicks = {
   /** false = 板块清单没取到（groups 为空、note 说明原因）—— 页面照样留这块，显示 note 一句话 */
   ok: boolean;
-  /** 已按「到位程度」排序，最多 3 个，state 只会是 dip / dca / trendhold */
+  /** 买侧：已按「到位程度」排序，最多 3 个，state 只会是 dip / dca / trendhold */
   groups: OtcPickGroup[];
+  /** 卖出侧：该减 / 该卖的板块（只含你自己持有的板块）；可能为空数组，空则整块不渲染 */
+  sells: OtcSellBoard[];
   /** 大盘闸门提醒（可能 null）：「闸门不让开新仓，先加自选别急着买」 */
   gate: { label: string; text: string; tone: OpportunityTone } | null;
   universe: { industries: number; searched: number; evaluated: number };

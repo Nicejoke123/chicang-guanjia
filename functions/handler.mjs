@@ -26,6 +26,7 @@ import {
   OPP_TYPES, OPP_CONFIG, buildOpportunities, buildEnv,
   OPP_TYPES_OTC, OPP_CONFIG_OTC, buildOtcOpportunities,
   OTC_PICK_CONFIG, rankOtcPickFunds, OTC_BOARD_CONFIG, otcBoardState, otcBoardGap,
+  otcBoardActionLabel, otcFundActionLabel, otcBoardSellState,
 } from "./opps.mjs";
 
 const json = (body, status = 200) =>
@@ -1584,18 +1585,74 @@ async function buildOtcBoards(supabase, { uid = null, cand = null, market = null
     });
     const group = await buildOtcPickGroup(supabase, g, mineList, stat).catch(() => null);
     if (!group) return null;
+    // 手上没有这个板块 = 开仓；有 = 补仓（两种说法，不然「补仓」会让人以为自己已经买了）
+    const holds = (group.mine ?? []).length > 0;
     return {
-      ...group, group: b.group, state: b.state, stateLabel: b.stateLabel, stateTone: b.stateTone,
-      priority: b.priority, signals: b.signals, boardWhy: b.why,
+      ...group,
+      group: b.group,
+      state: b.state,
+      stateLabel: otcBoardActionLabel(b.state, holds),
+      stateTone: b.stateTone,
+      holds,
+      priority: b.priority,
+      signals: b.signals,
+      boardWhy: b.why,
+      funds: (group.funds ?? []).map((f) => ({
+        ...f,
+        verdictLabel: otcFundActionLabel(f.verdict, holds) ?? f.verdictLabel,
+      })),
     };
   });
 
-  const groups = built.filter(Boolean).map((g) => ({ ...g, why: g.boardWhy, boardWhy: undefined }));
+  // ---- 卖出侧：只提醒你自己持有的板块 ----
+  // 「板块要卖出的也提醒下」：没买的东西不需要让你卖，所以这里只扫 byIndustry 里有的板块。
+  const sells = [];
+  for (const b of otcBoardUniverse(market ?? {})) {
+    const held = byIndustry.get(b.key);
+    if (!held || !held.length) continue;
+    const st = otcBoardSellState(b.t);
+    if (!st) continue;
+    const mine = await mapLimit(held, 3, async (x) => {
+      let navs = [];
+      try {
+        navs = await cachedNavs(supabase, x.pure);
+      } catch {
+        navs = [];
+      }
+      const [q] = rankOtcPickFunds([{ code6: x.pure, name: x.name, navs, basic: null }], { limit: 1 });
+      return {
+        code: x.code, name: x.name,
+        ret1yPct: q?.ret1yPct ?? null, maxDrawdownPct: q?.maxDrawdownPct ?? null, scaleYi: null,
+      };
+    });
+    sells.push({
+      industry: b.key,
+      industryLabel: b.name,
+      group: b.group,
+      state: st.state,
+      stateLabel: st.stateLabel,
+      stateTone: st.stateTone,
+      why: st.why,
+      action: st.action,
+      signals: st.signals,
+      priority: st.priority,
+      mine,
+    });
+  }
+  sells.sort((a, b) => b.priority - a.priority);
+
+  const groups = built.filter(Boolean).map((g) => ({
+    ...g,
+    why: g.holds
+      ? g.boardWhy
+      : `${g.boardWhy}（你手上没有这个板块的基金，所以这是开仓不是补仓）`,
+    boardWhy: undefined,
+  }));
   const gate = env?.regime
     ? {
       label: env.regime.gateLabel ?? "未知",
       text: env.regime.gate === "pause"
-        ? "大盘闸门：暂停开新仓 —— 到补仓节点也别急着买，先加自选盯着。"
+        ? "大盘闸门：暂停开新仓 —— 就算板块到了开仓 / 补仓的节点也别急着买，先加自选盯着。"
         : env.regime.gate === "caution"
           ? "大盘还在修复：可以小仓分批，别一次打满。"
           : "大盘没大问题：按计划分批就行，别追离均线太远的。",
@@ -1606,12 +1663,13 @@ async function buildOtcBoards(supabase, { uid = null, cand = null, market = null
   const payload = {
     ok: groups.length > 0,
     groups,
+    sells: sells.slice(0, 3).map(({ priority, ...rest }) => rest),
     gate,
     universe: { industries: groups.length, searched: stat.searched, evaluated: stat.evaluated },
     note: groups.length
       ? (fellBack
-        ? "今天 22 个板块都还没到补仓节点 —— 下面两个是「最接近」的，标着「先别动」，可以点「加自选」等它跌到位。不是推荐买入。"
-        : "板块到了可以补仓的节点，再从同板块里按近一年收益 / 最大回撤 / 夏普 / 规模挑了几只被动指数基金 —— 只是候选，不是推荐买入，也不预测收益；点「加自选」先盯着，等真正想动手时再比。"
+        ? "今天 22 个板块都还没到开仓 / 补仓的节点 —— 下面两个是「最接近」的，标着「先别动」，可以点「加自选」等它跌到位。不是推荐买入。"
+        : "板块到了可以开仓 / 补仓的节点，再从同板块里按近一年收益 / 最大回撤 / 夏普 / 规模挑了几只被动指数基金 —— 只是候选，不是推荐买入，也不预测收益；点「加自选」先盯着，等真正想动手时再比。"
           + (near.length ? "标「先别动」的是今天离补仓位最近的几个，还没到位，只适合加自选盯着。" : ""))
       : market
         ? "今天 22 个板块（4 宽基 + 18 行业）都还没到补仓节点 —— 回撤不够深、或者趋势还坏着；等跌到位页面会自己列出来。"

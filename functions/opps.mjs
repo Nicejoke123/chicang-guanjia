@@ -747,11 +747,18 @@ export const OTC_BOARD_CONFIG = {
 };
 
 const boardTone = (state) => (state === "dip" ? "down" : state === "watch" ? "neutral" : "up");
-const boardLabel = (state) =>
-  state === "dip" ? "可以补仓 · 超跌了"
-    : state === "dca" ? "可以补仓 · 打折定投"
-      : state === "trendhold" ? "趋势还在 · 回调可接"
-        : "先别动";
+
+/**
+ * 板块节点徽标。同一档要分两种说法：你手上**没有**这个板块的基金 → 这是「开仓」；
+ * 已经有 → 才是「补仓」。场外既能开仓也能补仓，别把开仓说成补仓。
+ */
+export function otcBoardActionLabel(state, holds = false) {
+  if (state === "dip") return holds ? "超跌了 · 可补仓" : "超跌了 · 可开仓";
+  if (state === "dca") return holds ? "打折了 · 可补仓" : "打折了 · 可开仓";
+  if (state === "trendhold") return holds ? "趋势还在 · 继续拿" : "趋势还在 · 可开新仓";
+  return "先别动";
+}
+const boardLabel = (state) => otcBoardActionLabel(state, true);
 
 /**
  * 板块指数（trendOf 的结果）→ 补仓节点判定。
@@ -820,6 +827,65 @@ export function otcBoardState(t) {
 }
 
 /**
+ * 板块卖出侧提醒：只看**你手上有的板块**（没买的东西不需要让你卖）。
+ * - exit：趋势已经破坏（跌破 60 日线、120 日线，中期斜率还在往下）→ 该减，别再加；
+ * - reduce：趋势转弱（跌破 20 日线且 60 日线开始下压），或者涨到高位超买（离一年高点不到 2%、RSI ≥ 78）→ 先减一点。
+ * 卖出侧永远比买入侧保守：宁可说「先减一点」，不说「清仓」。
+ */
+export function otcBoardSellState(t) {
+  if (!t || t.ok === false) return null;
+  const { trend, dd250, rsi14, above20, above60, above120, slope60 } = t;
+  const dd = dd250 ?? null;
+  const rsi = rsi14 ?? null;
+  const distMa60 = t.ma60 && t.close ? Number(((t.close / t.ma60 - 1) * 100).toFixed(1)) : null;
+  const signals = [
+    { label: "近一年回撤", value: dd == null ? "--" : `${dd}%`, tone: "down" },
+    { label: "RSI", value: rsi == null ? "--" : String(rsi), tone: rsi != null && rsi >= 70 ? "up" : rsi != null && rsi <= 38 ? "down" : "neutral" },
+    { label: "距60日线", value: distMa60 == null ? "--" : `${distMa60 > 0 ? "+" : ""}${distMa60}%`, tone: distMa60 == null ? "neutral" : distMa60 > 0 ? "up" : "down" },
+    { label: "20日", value: t.ret20 == null ? "--" : `${t.ret20 > 0 ? "+" : ""}${t.ret20}%`, tone: (t.ret20 ?? 0) > 0 ? "up" : "down" },
+    { label: "60日", value: t.ret60 == null ? "--" : `${t.ret60 > 0 ? "+" : ""}${t.ret60}%`, tone: (t.ret60 ?? 0) > 0 ? "up" : "down" },
+  ];
+
+  // 趋势破坏：三条均线全丢 + 中期斜率明显下压
+  if (trend === "down" && above60 === false && above120 === false && (slope60 ?? 0) < -0.5) {
+    return {
+      state: "exit",
+      stateLabel: "趋势坏了 · 该减",
+      stateTone: "down",
+      priority: Number((100 + Math.abs(slope60 ?? 0) + Math.abs(dd ?? 0) / 2).toFixed(2)),
+      why: `板块跌破 60 日和 120 日均线，中期斜率 ${slope60 ?? "--"}%（还在往下）—— 这不叫回调，是趋势走坏了`,
+      action: "别再往里补了：先减一半，剩下的看它能不能重新站回 60 日线；站不回来就继续减",
+      signals,
+    };
+  }
+  // 涨到高位：离一年高点很近但 RSI 已经超买 → 分批止盈，不是让你清仓
+  if (trend === "up" && (rsi ?? 0) >= 78 && (dd ?? -99) >= -2) {
+    return {
+      state: "reduce",
+      stateLabel: "涨到高位 · 分批减",
+      stateTone: "neutral",
+      priority: Number((80 + (rsi ?? 0) - 70).toFixed(2)),
+      why: `板块离一年高点只剩 ${Math.abs(dd ?? 0).toFixed(1)}%，RSI ${rsi} 已经超买 —— 涨得急的时候先落一部分，比事后后悔强`,
+      action: "分批止盈：先减 1/3，剩下的按 20 日线跟，跌破 20 日线再减一档",
+      signals,
+    };
+  }
+  // 趋势转弱：跌破 20 日线且 60 日线开始下压
+  if (trend === "down" || (above20 === false && (slope60 ?? 0) < 0)) {
+    return {
+      state: "reduce",
+      stateLabel: "走弱了 · 先减一点",
+      stateTone: "neutral",
+      priority: Number((70 + Math.abs(slope60 ?? 0)).toFixed(2)),
+      why: `板块已经跌破 20 日线、60 日线斜率 ${slope60 ?? "--"}% 转平或下压 —— 结构在变弱`,
+      action: "先把浮盈落一部分，别再补；等它重新站上 20 日线再考虑加回来",
+      signals,
+    };
+  }
+  return null;
+}
+
+/**
  * 板块离「最近的一个补仓节点」还差多远（0 = 已经到了）。单位大致是「几个百分点 / 几个 RSI 点」，
  * 只用来给「还没到位」的板块排序（先看谁最接近），不参与任何阈值判定。
  */
@@ -851,6 +917,15 @@ export function otcShareClass(name) {
   if (/(ETF|LOF|QDII|FOF)\s*$/.test(n)) return "";
   const tail = n.match(/([A-Z])\s*$/);
   return tail ? tail[1] : "";
+}
+
+/** 单只基金的位置徽标：没持仓时把「补仓」改成「开仓」（同一档，两种说法） */
+export function otcFundActionLabel(verdict, holds = false) {
+  if (holds) return null;
+  if (verdict === "dip") return "超跌 · 可开仓";
+  if (verdict === "dca") return "打折 · 可开仓";
+  if (verdict === "trendhold") return "趋势还在";
+  return null;
 }
 
 /** 把一组基金的综合分换成「同类百分位」（100 = 同类最好，0 = 最差），评级也按百分位给 */

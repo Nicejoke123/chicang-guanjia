@@ -5,7 +5,7 @@ import {
   OPP_TYPES, OPP_CONFIG, oppMetrics, evalOpportunity, buildOpportunities, buildEnv,
   OPP_TYPES_OTC, OPP_CONFIG_OTC, otcMetrics, evalOtcOpportunity, buildOtcOpportunities, OTC_RR_NOTE,
   OTC_PICK_CONFIG, otcShareClass, otcQualityScore, otcPickReasons, applyOtcPercentiles, rankOtcPickFunds,
-  OTC_BOARD_CONFIG, otcBoardState, otcBoardGap,
+  OTC_BOARD_CONFIG, otcBoardState, otcBoardGap, otcBoardSellState, otcBoardActionLabel, otcFundActionLabel,
 } from "../../functions/opps.mjs";
 import { buildReview } from "../../functions/watch.mjs";
 
@@ -477,7 +477,7 @@ const tFar = { ok: true, trend: "up", dd250: -2.0, rsi14: 62, above60: true, ret
 const tWatch = { ok: true, trend: "range", dd250: -5, rsi14: 52, above60: false, ret20: 0.2, ret60: -1, ma60: 1, close: 0.97, slope60: 0 };
 
 const sDip = otcBoardState(tDip);
-ok(sDip?.state === "dip" && sDip.stateLabel.includes("可以补仓"), "板块判定：回撤 22% + RSI 31 → 超跌补仓", `${sDip?.state}/${sDip?.stateLabel}`);
+ok(sDip?.state === "dip" && sDip.stateLabel.includes("超跌"), "板块判定：回撤 22% + RSI 31 → 超跌那一档", `${sDip?.state}/${sDip?.stateLabel}`);
 ok(sDip.stateTone === "down", "板块判定：超跌徽标用下跌色（别用好听的颜色）", sDip.stateTone);
 ok(sDip.signals.length === 5 && sDip.signals.every((x) => x.label && typeof x.value === "string" && ["up", "down", "neutral"].includes(x.tone)),
   "板块判定：信号 5 个，label/value/tone 都给全", String(sDip.signals?.length));
@@ -485,7 +485,7 @@ ok(sDip.signals.some((x) => x.label.includes("回撤")) && sDip.signals.some((x)
 ok(sDip.why.includes("回撤") && sDip.why.includes("超卖"), "板块判定：超跌的理由要写清回撤和超卖，不是「建议买入」", sDip.why.slice(0, 24));
 
 const sDca = otcBoardState(tDca);
-ok(sDca?.state === "dca" && sDca.stateLabel.includes("打折"), "板块判定：趋势向上但跌破 MA60 3.3% → 打折定投", `${sDca?.state}/${sDca?.stateLabel}`);
+ok(sDca?.state === "dca" && sDca.stateLabel.includes("打折"), "板块判定：趋势向上但跌破 MA60 3.3% → 打折那一档", `${sDca?.state}/${sDca?.stateLabel}`);
 const sHold = otcBoardState(tHold);
 ok(sHold?.state === "trendhold", "板块判定：站上 MA60 但只有 +1.7%、RSI 58 → 趋势还在", String(sHold?.state));
 ok(sDip.priority > sDca.priority && sDca.priority > sHold.priority, "板块判定：超跌 > 打折 > 趋势还在（越到位越靠前）", `${sDip.priority}/${sDca.priority}/${sHold.priority}`);
@@ -499,6 +499,31 @@ ok(otcBoardState({ ok: false }) === null && otcBoardState(null) === null, "板�
 ok(otcBoardGap(tDip) === 0, "板块距离：已到位的板块 gap = 0", String(otcBoardGap(tDip)));
 ok(otcBoardGap(tFar) > otcBoardGap(tHold), "板块距离：离补仓位越远 gap 越大", `${otcBoardGap(tFar)} vs ${otcBoardGap(tHold)}`);
 ok(otcBoardGap({ ok: false }) === Infinity, "板块距离：取不到行情给 Infinity（排最后）");
+
+// ---------- 开仓 / 补仓两种说法 ----------
+ok(otcBoardActionLabel("dip", false).includes("开仓") && otcBoardActionLabel("dip", true).includes("补仓"),
+  "板块徽标：没持仓说「可开仓」、有持仓说「可补仓」", `${otcBoardActionLabel("dip", false)} / ${otcBoardActionLabel("dip", true)}`);
+ok(otcBoardActionLabel("dca", false).includes("开仓") && otcBoardActionLabel("dca", true).includes("补仓"), "板块徽标：打折同样是开仓/补仓两种说法");
+ok(otcBoardActionLabel("trendhold", false).includes("开新仓") && otcBoardActionLabel("trendhold", true).includes("继续拿"),
+  "板块徽标：趋势还在 —— 没持仓是开新仓，有持仓是继续拿", `${otcBoardActionLabel("trendhold", false)} / ${otcBoardActionLabel("trendhold", true)}`);
+ok(otcBoardActionLabel("watch", false) === "先别动" && otcBoardActionLabel("watch", true) === "先别动", "板块徽标：先别动不分持仓");
+ok(otcFundActionLabel("dip", false) === "超跌 · 可开仓" && otcFundActionLabel("dip", true) === null,
+  "基金徽标：没持仓时把「补仓」改成「开仓」，有持仓时保持原样");
+ok(otcFundActionLabel("none", false) === null, "基金徽标：没有位置的基金不加开仓字样");
+
+// ---------- 卖出侧：板块该减/该卖 ----------
+const sExit = otcBoardSellState({ ok: true, trend: "down", dd250: -30, rsi14: 32, above20: false, above60: false, above120: false, ret20: -8, ret60: -20, ma60: 1, close: 0.82, slope60: -1.2 });
+ok(sExit?.state === "exit" && sExit.stateLabel.includes("该减"), "卖出侧：跌破 60/120 日线且斜率明显下压 → 该减", `${sExit?.state}/${sExit?.stateLabel}`);
+ok(sExit.action.includes("别再往里补") || sExit.action.includes("减一半"), "卖出侧：给的是分批动作，不是「清仓」", sExit.action.slice(0, 20));
+ok(sExit.signals.length === 5 && sExit.signals.every((x) => x.label && typeof x.value === "string"), "卖出侧：信号 5 个且都给全");
+const sHot = otcBoardSellState({ ok: true, trend: "up", dd250: -1.2, rsi14: 81, above20: true, above60: true, above120: true, ret20: 6, ret60: 18, ma60: 1, close: 1.15, slope60: 0.9 });
+ok(sHot?.state === "reduce" && sHot.stateLabel.includes("分批减"), "卖出侧：离高点不到 2% 且 RSI 81 → 涨到高位分批减", `${sHot?.state}/${sHot?.stateLabel}`);
+const sWeak = otcBoardSellState({ ok: true, trend: "down", dd250: -12, rsi14: 45, above20: false, above60: true, above120: true, ret20: -3, ret60: 2, ma60: 1, close: 1.02, slope60: -0.05 });
+ok(sWeak?.state === "reduce" && sWeak.stateLabel.includes("先减一点"), "卖出侧：跌破 20 日线且 60 日线转平 → 先减一点", `${sWeak?.state}/${sWeak?.stateLabel}`);
+ok(otcBoardSellState({ ok: true, trend: "up", dd250: -5, rsi14: 58, above20: true, above60: true, above120: true, ret20: 1, ret60: 9, ma60: 1, close: 1.1, slope60: 0.4 }) === null,
+  "卖出侧：结构没坏、也没超买 → 不给卖出提醒（别天天喊跑）");
+ok(otcBoardSellState({ ok: false }) === null && otcBoardSellState(null) === null, "卖出侧：取不到行情给 null");
+ok(sExit.priority > sWeak.priority && sExit.priority > sHot.priority, "卖出侧：趋势坏了排最前", `${sExit.priority}/${sWeak.priority}/${sHot.priority}`);
 
 // ============ 10) 场外「按板块看」HTTP ============
 const pickUser = (await post("create_user", { name: `板块${Date.now()}` })).body.user.id;
@@ -540,6 +565,17 @@ if (picks?.ok) {
   const pk2 = await get("opportunities", { scope: "mine", channel: "otc", user_id: pickUser });
   ok(pk2.body?.picks?.cached === true, "板块 HTTP：一分钟内第二次请求走缓存");
 }
+ok(Array.isArray(picks?.sells), "卖出 HTTP：sells 一定是数组（空也要给）", typeof picks?.sells);
+for (const x of picks?.sells ?? []) {
+  ok(typeof x.industryLabel === "string" && typeof x.why === "string" && typeof x.action === "string",
+    "卖出 HTTP：板块名 / 理由 / 动作三样齐全", x.industryLabel);
+  ok(["exit", "reduce"].includes(x.state) && typeof x.stateLabel === "string" && ["down", "neutral"].includes(x.stateTone),
+    "卖出 HTTP：卖出态只有 exit / reduce，且徽标由后端给足", `${x.state}/${x.stateLabel}/${x.stateTone}`);
+  ok(Array.isArray(x.mine) && x.mine.length >= 1, "卖出 HTTP：卖出板块一定带「你持有哪只」", String(x.mine?.length));
+  ok(Array.isArray(x.signals) && x.signals.length >= 4, "卖出 HTTP：板块信号齐全", String(x.signals?.length));
+}
+ok((picks?.sells ?? []).length <= 3, "卖出 HTTP：最多 3 个板块", String((picks?.sells ?? []).length));
+
 const ex = await get("opportunities", { scope: "pool", channel: "exchange", user_id: pickUser });
 ok(ex.body?.picks == null, "板块 HTTP：场内回包不带 picks（按板块看只在场外）");
 const poolOtc = await get("opportunities", { scope: "pool", channel: "otc", user_id: pickUser });
