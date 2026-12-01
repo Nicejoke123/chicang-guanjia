@@ -441,3 +441,243 @@ export function buildEnv({ market = null, breadth = null } = {}) {
     hot,
   };
 }
+
+// ==================== 场外（场外基金）口径 ====================
+// 场外基金没有盘口、没有量能、没有分钟行情：涨停突破、资金异动、做 T 窗口这些都不成立。
+// 只能用「每日净值」看：净值相对均线的偏离、回撤、连涨连跌、长期趋势有没有坏。
+// 所以场外只有三类，而且都强调「按计划分批、按净值成交、别用日内思路」。
+export const OPP_TYPES_OTC = [
+  {
+    key: "dca", label: "打折定投", tone: "up",
+    desc: "长期趋势向上的基金，净值跌到 60 日均线下方 —— 同样一笔定投能买到更多份额",
+    action: "按原定投计划分 2–3 次加，别一次打满；跌破前低再重新评估趋势是不是坏了",
+  },
+  {
+    key: "dip", label: "超跌补仓", tone: "neutral",
+    desc: "从近一年高点回撤超过 12%、RSI 进超卖区 —— 抛压在释放，但趋势未必已经转好",
+    action: "小仓分批补，不要一次摊平；场外 15:00 前申购按当日净值确认",
+  },
+  {
+    key: "trendhold", label: "趋势持有", tone: "up",
+    desc: "净值在 60 日均线上方、20 日均线也没掉头 —— 趋势没坏，按计划持有或继续定投",
+    action: "继续按计划持有/定投；跌破 60 日均线再考虑减仓",
+  },
+];
+
+export const OPP_CONFIG_OTC = {
+  maxItems: 8,
+  minScore: 55,
+  minBars: 120, // 净值不足 120 个交易日（约半年）看不出趋势
+  dca: { devMaxPct: -1.5, devMinPct: -12, slopeMa60MinPct: -0.5, rsiMax: 62 },
+  dip: { drawdownMinPct: 12, rsiMax: 38 },
+  trendhold: { devMa60MinPct: 0, slopeMa20MinPct: -0.3, rsiMax: 78 },
+  grade: { a: 76, b: 62 },
+};
+
+const OTC_TYPE_ORDER = ["dip", "dca", "trendhold"];
+// 场外没有盘中止损（只能按净值申赎），所以盈亏比不能拿「3% 止损」去算，否则一堆 10 倍以上的假数字：
+// 目标最多算到 +15%，认错按至少 -4% 估。这是粗口径，只用来横向比较，别当精确值。
+export const OTC_RR_NOTE = "场外只能按净值申赎、没有盘中止损：盈亏比按「目标最多 +15%、认错按至少 -4%」粗估，只用来看相对值";
+
+function otcRiskReward(nav, target, stop) {
+  if (target == null || !Number.isFinite(nav) || !Number.isFinite(stop)) return null;
+  const capped = Math.min(target, nav * 1.15);
+  const reward = capped - nav;
+  const risk = Math.max(nav - stop, nav * 0.04);
+  if (!(reward > 0) || !(risk > 0)) return null;
+  return r2(reward / risk);
+}
+
+/** 场外基金指标：navs = [{date, nav, pct}]（旧→新）；不足 120 根返回 null */
+export function otcMetrics({ navs = [] } = {}) {
+  const list = (Array.isArray(navs) ? navs : []).filter((d) => Number.isFinite(d?.nav) && d.nav > 0);
+  if (list.length < OPP_CONFIG_OTC.minBars) return null;
+  const n = list.length;
+  const closes = list.map((d) => d.nav);
+  const nav = closes[n - 1];
+  const prev = closes[n - 2];
+  const ma20 = smaAt(closes, n - 1, 20);
+  const ma60 = smaAt(closes, n - 1, 60);
+  const ma20Prev = smaAt(closes, n - 21, 20);
+  const ma60Prev = smaAt(closes, n - 21, 60);
+  const rsi = rsiSeries(closes, 14)[n - 1];
+  const high250 = Math.max(...list.slice(-250).map((d) => d.nav));
+  const low60 = Math.min(...list.slice(-60).map((d) => d.nav));
+  let upDays = 0;
+  let downDays = 0;
+  for (let i = n - 1; i > 0; i--) {
+    if (closes[i] > closes[i - 1]) { if (downDays) break; upDays++; }
+    else if (closes[i] < closes[i - 1]) { if (upDays) break; downDays++; }
+    else break;
+  }
+  return {
+    nav: Number(nav.toFixed(4)),
+    navDate: String(list[n - 1].date ?? ""),
+    chgPct: r2(list[n - 1].pct ?? ((nav - prev) / prev) * 100),
+    ma20: ma20 == null ? null : Number(ma20.toFixed(4)),
+    ma60: ma60 == null ? null : Number(ma60.toFixed(4)),
+    ma20GapPct: ma20 == null ? null : r2(pct(nav, ma20)),
+    devMa60Pct: ma60 == null ? null : r2(pct(nav, ma60)),
+    rsi: r1(rsi),
+    ret20: r2(pct(nav, closes[n - 21] ?? null)),
+    ret60: r2(pct(nav, closes[n - 61] ?? null)),
+    drawdownPct: r2(pct(nav, high250)),
+    high250: Number(high250.toFixed(4)),
+    low60: Number(low60.toFixed(4)),
+    upDays,
+    downDays,
+    ...(() => {
+      const slope20 = ma20 != null && ma20Prev ? r2(pct(ma20, ma20Prev)) : null;
+      const slope60 = ma60 != null && ma60Prev ? r2(pct(ma60, ma60Prev)) : null;
+      return { slopeMa20Pct: slope20, slopeMa60Pct: slope60 };
+    })(),
+  };
+}
+
+function gateOtcDca(m) {
+  const c = OPP_CONFIG_OTC.dca;
+  if (m.devMa60Pct == null) return null;
+  if (m.devMa60Pct > c.devMaxPct || m.devMa60Pct < c.devMinPct) return null; // 只在「小幅低于 60 日线」的区间才叫打折
+  if (m.slopeMa60Pct == null || m.slopeMa60Pct < c.slopeMa60MinPct) return null; // 60 日线还在往上，才敢接
+  if (m.rsi != null && m.rsi > c.rsiMax) return null;
+  let score = 62;
+  score += clamp(-m.devMa60Pct * 1.6, 0, 10); // 离 60 日线越远越便宜
+  score += m.slopeMa60Pct >= 1 ? 5 : 0;
+  score += m.rsi != null && m.rsi < 45 ? 4 : 0;
+  return { score, entry: m.nav, support: Math.min(m.low60, m.ma60 ?? m.low60), resistance: m.high250 };
+}
+
+function gateOtcDip(m) {
+  const c = OPP_CONFIG_OTC.dip;
+  if (m.drawdownPct == null || m.drawdownPct > -c.drawdownMinPct) return null;
+  if (m.rsi == null || m.rsi > c.rsiMax) return null;
+  let score = 60;
+  score += clamp((-m.drawdownPct - c.drawdownMinPct) * 1.2, 0, 12);
+  score += clamp((c.rsiMax - m.rsi) * 0.8, 0, 8);
+  score += m.slopeMa60Pct != null && m.slopeMa60Pct > 0 ? 5 : 0; // 长期趋势还在，只是短期超跌
+  return { score, entry: m.nav, support: m.low60, resistance: m.ma60 ?? m.high250 };
+}
+
+function gateOtcTrendHold(m) {
+  const c = OPP_CONFIG_OTC.trendhold;
+  if (m.devMa60Pct == null || m.devMa60Pct < c.devMa60MinPct) return null;
+  if (m.slopeMa20Pct == null || m.slopeMa20Pct < c.slopeMa20MinPct) return null;
+  if (m.rsi != null && m.rsi > c.rsiMax) return null;
+  if (m.ma20GapPct != null && m.ma20GapPct > 8) return null; // 已经离 20 日线太远，别在这个位置追
+  let score = 58;
+  score += m.slopeMa60Pct != null && m.slopeMa60Pct > 0 ? 6 : 0;
+  score += clamp((m.ret60 ?? 0) * 0.4, 0, 8);
+  score += m.ma20GapPct != null && Math.abs(m.ma20GapPct) < 3 ? 4 : 0;
+  // 趋势持有：目标只在「离一年高点还有一段距离」时才给，已经贴着新高就不硬编一个目标价
+  const target = m.high250 > m.nav * 1.03 ? m.high250 : null;
+  return { score, entry: m.nav, support: m.ma60 ?? m.low60, resistance: target };
+}
+
+/** 单只场外基金 → 机会（null = 现在没什么可说的） */
+export function evalOtcOpportunity({ code, name, navs = [], env = null } = {}) {
+  if (!code) return null;
+  const m = otcMetrics({ navs });
+  if (!m) return null;
+  const gates = { dip: gateOtcDip(m), dca: gateOtcDca(m), trendhold: gateOtcTrendHold(m) };
+  const penalty = OPP_CONFIG.envPenalty[env?.regime?.gate ?? "ok"] ?? 0;
+  const passed = OTC_TYPE_ORDER
+    .filter((k) => gates[k])
+    .map((k) => ({ key: k, ...gates[k], score: clamp(gates[k].score - penalty, 0, 100) }))
+    .sort((a, b) => b.score - a.score || OTC_TYPE_ORDER.indexOf(a.key) - OTC_TYPE_ORDER.indexOf(b.key));
+  if (!passed.length) return null;
+  const best = passed[0];
+  if (best.score < OPP_CONFIG_OTC.minScore) return null;
+  // 场外止损：趋势持有看 60 日均线下方 3%，抄底/定投看近 60 日低点下方 3%
+  const stopBase = best.key === "trendhold" ? (m.ma60 ?? m.low60) : m.low60;
+  const stop = Number((stopBase * 0.97).toFixed(4));
+  const rr = otcRiskReward(best.entry, best.resistance, stop);
+  if (rr != null && rr < 1) return null;
+  let score = Math.round(best.score);
+  if (rr != null) {
+    if (rr < 1.2) score -= 10;
+    else if (rr < 1.6) score -= 4;
+    else if (rr >= 2.5) score += 3;
+  }
+  score = clamp(score, 0, 100);
+  const meta = OPP_TYPES_OTC.find((t) => t.key === best.key);
+  return {
+    code,
+    name: name ?? code,
+    kind: "fund",
+    channel: "otc",
+    decimals: 4,
+    price: m.nav,
+    chg: m.chgPct,
+    navDate: m.navDate,
+    type: best.key,
+    typeLabel: meta.label,
+    score,
+    grade: score >= OPP_CONFIG_OTC.grade.a ? "A" : score >= OPP_CONFIG_OTC.grade.b ? "B" : "C",
+    entry: Number(best.entry.toFixed(4)),
+    support: Number((best.support ?? m.low60).toFixed(4)),
+    // 趋势持有在贴着新高时不给目标价（null → 前端显示 --），别硬编一个
+    resistance: best.resistance == null ? null : Number(best.resistance.toFixed(4)),
+    stop,
+    rr,
+    reasons: otcReasonsOf(best.key, m),
+    invalidate: otcInvalidateOf(best.key, { m, stop }),
+    winRate: null,
+    samples: null,
+    rrNote: OTC_RR_NOTE,
+    metrics: {
+      devMa60Pct: m.devMa60Pct,
+      ma20GapPct: m.ma20GapPct,
+      rsi: m.rsi,
+      ret20: m.ret20,
+      ret60: m.ret60,
+      drawdownPct: m.drawdownPct,
+      upDays: m.upDays || null,
+    },
+    tab: "watch",
+  };
+}
+
+function otcReasonsOf(type, m) {
+  const nav = m.nav.toFixed(4);
+  const out = [];
+  if (type === "dca") {
+    out.push(`净值 ${nav}，比 60 日均线（${m.ma60?.toFixed(4) ?? "--"}）低 ${Math.abs(m.devMa60Pct).toFixed(2)}% —— 同样的定投金额能多买一点份额`);
+    out.push(`60 日均线这 20 个交易日${m.slopeMa60Pct >= 0 ? `还在往上（${m.slopeMa60Pct > 0 ? "+" : ""}${m.slopeMa60Pct}%）` : `走平/微跌（${m.slopeMa60Pct}%）`}，长期趋势没明显掉头`);
+    out.push(`近 60 日 ${m.ret60 == null ? "--" : `${m.ret60 > 0 ? "+" : ""}${m.ret60}%`}，RSI ${m.rsi ?? "--"}，还没到过热区`);
+  } else if (type === "dip") {
+    out.push(`从近一年高点（${m.high250.toFixed(4)}）回撤 ${Math.abs(m.drawdownPct).toFixed(2)}%，属于深度回调`);
+    out.push(`RSI ${m.rsi} 已进超卖区（≤ ${OPP_CONFIG_OTC.dip.rsiMax}），抛压释放得比较充分`);
+    out.push(m.slopeMa60Pct != null && m.slopeMa60Pct > 0 ? "60 日均线还在上行 —— 长期趋势没坏，只是短期跌多了" : "60 日均线已经走平/下行，别把它当「便宜」就重仓");
+  } else {
+    out.push(`净值 ${nav} 在 60 日均线（${m.ma60?.toFixed(4) ?? "--"}）上方 ${m.devMa60Pct.toFixed(2)}%，趋势没坏`);
+    out.push(`20 日均线这 20 个交易日${m.slopeMa20Pct >= 0 ? "还在往上" : "略微走平"}（${m.slopeMa20Pct}%），没有掉头`);
+    out.push(`近 20 日 ${m.ret20 == null ? "--" : `${m.ret20 > 0 ? "+" : ""}${m.ret20}%`}，距一年高点还有 ${Math.abs(m.drawdownPct).toFixed(2)}%`);
+  }
+  return out.slice(0, 4);
+}
+
+function otcInvalidateOf(type, { m, stop }) {
+  if (type === "dip") return `跌破近 60 日低点 ${m.low60.toFixed(4)} 再往下 3%（净值 ${stop.toFixed(4)}）就说明还在下跌通道，别继续补`;
+  if (type === "dca") return `净值跌破 ${stop.toFixed(4)}（近 60 日低点/60 日均线下方 3%）就停手，说明趋势可能真的坏了`;
+  return `净值跌破 60 日均线 ${m.ma60?.toFixed(4) ?? "--"} 下方的 ${stop.toFixed(4)} 就减仓，趋势持有到趋势坏了为止`;
+}
+
+/** 批量：rows = [{ code, name, navs }]，env = buildEnv(...) */
+export function buildOtcOpportunities({ rows = [], env = null } = {}) {
+  const items = [];
+  let failed = 0;
+  for (const row of rows) {
+    try {
+      const it = evalOtcOpportunity({ ...row, env });
+      if (it) items.push(it);
+    } catch (e) {
+      failed++;
+      console.error("otc_eval_failed", row?.code, e?.message ?? e);
+    }
+  }
+  items.sort((a, b) => b.score - a.score || (b.rr ?? 0) - (a.rr ?? 0) || String(a.code).localeCompare(String(b.code)));
+  const top = items.slice(0, OPP_CONFIG_OTC.maxItems);
+  const byType = {};
+  for (const t of OPP_TYPES_OTC) byType[t.key] = top.filter((it) => it.type === t.key).length;
+  return { items: top, counts: { total: top.length, byType }, failed };
+}

@@ -713,7 +713,9 @@ await post("set_settings", {
 });
 const st11 = await get("settings", { user_id: uid11 });
 const wl11 = st11.body.settings?.watchlist ?? [];
-ok(wl11.length === 1 && wl11[0].code === "sh600519", "自选只收 sh/sz/bj 前缀的场内代码（基金/无前缀被丢）", JSON.stringify(wl11));
+// M21 起自选允许场外基金代码（f + 6 位）：找机会「我的基金」要靠它；没有 sh/sz/bj 或 f 前缀的裸代码仍然丢
+ok(wl11.length === 2 && wl11[0].code === "sh600519" && wl11[1].code === "f110022",
+  "自选收场内代码与场外基金代码（裸数字仍被丢）", JSON.stringify(wl11));
 
 const many11 = Array.from({ length: 25 }, (_, i) => ({ code: `sh6000${String(i).padStart(2, "0")}`, name: `t${i}` }));
 await post("set_settings", { user_id: uid11, data: { watchlist: many11 } });

@@ -6,20 +6,35 @@
 // - winRate 是同类策略在该标的历史胜率，样本不足时只写「胜率样本不足」；
 // - 机会卡按 score 降序由后端排好，前端不重排（重排会让「为什么这条在前」变得不可解释）；
 // - 页面只在进入/切范围/手动点「重新扫描」时拉取，不做轮询：扫描是重活，交给人决定什么时候扫。
+// - 渠道（M21）：场内 = ETF / 股票（盘中随时买卖）；场外 = 场外基金（按当日净值成交，
+//   15:00 前申购算当日净值、之后算下一交易日，不能做 T）。两套口径的卡片标签/指标不同。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { apiGet } from "../api";
 import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import type {
-  OpportunityEnv, OpportunityGate, OpportunityItem, OpportunityPayload, OpportunityScope,
-  OpportunityTone, OpportunityType, OpportunityTypeKey,
+  OpportunityChannel, OpportunityEnv, OpportunityGate, OpportunityItem, OpportunityOtcMetrics,
+  OpportunityPayload, OpportunityScope, OpportunityTone, OpportunityType, OpportunityTypeKey,
 } from "../types";
 
 const SCOPE_KEY = "opps:scope";
+const CHANNEL_KEY = "opps:channel"; // 场内 / 场外，选过一次就记住
 const SCOPES: { key: OpportunityScope; label: string }[] = [
   { key: "pool", label: "精选池" },
   { key: "mine", label: "我的自选" },
+];
+
+// 渠道切换 pill（短标签，完整名字放在 title 里）
+const CHANNELS: { key: OpportunityChannel; label: string; full: string }[] = [
+  { key: "exchange", label: "场内", full: "场内 · ETF / 股票：交易所里能随时买卖的，盘中就有价格" },
+  { key: "otc", label: "场外", full: "场外 · 场外基金：按当日净值成交，15:00 前申购算今天" },
+];
+
+// 第一次进页面要问的两种口径（大按钮 + 一句副文案）
+const CHANNEL_CHOICES: { key: OpportunityChannel; title: string; sub: string }[] = [
+  { key: "exchange", title: "场内 · ETF / 股票", sub: "交易所里能随时买卖的，盘中就有价格" },
+  { key: "otc", title: "场外 · 场外基金", sub: "按当日净值成交，15:00 前申购算今天" },
 ];
 
 const KIND_LABEL: Record<OpportunityItem["kind"], string> = {
@@ -53,8 +68,17 @@ const GRADE_STYLE: Record<OpportunityItem["grade"], string> = {
 const chgCls = (n: number | null | undefined) =>
   n == null ? "text-muted-foreground" : n > 0 ? "text-up" : n < 0 ? "text-down" : "text-muted-foreground";
 
-const typeCls = (key: OpportunityTypeKey) =>
-  key === "breakout" || key === "trend" ? "text-up" : key === "rebound" ? "text-down" : "text-muted-foreground";
+// 类型 chip 的文字色：场内五个类型沿用原来的语义色；场外三类没有写死，按 payload.types 的 tone 走
+const TYPE_CHIP_CLS: Record<string, string> = {
+  breakout: "text-up",
+  trend: "text-up",
+  rebound: "text-down",
+};
+const typeCls = (key: string, tone?: OpportunityTone) =>
+  TYPE_CHIP_CLS[key] ?? (tone === "up" ? "text-up" : tone === "down" ? "text-down" : "text-muted-foreground");
+
+// 场外指标是另一套字段：用「有没有 devMa60Pct」判别，不靠 channel 强转
+const isOtcMetrics = (m: OpportunityItem["metrics"]): m is OpportunityOtcMetrics => "devMa60Pct" in m;
 
 /** 环境条：大盘标签 + 闸门 + 宽度 + 最挤的行业，再把「今天该怎么做」写成一句人话 */
 function EnvBar({ env }: { env: OpportunityEnv }) {
@@ -99,16 +123,49 @@ function EnvBar({ env }: { env: OpportunityEnv }) {
   );
 }
 
+/** 第一次进页面：先问看场内还是场外（选完写 localStorage，之后默认记住，页面上也能随时切） */
+function ChannelPicker({ onPick }: { onPick: (c: OpportunityChannel) => void }) {
+  return (
+    <div className="card-lift anim-rise d1 rounded-xl border border-border bg-card p-4 lg:p-5">
+      <h3 className="text-sm font-semibold">先选你要看哪一种</h3>
+      <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+        {CHANNEL_CHOICES.map((c) => (
+          <button key={c.key} type="button" onClick={() => onPick(c.key)}
+            className="rounded-xl border border-border bg-secondary/30 p-3 text-left transition-colors hover:border-primary/40 hover:bg-secondary/50">
+            <p className="text-[13px] font-medium">{c.title}</p>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{c.sub}</p>
+            <span className="mt-2 inline-block text-[10px] text-primary">按这个看 →</span>
+          </button>
+        ))}
+      </div>
+      <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">
+        选完以后默认按这个进，随时能在页面上切换。
+      </p>
+    </div>
+  );
+}
+
 /** 展开后的指标明细：只是解释「为什么入选」，不改变买卖判断 */
 function MetricGrid({ id, m }: { id: string; m: OpportunityItem["metrics"] }) {
-  const rows: { label: string; value: string; cls?: string }[] = [
-    { label: "量比", value: fmtNum(m.volRatio, 2) },
-    { label: "RSI", value: fmtNum(m.rsi, 1) },
-    { label: "距 MA20", value: fmtPct(m.ma20GapPct), cls: chgCls(m.ma20GapPct) },
-    { label: "主力净流入占成交额", value: fmtPct(m.flowPct), cls: chgCls(m.flowPct) },
-    { label: "20 日区间宽度", value: m.rangePct == null ? "--" : `${fmtNum(m.rangePct, 2)}%` },
-    { label: "T 成本倍数", value: m.tCostMult == null ? "--" : `${fmtNum(m.tCostMult, 1)} 倍` },
-  ];
+  // 场内：量价 + 资金；场外：净值口径的均线偏离 / 区间涨跌 / 回撤 / 连涨天数
+  const rows: { label: string; value: string; cls?: string }[] = isOtcMetrics(m)
+    ? [
+      { label: "距 MA60", value: fmtPct(m.devMa60Pct), cls: chgCls(m.devMa60Pct) },
+      { label: "距 MA20", value: fmtPct(m.ma20GapPct), cls: chgCls(m.ma20GapPct) },
+      { label: "RSI", value: fmtNum(m.rsi, 1) },
+      { label: "近 20 日", value: fmtPct(m.ret20), cls: chgCls(m.ret20) },
+      { label: "近 60 日", value: fmtPct(m.ret60), cls: chgCls(m.ret60) },
+      { label: "距一年高点", value: fmtPct(m.drawdownPct), cls: chgCls(m.drawdownPct) },
+      { label: "连涨天数", value: m.upDays == null ? "--" : `${m.upDays} 天` },
+    ]
+    : [
+      { label: "量比", value: fmtNum(m.volRatio, 2) },
+      { label: "RSI", value: fmtNum(m.rsi, 1) },
+      { label: "距 MA20", value: fmtPct(m.ma20GapPct), cls: chgCls(m.ma20GapPct) },
+      { label: "主力净流入占成交额", value: fmtPct(m.flowPct), cls: chgCls(m.flowPct) },
+      { label: "20 日区间宽度", value: m.rangePct == null ? "--" : `${fmtNum(m.rangePct, 2)}%` },
+      { label: "T 成本倍数", value: m.tCostMult == null ? "--" : `${fmtNum(m.tCostMult, 1)} 倍` },
+    ];
   return (
     <div id={id} className="anim-fade mt-1.5 grid grid-cols-2 gap-1.5 rounded-lg border border-border bg-secondary/30 p-2 sm:grid-cols-3">
       {rows.map((x) => (
@@ -121,21 +178,30 @@ function MetricGrid({ id, m }: { id: string; m: OpportunityItem["metrics"] }) {
   );
 }
 
-function OppCard({ item, meta, open, index, onToggle, onGotoWatch }: {
+function OppCard({ item, meta, channel, open, index, onToggle, onGotoWatch }: {
   item: OpportunityItem;
   meta: OpportunityType | undefined;
+  channel: OpportunityChannel;
   open: boolean;
   index: number;
   onToggle: () => void;
   onGotoWatch: (code: string) => void;
 }) {
   const panelId = `opp-metrics-${item.code}`;
-  const levels: { label: string; value: string; cls: string }[] = [
-    { label: "观察价", value: fmtNum(item.entry, item.decimals), cls: "text-foreground" },
-    { label: "支撑", value: fmtNum(item.support, item.decimals), cls: "text-down" },
-    { label: "压力", value: fmtNum(item.resistance, item.decimals), cls: "text-up" },
-    { label: "失效", value: fmtNum(item.stop, item.decimals), cls: "text-down" },
-    { label: "盈亏比", value: item.rr == null ? "--" : `1 : ${item.rr.toFixed(1)}`, cls: "text-foreground" },
+  const isOtc = channel === "otc";
+  // 场外全是单位净值（1.8342 这种），标签要说「净值」，别让人当成盘中价
+  const levels: { label: string; value: string; cls: string; title?: string }[] = [
+    { label: isOtc ? "观察净值" : "观察价", value: fmtNum(item.entry, item.decimals), cls: "text-foreground" },
+    { label: isOtc ? "支撑净值" : "支撑", value: fmtNum(item.support, item.decimals), cls: "text-down" },
+    { label: isOtc ? "压力净值" : "压力", value: fmtNum(item.resistance, item.decimals), cls: "text-up" },
+    { label: isOtc ? "失效净值" : "失效", value: fmtNum(item.stop, item.decimals), cls: "text-down" },
+    {
+      label: "盈亏比",
+      value: item.rr == null ? "--" : `1 : ${item.rr.toFixed(1)}`,
+      cls: "text-foreground",
+      // 场外的盈亏比是粗口径（没有盘中止损），后端给了说明就挂在 title 上
+      title: isOtc ? item.rrNote ?? undefined : undefined,
+    },
   ];
   const hasWin = item.winRate != null && item.samples != null;
   return (
@@ -155,6 +221,7 @@ function OppCard({ item, meta, open, index, onToggle, onGotoWatch }: {
               </span>
             </div>
             <div className="mt-1 flex items-baseline gap-2">
+              {isOtc && <span className="text-[10px] text-muted-foreground">净值</span>}
               <span className="num text-sm font-medium">{fmtNum(item.price, item.decimals)}</span>
               <span className={`num text-[11px] ${chgCls(item.chg)}`}>{fmtPct(item.chg)}</span>
             </div>
@@ -175,7 +242,7 @@ function OppCard({ item, meta, open, index, onToggle, onGotoWatch }: {
         {/* 关键位小网格：全都是价格，null 一律 -- */}
         <div className="mt-2 grid grid-cols-3 gap-1.5 sm:grid-cols-5">
           {levels.map((x) => (
-            <div key={x.label} className="rounded-lg border border-border bg-secondary/30 px-2 py-1">
+            <div key={x.label} className="rounded-lg border border-border bg-secondary/30 px-2 py-1" title={x.title}>
               <p className="text-[10px] text-muted-foreground">{x.label}</p>
               <p className={`num text-[11px] font-medium ${x.cls}`}>{x.value}</p>
             </div>
@@ -200,12 +267,17 @@ function OppCard({ item, meta, open, index, onToggle, onGotoWatch }: {
 
       {open && <MetricGrid id={panelId} m={item.metrics} />}
 
-      {/* 失效条件 + 历史胜率 + 去看盘 */}
+      {/* 失效条件 + 净值日 + 历史胜率 + 去看盘 */}
       <div className="mt-2 flex flex-wrap items-end justify-between gap-2 border-t border-border pt-2">
         <p className="min-w-0 flex-1 basis-40 text-[10px] leading-relaxed text-muted-foreground">
           失效：{item.invalidate || "--"}
         </p>
         <div className="flex shrink-0 items-center gap-2">
+          {isOtc && item.navDate && (
+            <span className="num text-[10px] text-muted-foreground" title="这条净值是哪一天的">
+              净值日 {item.navDate}
+            </span>
+          )}
           <span className="num text-[10px] text-muted-foreground"
             title="同类策略在该标的历史胜率，只是参考，不是这次的概率">
             {hasWin ? `胜率 ${Math.round(item.winRate as number)}%（${item.samples} 次）` : "胜率样本不足"}
@@ -220,11 +292,20 @@ function OppCard({ item, meta, open, index, onToggle, onGotoWatch }: {
   );
 }
 
-export default function Opportunities({ userId, onGotoWatch }: {
+export default function Opportunities({ userId, onGotoWatch, onGotoPositions }: {
   userId: string;
   /** 点「看盘 →」：把代码交给 App，由 App 切到看盘页并带上这个标的 */
   onGotoWatch: (code: string) => void;
+  /** 场外空状态里「去持仓添加」的可点跳转 */
+  onGotoPositions: () => void;
 }) {
+  // 渠道：第一次进来是 null（先问一次），选完写 localStorage，以后再进直接按记住的走
+  const [channel, setChannel] = useState<OpportunityChannel | null>(() => {
+    try {
+      const v = localStorage.getItem(CHANNEL_KEY);
+      return v === "exchange" || v === "otc" ? v : null;
+    } catch { return null; }
+  });
   const [scope, setScope] = useState<OpportunityScope>(() => {
     try { return localStorage.getItem(SCOPE_KEY) === "mine" ? "mine" : "pool"; } catch { return "pool"; }
   });
@@ -236,12 +317,18 @@ export default function Opportunities({ userId, onGotoWatch }: {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const reqId = useRef(0);
 
+  // 场外没有统一候选池（后端 scope=pool 恒返回空），范围固定走「我的基金」= scope=mine
+  const effScope: OpportunityScope = channel === "otc" ? "mine" : scope;
+
   // keepOld：手动重扫时失败就保留上一次的清单（只弹一句提示），首屏/切范围失败才整块报错
   const load = useCallback(async (keepOld = false) => {
+    if (!channel) return; // 还没选场内 / 场外，先别扫
     const my = ++reqId.current;
     setBusy(true);
     try {
-      const d = (await apiGet("opportunities", { scope, user_id: userId })) as unknown as OpportunityPayload;
+      const d = (await apiGet("opportunities", {
+        scope: effScope, channel, user_id: userId,
+      })) as unknown as OpportunityPayload;
       if (my !== reqId.current) return;
       setData(d);
       setError(false);
@@ -261,10 +348,21 @@ export default function Opportunities({ userId, onGotoWatch }: {
     } finally {
       if (my === reqId.current) setBusy(false);
     }
-  }, [scope, userId]);
+  }, [channel, effScope, userId]);
 
-  // 进入页面、切范围（scope 变了 load 就变了）都重新扫描一次
-  useEffect(() => { void load(false); }, [load]);
+  // 进入页面、切范围、切渠道（load 变了）都重新扫描一次；还没选渠道时不扫
+  useEffect(() => { if (channel) void load(false); }, [channel, load]);
+
+  const pickChannel = useCallback((next: OpportunityChannel) => {
+    if (next === channel) return;
+    setChannel(next);
+    setTypeKey("all"); // 两套口径的类型和指标完全不同，筛选必须回到「全部」
+    setExpanded({});
+    setData(null); // 别拿场内卡片顶着场外标签渲染：清掉旧数据走骨架
+    setError(false);
+    setBusy(true); // 紧接着那次扫描会自己收尾；先盖上骨架，避免中间闪一帧空白
+    try { localStorage.setItem(CHANNEL_KEY, next); } catch { /* 隐私模式忽略 */ }
+  }, [channel]);
 
   const pickScope = useCallback((next: OpportunityScope) => {
     setScope(next);
@@ -272,7 +370,7 @@ export default function Opportunities({ userId, onGotoWatch }: {
     try { localStorage.setItem(SCOPE_KEY, next); } catch { /* 隐私模式忽略 */ }
   }, []);
 
-  const refresh = useCallback(() => { void load(true); }, [load]);
+  const refresh = useCallback(() => { if (channel) void load(true); }, [channel, load]);
 
   const toggle = useCallback((code: string) => {
     setExpanded((prev) => ({ ...prev, [code]: !prev[code] }));
@@ -290,7 +388,9 @@ export default function Opportunities({ userId, onGotoWatch }: {
   }, [data, typeKey]);
 
   const typeLabel = typeKey === "all" ? "全部" : (typeMeta[typeKey]?.label ?? typeKey);
-  const scopeLabel = SCOPES.find((s) => s.key === scope)?.label ?? "精选池";
+  // 场外统一叫「我的基金」，场内沿用精选池 / 我的自选
+  const scopeLabel = channel === "otc" ? "我的基金" : (SCOPES.find((s) => s.key === scope)?.label ?? "精选池");
+  const isOtc = channel === "otc";
 
   return (
     <div className="space-y-3">
@@ -299,24 +399,35 @@ export default function Opportunities({ userId, onGotoWatch }: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">找机会</h2>
           <div className="flex items-center gap-2">
-            <span className="num text-[10px] text-muted-foreground">
-              {data?.as_of ? `更新 ${data.as_of}` : "还没有扫描结果"}
-              {data?.cached ? "（缓存）" : ""}
-            </span>
-            <Button size="sm" variant="outline" onClick={refresh} disabled={busy} aria-busy={busy}>
-              {busy ? "扫描中…" : "重新扫描"}
-            </Button>
+            {channel ? (
+              <>
+                <span className="num text-[10px] text-muted-foreground">
+                  {data?.as_of ? `更新 ${data.as_of}` : "还没有扫描结果"}
+                  {data?.cached ? "（缓存）" : ""}
+                </span>
+                <Button size="sm" variant="outline" onClick={refresh} disabled={busy} aria-busy={busy}>
+                  {busy ? "扫描中…" : "重新扫描"}
+                </Button>
+              </>
+            ) : (
+              <span className="text-[10px] text-muted-foreground">先选场内还是场外，再扫候选</span>
+            )}
           </div>
         </div>
       </div>
 
-      {busy && !data ? (
+      {!channel ? (
+        // 第一次进页面：先问一次（选完写 localStorage，以后默认按这个进）
+        <ChannelPicker onPick={pickChannel} />
+      ) : busy && !data ? (
         // 首屏骨架：与 App 里的首屏骨架同一写法
         <div className="space-y-3">
           {[76, 96, 150].map((h, i) => (
             <div key={i} className={`skeleton d${i + 1} rounded-xl`} style={{ height: h }} />
           ))}
-          <p className="text-center text-xs text-muted-foreground">正在扫一遍价格和结构…</p>
+          <p className="text-center text-xs text-muted-foreground">
+            {isOtc ? "正在按净值扫一遍持仓和自选里的基金…" : "正在扫一遍价格和结构…"}
+          </p>
         </div>
       ) : error && !data ? (
         <div className="rounded-xl border border-destructive/40 bg-card p-6 text-center">
@@ -324,29 +435,62 @@ export default function Opportunities({ userId, onGotoWatch }: {
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
             扫描接口没给结果（行情源偶发超时，或后端还没上线）。看盘、持仓不受影响。
           </p>
-          <Button size="sm" variant="outline" className="mt-3" onClick={() => void load(false)} disabled={busy}>
-            重试
-          </Button>
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => void load(false)} disabled={busy}>
+              重试
+            </Button>
+            {/* 报错时也别把人锁在一个渠道里：这里能直接切回去（正常时用上面那排渠道 pill） */}
+            <Button size="sm" variant="outline" onClick={() => pickChannel(isOtc ? "exchange" : "otc")}>
+              切到{isOtc ? "场内" : "场外"}
+            </Button>
+          </div>
         </div>
       ) : data ? (
         <>
           <EnvBar env={data.env} />
 
-          {/* 范围 + 类型 chips */}
+          {/* 渠道 + 范围 + 类型 chips */}
           <div className="card-lift anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[10px] text-muted-foreground">范围</span>
-              {SCOPES.map((s) => (
-                <button key={s.key} type="button" onClick={() => pickScope(s.key)} aria-pressed={scope === s.key}
+              <span className="text-[10px] text-muted-foreground">渠道</span>
+              {CHANNELS.map((c) => (
+                <button key={c.key} type="button" onClick={() => pickChannel(c.key)} aria-pressed={channel === c.key}
+                  title={c.full}
                   className={`tab-pill rounded-full border px-2.5 py-1 text-xs transition-colors ${
-                    scope === s.key
+                    channel === c.key
                       ? "border-primary/50 bg-primary/10 font-medium text-primary"
                       : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
                   }`}>
-                  {s.label}
+                  {c.label}
                 </button>
               ))}
               <span className="num ml-auto text-[10px] text-muted-foreground">{data.counts.total} 个候选</span>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
+              <span className="text-[10px] text-muted-foreground">范围</span>
+              {isOtc ? (
+                <>
+                  {/* 场外没有统一候选池，范围固定是「我的基金」= 持仓 + 自选里的基金 */}
+                  <span className="tab-pill rounded-full border border-primary/50 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+                    我的基金
+                  </span>
+                  <span className="text-[10px] leading-relaxed text-muted-foreground">
+                    场外没有统一候选池，只扫自己持仓 / 自选里的基金
+                  </span>
+                </>
+              ) : (
+                SCOPES.map((s) => (
+                  <button key={s.key} type="button" onClick={() => pickScope(s.key)} aria-pressed={scope === s.key}
+                    className={`tab-pill rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                      scope === s.key
+                        ? "border-primary/50 bg-primary/10 font-medium text-primary"
+                        : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                    }`}>
+                    {s.label}
+                  </button>
+                ))
+              )}
             </div>
 
             <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
@@ -373,7 +517,7 @@ export default function Opportunities({ userId, onGotoWatch }: {
                           ? "border-primary/50 bg-primary/10 font-medium text-primary"
                           : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
                     }`}>
-                    <span className={n <= 0 ? "" : typeCls(t.key)}>{t.label}</span> ({n})
+                    <span className={n <= 0 ? "" : typeCls(t.key, t.tone)}>{t.label}</span> ({n})
                   </button>
                 );
               })}
@@ -385,13 +529,25 @@ export default function Opportunities({ userId, onGotoWatch }: {
             <div className="rounded-xl border border-dashed border-border p-6 text-center">
               <p className="text-sm leading-relaxed text-muted-foreground">
                 {data.counts.total > 0 && typeKey !== "all"
-                  ? `「${typeLabel}」这一类今天没有符合条件的标的 —— 价格都没到位置。`
-                  : scope === "mine"
-                    ? "你的自选里现在没有值得动手的机会 —— 价格没到位置，等它自己跌下来 / 站上去。"
-                    : "现在没有值得动手的机会 —— 价格没到位置，等它自己跌下来 / 站上去。"}
+                  ? `「${typeLabel}」这一类${isOtc ? "现在" : "今天"}没有符合条件的${isOtc ? "基金" : "标的"} —— ${isOtc ? "净值" : "价格"}都没到位置。`
+                  : isOtc
+                    ? "你的持仓和自选里，现在没有值得动手的场外基金 —— 净值没到位置，等它自己跌下来 / 站上去。"
+                    : scope === "mine"
+                      ? "你的自选里现在没有值得动手的机会 —— 价格没到位置，等它自己跌下来 / 站上去。"
+                      : "现在没有值得动手的机会 —— 价格没到位置，等它自己跌下来 / 站上去。"}
               </p>
               <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                {scope === "pool" ? (
+                {isOtc ? (
+                  <>
+                    还没有可扫的场外基金？去
+                    <button type="button" onClick={onGotoPositions}
+                      className="mx-1 underline underline-offset-2 hover:text-foreground">
+                      持仓
+                    </button>
+                    添加一只（或先加进自选），这里就能按净值帮你找位置。
+                    场外按当日净值成交，15:00 前申购算当日净值，不能做 T。
+                  </>
+                ) : scope === "pool" ? (
                   <>
                     也可以切到
                     <button type="button" onClick={() => pickScope("mine")}
@@ -415,7 +571,7 @@ export default function Opportunities({ userId, onGotoWatch }: {
           ) : (
             <div className={`grid items-start gap-2.5 transition-opacity lg:grid-cols-2 2xl:grid-cols-3 ${busy ? "opacity-60" : ""}`}>
               {items.map((it, i) => (
-                <OppCard key={it.code} item={it} meta={typeMeta[it.type]} index={i}
+                <OppCard key={it.code} item={it} meta={typeMeta[it.type]} channel={channel} index={i}
                   open={!!expanded[it.code]} onToggle={() => toggle(it.code)} onGotoWatch={onGotoWatch} />
               ))}
             </div>
@@ -427,6 +583,12 @@ export default function Opportunities({ userId, onGotoWatch }: {
             <p className={data.note ? "mt-1" : ""}>
               机会是候选清单，不是买入信号；每条都有失效条件，跌破就认错，不构成投资建议。
             </p>
+            {isOtc && (
+              <p className="mt-1">
+                场外基金按当日净值成交：15:00 前申购算当日净值，15:00 之后算下一交易日；只能按净值申赎、不能做 T，
+                所以「失效净值」是纪律提醒，不是盘中止损价。
+              </p>
+            )}
             <p className="num mt-1 text-muted-foreground/75">
               候选 {data.pool.candidates} · 评估 {data.pool.evaluated} · 取数失败 {data.pool.failed}
               <span className="ml-1">（范围：{scopeLabel}）</span>

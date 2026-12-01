@@ -1219,3 +1219,215 @@ export function buildTPoints({
     note: "T 点是把支撑/压力 + ATR 换算成的价位区间，不是方向预测；A 股股票与 ETF 都是 T+1，所谓「做 T」只能用底仓先卖后买（或先买后卖占用底仓额度），本质是摊低成本，不是当日往返套利。不构成投资建议。",
   };
 }
+
+// ---------- M20+ 复盘：按今日行情给一段「今天到底发生了什么」的解读（M20b） ----------
+// 全部规则化推导（日线 + 当日报价 + 主力资金 + 分时），不做预测：
+// 复盘只说「今天怎么走的、量能怎么样、关键位守住没有」，明天怎么走由人决定。
+const REVIEW_NOTE = "复盘按今日日线与资金推算，有分时数据时会补上午/下午/尾盘的走势；它是解释今天，不是预测明天。不构成投资建议。";
+
+function smaTail(values, n, idx) {
+  if (!Array.isArray(values) || idx < n - 1) return null;
+  let sum = 0;
+  for (let i = idx - n + 1; i <= idx; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) return null;
+    sum += v;
+  }
+  return sum / n;
+}
+
+const reviewNum = (v, d = 2) => (Number.isFinite(v) ? Number(v.toFixed(d)) : null);
+const signed = (v, d = 2) => (v == null ? "--" : `${v > 0 ? "+" : ""}${v.toFixed(d)}%`);
+
+export function buildReview({ bars = [], quote = null, flow = null, minuteBars = null, scale = 240, isFund = false } = {}) {
+  const list = Array.isArray(bars) ? bars.filter((b) => Number.isFinite(b?.close)) : [];
+  if (list.length < 20) return { ok: false, reason: "K 线不足 20 根，今天没有可复盘的样本。" };
+  const n = list.length;
+  const last = list[n - 1];
+  const closes = list.map((b) => b.close);
+  const price = Number.isFinite(quote?.price) ? quote.price : last.close;
+  const prevClose = Number.isFinite(quote?.prevClose) ? quote.prevClose : closes[n - 2];
+  const chgPct = Number.isFinite(quote?.pct)
+    ? reviewNum(quote.pct)
+    : reviewNum(((price - prevClose) / prevClose) * 100);
+  const open = Number.isFinite(quote?.open) ? quote.open : null;
+  const high = Number.isFinite(quote?.high) ? quote.high : null;
+  const low = Number.isFinite(quote?.low) ? quote.low : null;
+  const gapPct = open != null && prevClose ? reviewNum(((open - prevClose) / prevClose) * 100) : null;
+  const amplitudePct = high != null && low != null && prevClose ? reviewNum(((high - low) / prevClose) * 100) : null;
+  const closePos = high != null && low != null && high > low ? reviewNum(((price - low) / (high - low)) * 100, 0) : null;
+
+  const ma20 = smaTail(closes, 20, n - 1);
+  const ma60 = n >= 60 ? smaTail(closes, 60, n - 1) : null;
+  const ma20GapPct = ma20 ? reviewNum(((price - ma20) / ma20) * 100) : null;
+  const ma60GapPct = ma60 ? reviewNum(((price - ma60) / ma60) * 100) : null;
+  const high60 = n >= 60 ? Math.max(...list.slice(-60).map((b) => b.high ?? b.close)) : null;
+  const low60 = n >= 60 ? Math.min(...list.slice(-60).map((b) => b.low ?? b.close)) : null;
+  const high60GapPct = high60 ? reviewNum(((price - high60) / high60) * 100) : null;
+  // 连涨 / 连跌天数（按收盘价算，场外基金同样适用）
+  // 日线最后一根不一定包含今天（收盘后当天那根要等收盘才并进来），所以按报价时间补一根，别把今天的涨跌漏掉
+  // 腾讯的 quoteTime 是 14 位数字（20261201152051），统一成 YYYY-MM-DD 再比
+  const qDigits = String(quote?.quoteTime ?? "").replace(/\D/g, "");
+  const quoteDay = qDigits.length >= 8 ? `${qDigits.slice(0, 4)}-${qDigits.slice(4, 6)}-${qDigits.slice(6, 8)}` : "";
+  const barDay = String(last.t ?? "").slice(0, 10);
+  const series = quoteDay && barDay && quoteDay !== barDay && Number.isFinite(price) ? [...closes, price] : closes;
+  let upDays = 0;
+  let downDays = 0;
+  for (let i = series.length - 1; i > 0; i--) {
+    if (series[i] > series[i - 1]) { if (downDays) break; upDays++; }
+    else if (series[i] < series[i - 1]) { if (upDays) break; downDays++; }
+    else break;
+  }
+  const volAvg5 = n >= 6 ? smaTail(list.map((b) => b.volume ?? null), 5, n - 2) : null;
+  const volRatio = Number.isFinite(quote?.volumeRatio) && quote.volumeRatio > 0
+    ? reviewNum(quote.volumeRatio)
+    : volAvg5 && Number.isFinite(last.volume) && volAvg5 > 0 ? reviewNum(last.volume / volAvg5) : null;
+  const amountYi = Number.isFinite(quote?.amount) ? reviewNum(quote.amount / 1e4) : null; // 腾讯成交额单位是万元
+  const mainNetYi = Number.isFinite(flow?.netMain) ? reviewNum(flow.netMain / 1e8) : null;
+
+  // 分时形状：上午 / 下午 / 尾盘（尾盘 = 14:30 之后）
+  let intraday = null;
+  const mb = (Array.isArray(minuteBars) ? minuteBars : []).filter((b) => Number.isFinite(b?.close));
+  if (!isFund && mb.length >= 12) {
+    const lastMbDay = String(mb[mb.length - 1].t ?? "").slice(0, 10);
+    const today = mb.filter((b) => String(b.t ?? "").slice(0, 10) === lastMbDay);
+    const src = today.length >= 12 ? today : mb;
+    const hhmm = (b) => String(b.t ?? "").slice(11, 16);
+    const first = src[0];
+    const amEnd = [...src].reverse().find((b) => hhmm(b) <= "11:30") ?? null;
+    const pmStart = src.find((b) => hhmm(b) >= "13:00") ?? null;
+    const tailStart = [...src].reverse().find((b) => hhmm(b) <= "14:30") ?? null;
+    const lastBar = src[src.length - 1];
+    const pctOf = (a, b) => (a && b && b.close ? reviewNum(((a.close - b.close) / b.close) * 100) : null);
+    intraday = {
+      amPct: amEnd ? pctOf(amEnd, first) : null,
+      pmPct: pmStart && lastBar ? pctOf(lastBar, pmStart) : null,
+      tailPct: tailStart && lastBar ? pctOf(lastBar, tailStart) : null,
+      tailLabel: null,
+    };
+    if (intraday.tailPct != null) {
+      intraday.tailLabel = intraday.tailPct >= 0.4 ? "尾盘拉升" : intraday.tailPct <= -0.4 ? "尾盘跳水" : "尾盘走平";
+    }
+  }
+
+  // ---- 今日性质（打分是解释用的刻度，不是预测）----
+  let score = 0;
+  if (chgPct > 0.3) score += 1;
+  if (chgPct < -0.3) score -= 1;
+  if (closePos != null) score += closePos >= 70 ? 1 : closePos <= 30 ? -1 : 0;
+  if (volRatio != null && volRatio >= 1.3) score += (chgPct ?? 0) >= 0 ? 1 : -1; // 放量上涨 = 有承接，放量下跌 = 有抛压
+  if (volRatio != null && volRatio <= 0.7 && (chgPct ?? 0) < 0) score += 0.5; // 缩量下跌 = 抛压不重
+  if (ma20GapPct != null) score += ma20GapPct >= 0 ? 1 : -1;
+  if (ma60GapPct != null) score += ma60GapPct >= 0 ? 0.5 : -0.5;
+  if (mainNetYi != null) score += mainNetYi > 0 ? 1 : -1;
+
+  let verdict = "震荡";
+  let tone = "flat";
+  if (gapPct != null && gapPct <= -0.5 && (chgPct ?? 0) > 0.3 && (closePos ?? 0) >= 55) {
+    verdict = "低开高走";
+    tone = "up";
+  } else if (amplitudePct != null && amplitudePct >= 2 && (closePos ?? 100) <= 30 && (chgPct ?? 0) < 0) {
+    verdict = "冲高回落";
+    tone = "down";
+  } else if (score >= 2) {
+    verdict = "偏强";
+    tone = "up";
+  } else if (score <= -2) {
+    verdict = "偏弱";
+    tone = "down";
+  }
+
+  // ---- 标签 ----
+  const flags = [];
+  if (volRatio != null && volRatio >= 1.3) flags.push({ label: volRatio >= 2 ? "放量 2 倍以上" : "放量", tone: (chgPct ?? 0) >= 0 ? "up" : "down" });
+  else if (volRatio != null && volRatio <= 0.7) flags.push({ label: "缩量", tone: "flat" });
+  if (ma20GapPct != null) flags.push({ label: ma20GapPct >= 0 ? "站上 MA20" : "跌破 MA20", tone: ma20GapPct >= 0 ? "up" : "down" });
+  if (ma60GapPct != null) flags.push({ label: ma60GapPct >= 0 ? "在 MA60 上方" : "在 MA60 下方", tone: ma60GapPct >= 0 ? "up" : "down" });
+  if (mainNetYi != null && Math.abs(mainNetYi) >= 0.2) flags.push({ label: mainNetYi > 0 ? `主力净流入 ${mainNetYi.toFixed(2)} 亿` : `主力净流出 ${Math.abs(mainNetYi).toFixed(2)} 亿`, tone: mainNetYi > 0 ? "up" : "down" });
+  if (amplitudePct != null && amplitudePct >= 4) flags.push({ label: "振幅偏大", tone: "flat" });
+  if (upDays >= 3) flags.push({ label: `连涨 ${upDays} 天`, tone: "up" });
+  if (downDays >= 3) flags.push({ label: `连跌 ${downDays} 天`, tone: "down" });
+
+  // ---- 一句话总结 ----
+  const money = (v, d = 2) => (v == null ? "--" : Number(v).toFixed(d));
+  const gapWord = gapPct == null ? "" : gapPct >= 0.4 ? "高开" : gapPct <= -0.4 ? "低开" : "平开";
+  const posWord = closePos == null ? "" : closePos >= 70 ? "收在当日高位" : closePos <= 30 ? "收在当日低位" : "收在当日中间";
+  const volWord = volRatio == null ? "" : volRatio >= 1.3 ? `，量能放大到 ${volRatio.toFixed(1)} 倍` : volRatio <= 0.7 ? `，量能缩到 ${volRatio.toFixed(1)} 倍` : "，量能基本持平";
+  const headline = isFund
+    ? `净值 ${money(price, 4)}（${signed(chgPct)}），${downDays >= 2 ? `已经连跌 ${downDays} 天` : upDays >= 2 ? `已经连涨 ${upDays} 天` : "今天变化不大"}${ma60GapPct != null ? `，${ma60GapPct >= 0 ? "在 60 日均线上方" : "在 60 日均线下方"} ${Math.abs(ma60GapPct).toFixed(2)}%` : ""}。`
+    : `${gapWord}，${posWord}${volWord}，收 ${money(price)}（${signed(chgPct)}）。`;
+
+  // ---- 解读条目 ----
+  const points = [];
+  if (isFund) {
+    points.push(`今日净值 ${money(price, 4)}，${signed(chgPct)}；近 20 日 ${signed(reviewNum(((price - closes[Math.max(0, n - 21)]) / closes[Math.max(0, n - 21)]) * 100))}，近 60 日 ${signed(n >= 61 ? reviewNum(((price - closes[n - 61]) / closes[n - 61]) * 100) : null)}。`);
+    if (ma20GapPct != null) points.push(`净值距 20 日均线 ${ma20 == null ? "--" : money(ma20, 4)} 有 ${signed(ma20GapPct)}${ma60GapPct != null ? `，距 60 日均线 ${signed(ma60GapPct)}` : ""}。`);
+    if (high60GapPct != null) points.push(`距近 60 日高点还有 ${signed(high60GapPct)}${high60GapPct <= -10 ? "，回撤已经超过一成" : high60GapPct <= -5 ? "，属于中等回撤" : "，回撤不深"}。`);
+    if (downDays >= 3) points.push(`已经连跌 ${downDays} 天，别急着一次补满；场外只能按当日 15:00 前的净值申赎，做不了日内价差。`);
+    else if (upDays >= 3) points.push(`已经连涨 ${upDays} 天，这时候加仓要留意别一次性打满（按 15:00 前的净值成交）。`);
+    points.push("场外基金按每日净值成交（15:00 前申购算当日净值、T+1 确认份额），没有盘口和量能，所以这里只讲趋势和回撤，不讲分时。");
+  } else {
+    points.push(`今天在 ${money(low)}–${money(high)} 之间波动，振幅 ${amplitudePct == null ? "--" : `${amplitudePct.toFixed(2)}%`}，收在 ${money(price)}（${signed(chgPct)}）${closePos == null ? "" : `，位于当日区间的 ${closePos}% 位置`}。`);
+    if (volRatio != null) {
+      points.push(volRatio >= 1.3
+        ? `成交量是前 5 日均量的 ${volRatio.toFixed(1)} 倍（放量），${(chgPct ?? 0) >= 0 ? "放量上涨通常说明有资金愿意在这里接" : "放量下跌说明抛压还没消化完"}。`
+        : volRatio <= 0.7
+          ? `成交量只有前 5 日均量的 ${volRatio.toFixed(1)} 倍（缩量），${(chgPct ?? 0) >= 0 ? "上涨但没量，追高的人不多" : "缩量下跌通常比放量下跌好一点，抛压在减弱"}。`
+          : `成交量是前 5 日均量的 ${volRatio.toFixed(1)} 倍，量能基本持平。`);
+    }
+    if (ma20GapPct != null) {
+      points.push(`收盘${ma20GapPct >= 0 ? "站上" : "跌破"} MA20（${money(ma20)}），差 ${signed(ma20GapPct)}${ma60GapPct == null ? "" : `；MA60 在 ${money(ma60)}，${ma60GapPct >= 0 ? "还在上方" : "已经丢了"}`}${high60GapPct == null ? "" : `；距 60 日高点 ${signed(high60GapPct)}`}。`);
+    }
+    if (mainNetYi != null) {
+      points.push(Math.abs(mainNetYi) < 0.2
+        ? `主力资金基本没动（净额 ${mainNetYi.toFixed(2)} 亿），今天的涨跌更多是散户盘。`
+        : mainNetYi > 0 && (chgPct ?? 0) >= 0
+          ? `主力资金净流入 ${mainNetYi.toFixed(2)} 亿，资金和价格同向，这种走势相对扎实。`
+          : mainNetYi > 0 && (chgPct ?? 0) < 0
+            ? `主力资金净流入 ${mainNetYi.toFixed(2)} 亿，价格却在跌 —— 有人接盘，但也可能是补跌中继，明天看能不能止住。`
+            : (chgPct ?? 0) >= 0
+              ? `主力资金净流出 ${Math.abs(mainNetYi).toFixed(2)} 亿，价格却在涨 —— 小心是拉高出货。`
+              : `主力资金净流出 ${Math.abs(mainNetYi).toFixed(2)} 亿，资金和价格同向走弱。`);
+    }
+    if (intraday && intraday.tailLabel && Math.abs(intraday.tailPct ?? 0) >= 0.4) {
+      points.push(`分时看：上午 ${signed(intraday.amPct)}、下午 ${signed(intraday.pmPct)}，${intraday.tailLabel}（尾盘 30 分钟 ${signed(intraday.tailPct)}）。`);
+    }
+    if (upDays >= 3 || downDays >= 3) points.push(`收盘价已经${upDays >= 3 ? `连涨 ${upDays} 天` : `连跌 ${downDays} 天`}，短期节奏偏${upDays >= 3 ? "热" : "冷"}，别在这个位置一次性打满。`);
+  }
+  // 明天先看哪儿：这是「关注位」，不是预测位
+  if (!isFund && high != null && low != null) {
+    points.push(`明天先看两头：站上 ${money(high)} 才算把今天的上影吃掉，跌破 ${money(low)} 说明今天的低点没守住。`);
+  }
+
+  return {
+    ok: true,
+    tone,
+    verdict,
+    headline,
+    points: points.slice(0, 6),
+    flags: flags.slice(0, 5),
+    stats: {
+      close: reviewNum(price, isFund ? 4 : 3),
+      chgPct,
+      open: reviewNum(open, 3),
+      high: reviewNum(high, 3),
+      low: reviewNum(low, 3),
+      prevClose: reviewNum(prevClose, isFund ? 4 : 3),
+      gapPct,
+      amplitudePct,
+      closePos,
+      volRatio,
+      amountYi,
+      mainNetYi,
+      ma20GapPct,
+      ma60GapPct,
+      high60GapPct,
+      aboveMa20: ma20GapPct == null ? null : ma20GapPct >= 0,
+      aboveMa60: ma60GapPct == null ? null : ma60GapPct >= 0,
+      upDays: upDays || null,
+      downDays: downDays || null,
+    },
+    intraday,
+    note: REVIEW_NOTE,
+  };
+}

@@ -3,7 +3,9 @@
 // 纯函数部分直接 import 生产模块（不另写一套公式，避免「自证」）。
 import {
   OPP_TYPES, OPP_CONFIG, oppMetrics, evalOpportunity, buildOpportunities, buildEnv,
+  OPP_TYPES_OTC, OPP_CONFIG_OTC, otcMetrics, evalOtcOpportunity, buildOtcOpportunities, OTC_RR_NOTE,
 } from "../../functions/opps.mjs";
+import { buildReview } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
 
@@ -268,6 +270,144 @@ const mine2 = await get("opportunities", { scope: "mine", user_id: uid });
 ok(mine2.body?.ok === true, "HTTP：我的自选 200 ok", JSON.stringify(mine2.body).slice(0, 120));
 ok(mine2.body?.pool?.candidates === 2, "HTTP：我的自选 = 自选 ∪ 持仓 去重后 2 只", String(mine2.body?.pool?.candidates));
 ok(mine2.body?.scope === "mine", "HTTP：回包标 scope=mine");
+
+// ============ 6) 场外（场外基金）找机会：只看净值 ============
+// 净值序列：场外基金每天一个净值，没有开盘/最高/最低/成交量
+const navSeries = (f, days = 250) => Array.from({ length: days }, (_, i) => ({
+  date: new Date(Date.UTC(2026, 0, 2) + i * 86400e3).toISOString().slice(0, 10),
+  nav: Number(f(i).toFixed(4)),
+  pct: null,
+}));
+const wobble = (i) => 1 + 0.03 * Math.sin(i / 5);                          // 带波动的上行（纯单边涨 RSI 会顶到 100）
+const otcUp = navSeries((i) => Math.pow(1.0012, i) * wobble(i));           // 稳步上行 → 趋势持有
+const otcDca = navSeries((i) => {                                          // 上行后 5 天急回踩 → 打折定投
+  const peakDay = 244;
+  const peak = Math.pow(1.002, peakDay) * (1 + 0.012 * Math.sin(peakDay / 4.5));
+  return i <= peakDay ? Math.pow(1.002, i) * (1 + 0.012 * Math.sin(i / 4.5)) : peak * Math.pow(0.98, i - peakDay);
+});
+const otcDip = navSeries((i) => (i < 180 ? Math.pow(1.002, i) : Math.pow(1.002, 179) * Math.pow(0.988, i - 180))); // 先涨后深跌 → 超跌补仓
+const otcDown = navSeries((i) => Math.pow(0.997, i));                      // 单边下跌 → 不该给「打折定投」
+
+ok(otcMetrics({ navs: navSeries((i) => 1 + i * 0.001, 100) }) === null, "场外：净值不足 120 个交易日不算指标（看不出趋势）");
+const mUp = otcMetrics({ navs: otcUp });
+ok(mUp && mUp.ma60 != null && mUp.ma20 != null, "场外：算出 20/60 日均线", JSON.stringify(mUp?.ma60));
+ok(mUp && mUp.devMa60Pct > 0, "场外：上行序列在 60 日均线上方", String(mUp?.devMa60Pct));
+ok(mUp && mUp.upDays >= 5, "场外：连涨天数按净值逐日数", String(mUp?.upDays));
+ok(mUp && mUp.drawdownPct <= 0 && mUp.drawdownPct > -5, "场外：一路上行的基金回撤很小", String(mUp?.drawdownPct));
+const mDip = otcMetrics({ navs: otcDip });
+ok(mDip.drawdownPct <= -35, "场外：深跌基金从一年高点回撤超三成", String(mDip.drawdownPct));
+ok(mDip.rsi != null && mDip.rsi <= 38, "场外：深跌后 RSI 进超卖区", String(mDip.rsi));
+
+const upItem = evalOtcOpportunity({ code: "f110020", name: "上行基金", navs: otcUp, env: null });
+ok(upItem?.type === "trendhold", "场外：稳步上行 → 趋势持有", upItem?.type);
+ok(upItem?.resistance === null, "场外：贴着一年新高时不给目标净值（不硬编目标价）", String(upItem?.resistance));
+ok(upItem?.rr === null, "场外：没有目标净值就没有盈亏比", String(upItem?.rr));
+const dcaItem = evalOtcOpportunity({ code: "f110021", name: "回踩基金", navs: otcDca, env: null });
+ok(dcaItem?.type === "dca", "场外：上行中回踩到 60 日均线下方 → 打折定投", dcaItem?.type);
+ok(dcaItem && dcaItem.metrics.devMa60Pct <= OPP_CONFIG_OTC.dca.devMaxPct && dcaItem.metrics.devMa60Pct >= OPP_CONFIG_OTC.dca.devMinPct,
+  "场外：打折定投只在「小幅低于 60 日线」的区间触发", String(dcaItem?.metrics.devMa60Pct));
+ok((dcaItem?.reasons ?? []).some((r) => r.includes("60 日均线")), "场外：理由里写清偏离 60 日均线多少");
+const dipItem = evalOtcOpportunity({ code: "f110022", name: "深跌基金", navs: otcDip, env: null });
+ok(dipItem?.type === "dip", "场外：深跌 + 超卖 → 超跌补仓", dipItem?.type);
+ok((dipItem?.reasons ?? []).some((r) => r.includes("回撤")), "场外：超跌理由里带回撤幅度");
+const downItem = evalOtcOpportunity({ code: "f110023", name: "下跌基金", navs: otcDown, env: null });
+ok(downItem == null || downItem.type !== "dca", "场外：60 日均线一路下行时不给「打折定投」", downItem?.type);
+
+for (const [name, it] of [["上行", upItem], ["回踩", dcaItem], ["深跌", dipItem]]) {
+  if (!it) { ok(false, `场外：${name} 应产出一条机会`); continue; }
+  ok(it.kind === "fund" && it.channel === "otc" && it.decimals === 4, `场外 item（${name}）：kind/channel/小数位`, `${it.kind}/${it.channel}/${it.decimals}`);
+  ok(/^f\d{6}$/.test(it.code), `场外 item（${name}）：代码带 f 前缀（看盘能直接打开）`, it.code);
+  ok(it.score >= 0 && it.score <= 100 && ["A", "B", "C"].includes(it.grade), `场外 item（${name}）：分数与评级`, `${it.score}${it.grade}`);
+  ok(typeof it.invalidate === "string" && it.invalidate.includes("净值"), `场外 item（${name}）：失效条件用净值口径`, it.invalidate);
+  ok(it.winRate === null && it.samples === null, `场外 item（${name}）：不给历史胜率（净值口径没有同类回测）`);
+  ok(it.rr == null || it.rr <= 3.76, `场外 item（${name}）：盈亏比按「目标 ≤ +15% / 认错 ≥ -4%」粗估，不超过 3.75`, String(it.rr));
+  ok(it.metrics && Object.keys(it.metrics).length === 7, `场外 item（${name}）：指标明细 7 项`, JSON.stringify(Object.keys(it.metrics ?? {})));
+  ok(typeof it.rrNote === "string" && it.rrNote.includes("盘中止损"), `场外 item（${name}）：盈亏比注明是粗口径`);
+}
+ok(OTC_RR_NOTE.includes("15%"), "场外：粗口径常量写清上限", OTC_RR_NOTE);
+ok(OPP_TYPES_OTC.length === 3 && OPP_TYPES_OTC.every((t) => t.label && t.desc && t.action), "场外：三类都有中文名与说明");
+
+const otcRows = Array.from({ length: 10 }, (_, i) => ({
+  code: `f1300${String(i).padStart(2, "0")}`,
+  name: `基金${i}`,
+  navs: i % 2 === 0 ? otcUp : otcDip,
+}));
+const otcBatch = buildOtcOpportunities({ rows: otcRows, env: null });
+ok(otcBatch.items.length === OPP_CONFIG_OTC.maxItems, "场外批量：最多列 8 条", String(otcBatch.items.length));
+ok(otcBatch.counts.total === otcBatch.items.length, "场外批量：总数与条数一致");
+ok(Object.values(otcBatch.counts.byType).reduce((a, b) => a + b, 0) === otcBatch.counts.total, "场外批量：分类计数加总等于总数");
+ok(Object.keys(otcBatch.counts.byType).join("|") === "dca|dip|trendhold", "场外批量：分类键就是场外三类", Object.keys(otcBatch.counts.byType).join("|"));
+ok(otcBatch.items.every((it, i) => i === 0 || otcBatch.items[i - 1].score >= it.score), "场外批量：按机会分降序");
+const otcReversed = buildOtcOpportunities({ rows: [...otcRows].reverse(), env: null });
+ok(otcReversed.items.map((x) => x.code).join(",") === otcBatch.items.map((x) => x.code).join(","), "场外批量：结果与传入顺序无关");
+
+// ============ 7) 场外 HTTP ============
+const otcPool = await get("opportunities", { scope: "pool", channel: "otc", user_id: uid });
+ok(otcPool.status === 200 && otcPool.body?.ok === true, "场外 HTTP：scope=pool 也 200", String(otcPool.status));
+ok((otcPool.body?.items ?? []).length === 0, "场外 HTTP：场外没有精选池，返回 0 条", String(otcPool.body?.items?.length));
+ok(otcPool.body?.channel === "otc", "场外 HTTP：回包标 channel=otc", String(otcPool.body?.channel));
+ok(typeof otcPool.body?.note === "string" && otcPool.body.note.includes("候选池"), "场外 HTTP：说明为什么没有候选池", String(otcPool.body?.note).slice(0, 40));
+ok(otcPool.body?.types?.length === 3, "场外 HTTP：类型元数据是场外三类", String(otcPool.body?.types?.length));
+const badChannel = await get("opportunities", { scope: "mine", channel: "stock", user_id: uid });
+ok(badChannel.status === 400 && badChannel.body?.error === "invalid_channel", "场外 HTTP：非法 channel 直接 400", `${badChannel.status} ${badChannel.body?.error ?? ""}`);
+
+await post("add_position", {
+  user_id: uid, asset_type: "fund", code: "110020", name: "易方达沪深300ETF联接A",
+  quantity: "1000", cost_price: "1.5", opened_date: "2026-06-01",
+});
+await post("set_settings", { user_id: uid, data: { watchlist: [{ code: "sh512480", name: "半导体ETF" }, { code: "f012414", name: "白酒联接" }] } });
+const otcMine = await get("opportunities", { scope: "mine", channel: "otc", user_id: uid });
+ok(otcMine.body?.pool?.candidates === 2, "场外 HTTP：我的基金 = 持仓基金 ∪ 自选基金", String(otcMine.body?.pool?.candidates));
+ok(otcMine.body?.pool?.evaluated === 2, "场外 HTTP：两只都拿到净值序列", String(otcMine.body?.pool?.evaluated));
+ok((otcMine.body?.items ?? []).every((it) => it.kind === "fund" && it.code.startsWith("f")), "场外 HTTP：条目全部是场外基金");
+const exPayload = await get("opportunities", { scope: "pool", channel: "exchange", user_id: uid });
+ok(exPayload.body?.channel === "exchange", "场内 HTTP：显式传 exchange 仍走场内口径", String(exPayload.body?.channel));
+
+// ============ 8) 看盘复盘（按今日行情解读） ============
+const reviewBars = dayBars(Array.from({ length: 100 }, (_, i) => 10 + i * 0.006));
+const upQuote = { price: 10.6, prevClose: 10.5, open: 10.5, high: 10.62, low: 10.48, pct: 0.95, volumeRatio: 1.8, amount: 120000, quoteTime: "20261201150000" };
+const revUp = buildReview({ bars: reviewBars, quote: upQuote, flow: { netMain: 3.2e7 }, minuteBars: null, scale: 240, isFund: false });
+ok(revUp.ok === true && revUp.tone === "up", "复盘：放量收在高位 → 偏强", `${revUp.tone} ${revUp.verdict}`);
+ok(["偏强", "低开高走"].includes(revUp.verdict), "复盘：今日性质用中文短词", revUp.verdict);
+ok(revUp.points.length >= 3 && revUp.points.every((p) => typeof p === "string" && p.length > 8), "复盘：3 条以上完整句子", String(revUp.points.length));
+ok(revUp.flags.some((f) => f.label.includes("放量")), "复盘：标签里有放量", JSON.stringify(revUp.flags.map((f) => f.label)));
+ok(revUp.flags.some((f) => f.label.includes("站上 MA20")), "复盘：标签里有关键位得失", JSON.stringify(revUp.flags.map((f) => f.label)));
+ok(revUp.stats.closePos >= 0 && revUp.stats.closePos <= 100, "复盘：收盘位置是 0-100 的百分位", String(revUp.stats.closePos));
+ok(revUp.stats.amplitudePct >= 0 && revUp.stats.volRatio > 0, "复盘：振幅/量比是正数", `${revUp.stats.amplitudePct}/${revUp.stats.volRatio}`);
+ok(revUp.stats.mainNetYi > 0, "复盘：主力净额换算成亿元", String(revUp.stats.mainNetYi));
+ok(typeof revUp.headline === "string" && revUp.headline.includes("%"), "复盘：一句话总结带涨跌幅", revUp.headline);
+ok(typeof revUp.note === "string" && revUp.note.includes("不构成投资建议"), "复盘：底部写清不是预测");
+ok(JSON.stringify(revUp).includes("NaN") === false, "复盘：回包不含 NaN");
+
+const downBars = dayBars(Array.from({ length: 100 }, (_, i) => 10 + i * 0.006));
+const revShake = buildReview({
+  bars: downBars,
+  quote: { price: 10.2, prevClose: 10.5, open: 10.45, high: 10.8, low: 10.15, pct: -2.86, volumeRatio: 1.6, amount: 90000, quoteTime: "20261201150000" },
+  flow: { netMain: -6e7 },
+  minuteBars: null,
+  scale: 240,
+  isFund: false,
+});
+ok(revShake.verdict === "冲高回落" && revShake.tone === "down", "复盘：冲高回落单独成一类", `${revShake.verdict}/${revShake.tone}`);
+const revThin = buildReview({ bars: dayBars([10, 10.1, 10.2]), quote: upQuote, flow: null, minuteBars: null, scale: 240, isFund: false });
+ok(revThin.ok === false, "复盘：K 线不足 20 根时明确说不给");
+
+const fundBars = otcUp.map((d) => ({ t: d.date, open: d.nav, close: d.nav, high: d.nav, low: d.nav, volume: null, amount: null }));
+const revFund = buildReview({ bars: fundBars, quote: { price: 1.6406, prevClose: 1.63, pct: 0.65 }, flow: null, minuteBars: null, scale: 240, isFund: true });
+ok(revFund.ok === true && revFund.stats.open === null && revFund.stats.high === null, "复盘：场外基金没有开盘/最高/最低", String(revFund.stats.open));
+ok(revFund.headline.includes("净值"), "复盘：场外基金用净值口径说", revFund.headline);
+ok(revFund.intraday === null, "复盘：场外基金没有分时形状");
+ok(revFund.points.some((p) => p.includes("15:00")), "复盘：场外基金提醒按 15:00 前净值申赎");
+
+const watchLive = await get("watch", { code: "sh512000", scale: "240" });
+const revLive = watchLive.body?.review ?? {};
+ok(revLive.ok === true, "复盘 HTTP：看盘回包带 review", JSON.stringify(revLive).slice(0, 80));
+ok(typeof revLive.verdict === "string" && revLive.verdict.length >= 2, "复盘 HTTP：带今日性质", String(revLive.verdict));
+ok((revLive.points ?? []).length >= 3, "复盘 HTTP：带 3 条以上解读", String(revLive.points?.length));
+ok(typeof revLive.stats?.ma20GapPct === "number", "复盘 HTTP：带距 MA20 的偏离", String(revLive.stats?.ma20GapPct));
+const watchFund = await get("watch", { code: "f110020", scale: "240" });
+const revFundLive = watchFund.body?.review ?? {};
+ok(revFundLive.ok === true && revFundLive.headline.includes("净值"), "复盘 HTTP：场外基金也给复盘（净值口径）", String(revFundLive.headline).slice(0, 40));
 
 // ============ 5) 旧模块接口已下线 ============
 const gone = await Promise.all([

@@ -28,6 +28,7 @@ const MESSAGES: Readonly<Record<string, string>> = {
   invalid_scale: "K 线周期不正确",
   opportunities_unavailable: "找机会的行情没取全（行情接口偶发超时），请稍后重试",
   invalid_scope: "扫描范围不正确",
+  invalid_channel: "场内 / 场外渠道不正确",
   market_unavailable: "市场状态/板块趋势暂时取不到（K 线接口偶发超时），请稍后重试",
   sell_exceeds_position: "卖出数量超过当前持仓",
   asset_type_locked: "仅支持股票↔ETF 互相改判（场外基金/黄金数据源不同，不能直接互转，请删除后重建）",

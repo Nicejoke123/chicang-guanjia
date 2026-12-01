@@ -394,7 +394,8 @@ export default function App() {
             initialCode={watchCode ?? undefined} />
         ) : tab === "opps" ? (
           <Opportunities userId={user.id}
-            onGotoWatch={(code) => { setWatchCode(code); setTab("watch"); }} />
+            onGotoWatch={(code) => { setWatchCode(code); setTab("watch"); }}
+            onGotoPositions={() => setTab("positions")} />
         ) : tab === "today" ? (
           <Today userId={user.id} />
         ) : tab === "positions" ? (

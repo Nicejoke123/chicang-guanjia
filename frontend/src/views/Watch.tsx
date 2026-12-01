@@ -18,8 +18,8 @@ import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
 import type {
-  PositionView, TGuard, WatchData, WatchHorizon, WatchSearchResult, WatchSignalAlert, WatchSignals, WatchSwingRead,
-  WatchTPoint, WatchTPoints, WatchlistEntry,
+  PositionView, TGuard, WatchData, WatchHorizon, WatchReview, WatchReviewTone, WatchSearchResult,
+  WatchSignalAlert, WatchSignals, WatchSwingRead, WatchTPoint, WatchTPoints, WatchlistEntry,
 } from "../types";
 
 const SCALES = [
@@ -57,9 +57,9 @@ const DISPLAY_COUNT: Record<number, number> = { 1: 180, 5: 120, 15: 96, 30: 96, 
 const CODE_KEY = "watch:code";
 const SCALE_KEY = "watch:scale";
 const NOTIFY_KEY = "watch:alert-toast"; // 「播报提醒」开关（只是页面内提示，不推送）
-const CARD_TAB_KEY = "watch:card-tab"; // K 线下方四块内容记住上次看的那块
+const CARD_TAB_KEY = "watch:card-tab"; // K 线下方几块内容记住上次看的那块
 
-type CardTabKey = "signal" | "forecast" | "tpoint" | "swing";
+type CardTabKey = "signal" | "review" | "forecast" | "tpoint" | "swing";
 type CardTabMeta = { key: CardTabKey; label: string; badge: string | null; tone: string; show: boolean };
 
 const dirCls = (dir: string) =>
@@ -356,6 +356,102 @@ function SwingCard({ read, decimals }: { read: WatchSwingRead | null; decimals: 
   );
 }
 
+// 复盘：把今天怎么开的、收在哪儿、量放没放、站没站上均线读成一段人话。
+// tone 与涨跌色同一套（偏强=红、偏弱=绿、震荡=灰）；points / flags / note 的文案全部来自后端。
+const REVIEW_TONE: Record<WatchReviewTone, string> = {
+  up: "bg-red-500/15 text-up",
+  down: "bg-emerald-500/15 text-down",
+  flat: "bg-secondary text-muted-foreground",
+};
+
+function ReviewCard({ review, decimals }: { review: WatchReview; decimals: number }) {
+  const s = review.stats;
+  const pctCell = (v: number | null, signed = true) =>
+    v == null ? "--" : `${signed && v > 0 ? "+" : ""}${v.toFixed(2)}%`;
+  const chgTone = (v: number | null) => (v == null ? "" : v > 0 ? "text-up" : v < 0 ? "text-down" : "");
+  // 连涨 / 连跌只显示当天占那边，两边都是 0 就是走平（场外基金没有天数，一律 --）
+  const streak = s.upDays != null && s.upDays > 0
+    ? { text: `连涨 ${s.upDays} 天`, cls: "text-up" }
+    : s.downDays != null && s.downDays > 0
+      ? { text: `连跌 ${s.downDays} 天`, cls: "text-down" }
+      : (s.upDays === 0 && s.downDays === 0 ? { text: "走平", cls: "" } : { text: "--", cls: "" });
+  // 网格照常铺满：场外基金没有盘中高低 / 量比，那些格子自己显示 --
+  const cells: { label: string; value: string; cls?: string }[] = [
+    { label: "今开", value: nf(s.open, decimals) },
+    { label: "最高", value: nf(s.high, decimals) },
+    { label: "最低", value: nf(s.low, decimals) },
+    { label: "收盘", value: nf(s.close, decimals) },
+    { label: "涨跌", value: pctCell(s.chgPct), cls: chgTone(s.chgPct) },
+    { label: "振幅", value: pctCell(s.amplitudePct, false) },
+    { label: "收盘位置", value: s.closePos == null ? "--" : `${Math.round(s.closePos)}%` },
+    { label: "量比", value: nf(s.volRatio, 2) },
+    { label: "成交额", value: s.amountYi == null ? "--" : `${nf(s.amountYi, 2)} 亿` },
+    {
+      label: "主力净额",
+      value: s.mainNetYi == null ? "--" : `${s.mainNetYi > 0 ? "+" : ""}${nf(s.mainNetYi, 2)} 亿`,
+      cls: chgTone(s.mainNetYi),
+    },
+    { label: "距 MA20", value: pctCell(s.ma20GapPct), cls: chgTone(s.ma20GapPct) },
+    { label: "距 MA60", value: pctCell(s.ma60GapPct), cls: chgTone(s.ma60GapPct) },
+    { label: "距 60 日高点", value: pctCell(s.high60GapPct), cls: chgTone(s.high60GapPct) },
+    { label: "连涨(跌)天数", value: streak.text, cls: streak.cls },
+  ];
+  return (
+    <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">复盘 · 今天怎么走的</h3>
+        <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground">
+          按今日行情推算 · 不是预测
+        </span>
+      </div>
+
+      <div className="flex flex-wrap items-start gap-2">
+        <span className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-medium ${REVIEW_TONE[review.tone] ?? REVIEW_TONE.flat}`}>
+          {review.verdict}
+        </span>
+        <span className="min-w-0 flex-1 text-[13px] leading-relaxed">{review.headline}</span>
+      </div>
+
+      {review.flags.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {review.flags.map((f, i) => (
+            <span key={`${i}-${f.label}`} className={`rounded-full px-2 py-0.5 text-[10px] ${REVIEW_TONE[f.tone] ?? REVIEW_TONE.flat}`}>
+              {f.label}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-2 grid grid-cols-3 gap-1.5 sm:grid-cols-4">
+        {cells.map((c) => (
+          <div key={c.label} className="min-w-0 rounded-lg border border-border bg-secondary/30 px-2 py-1">
+            <p className="truncate text-[10px] text-muted-foreground">{c.label}</p>
+            <p className={`num text-[11px] font-medium ${c.cls ?? ""}`}>{c.value}</p>
+          </div>
+        ))}
+      </div>
+
+      {review.intraday && (
+        <p className="num mt-1.5 text-[10px] text-muted-foreground">
+          上午 {pctCell(review.intraday.amPct)} · 下午 {pctCell(review.intraday.pmPct)} · 尾盘 {pctCell(review.intraday.tailPct)}
+          {review.intraday.tailLabel ? `（${review.intraday.tailLabel}）` : ""}
+        </p>
+      )}
+
+      <ul className="mt-2 space-y-1">
+        {review.points.map((p, i) => (
+          <li key={`${i}-${p}`} className="flex gap-1.5 text-[11px] leading-relaxed">
+            <i className="mt-1.5 size-1 shrink-0 rounded-full bg-primary/60" />
+            <span className="text-muted-foreground">{p}</span>
+          </li>
+        ))}
+      </ul>
+
+      <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">{review.note}</p>
+    </div>
+  );
+}
+
 function HorizonCard({ h, decimals }: { h: WatchHorizon; decimals: number }) {
   const top = [...h.votes].sort((a, b) => Math.abs(b.score * b.weight) - Math.abs(a.score * a.weight)).slice(0, 3);
   return (
@@ -573,11 +669,11 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const [notifyOn, setNotifyOn] = useState<boolean>(() => {
     try { return localStorage.getItem(NOTIFY_KEY) !== "0"; } catch { return true; }
   });
-  // K 线下方四块内容（播报 / 方向评分 / T 点 / 做 T 助手）收成 tab，一屏只显示一块
+  // K 线下方几块内容（播报 / 复盘 / 方向评分 / T 点 / 波段）收成 tab，一屏只显示一块
   const [cardTab, setCardTab] = useState<CardTabKey>(() => {
     try {
       const v = localStorage.getItem(CARD_TAB_KEY);
-      return v === "forecast" || v === "tpoint" || v === "swing" ? v : "signal";
+      return v === "review" || v === "forecast" || v === "tpoint" || v === "swing" ? v : "signal";
     } catch { return "signal"; }
   });
   const pickTab = useCallback((k: CardTabKey) => {
@@ -813,9 +909,10 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   // 东八区今天的日期（与后端 trades.trade_date 同口径）
   const today = useMemo(() => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10), []);
 
-  // K 线下方四块内容的 tab 徽标（一眼看出哪块有情况）
+  // K 线下方几块内容的 tab 徽标（一眼看出哪块有情况）
   const guard = data?.tguard ?? null;
   const swingRead = data?.swingRead ?? null;
+  const reviewData = data?.review ?? null;
   const sigHits = (data?.signals?.alerts ?? []).filter((a) => a.level === "alert" || a.level === "warn").length;
   const allTabs: CardTabMeta[] = [
     {
@@ -823,6 +920,13 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
       badge: data?.signals ? (sigHits ? `${sigHits} 条提醒` : "无异动") : null,
       tone: sigHits ? "bg-red-500/15 text-red-500" : "bg-secondary text-muted-foreground",
       show: !isFund && !!data?.signals,
+    },
+    {
+      key: "review", label: "复盘",
+      badge: reviewData?.ok ? reviewData.verdict : null,
+      tone: reviewData?.tone === "up" ? "bg-red-500/15 text-up"
+        : reviewData?.tone === "down" ? "bg-emerald-500/15 text-down" : "bg-secondary text-muted-foreground",
+      show: !!reviewData?.ok,
     },
     {
       key: "forecast", label: "方向评分",
@@ -1115,7 +1219,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         )}
       </div>
 
-      {/* K 线下方四块内容收成 tab：播报 / 方向评分 / T 点 / 做 T 助手 */}
+      {/* K 线下方几块内容收成 tab：播报 / 复盘 / 方向评分 / T 点 / 波段 */}
       {cardTabs.length > 1 && (
         <div className="anim-rise d2 flex flex-wrap items-center gap-1 rounded-xl border border-border bg-card p-1">
           {cardTabs.map((t) => (
@@ -1143,6 +1247,9 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
           code={code}
         />
       )}
+
+      {/* 复盘：按今日行情推算的解读（不是预测）—— 文案全在后端 points / flags 里，前端只做展示 */}
+      {tab === "review" && reviewData?.ok && <ReviewCard review={reviewData} decimals={decimals} />}
 
       {/* 方向评分：分钟周期是 1/5/10 分钟，日 K 是未来 1/2/3 天（场外基金没有分钟行情，整块不显示） */}
       {tab === "forecast" && !isFund && (

@@ -19,9 +19,12 @@ import {
 } from "./breadth.mjs";
 import {
   buildForecast, buildTPoints, buildSwingLine, buildSwingRead, buildWatchSignals, buildTGuard, classifyCode,
-  supportResistance, INDEX_PRESETS, SECTOR_PROXIES,
+  supportResistance, INDEX_PRESETS, SECTOR_PROXIES, buildReview,
 } from "./watch.mjs";
-import { OPP_TYPES, OPP_CONFIG, buildOpportunities, buildEnv } from "./opps.mjs";
+import {
+  OPP_TYPES, OPP_CONFIG, buildOpportunities, buildEnv,
+  OPP_TYPES_OTC, OPP_CONFIG_OTC, buildOtcOpportunities,
+} from "./opps.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -166,6 +169,7 @@ async function watchPayload(code, scale) {
     tpoints,
     signals,
     tguard: buildTGuard({ quote: q, signals, market: quotes?.["sh000001"] ?? null }),
+    review: buildReview({ bars: dailyBars, quote: q, flow: moneyFlow, minuteBars: m5?.bars ?? null, scale, isFund: false }),
     sources: {
       candle: scale === 240 ? "daily" : (minute?.source ?? null),
       m1: m1?.source ?? null,
@@ -255,6 +259,14 @@ async function fundWatchPayload(code) {
       ok: false,
       reason: "场外基金按每日净值申赎、份额 T+1 确认，做不了日内 T，所以不给 T 点。",
     },
+    review: buildReview({
+      bars,
+      quote: { price, prevClose, pct: q?.pct ?? (prevClose ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : null) },
+      flow: null,
+      minuteBars: null,
+      scale: 240,
+      isFund: true,
+    }),
     sources: { candle: "fund_nav", m1: null, m5: null },
   };
   fundWatchCache.set(key, { at: Date.now(), payload });
@@ -1259,6 +1271,94 @@ async function oppCandidates(supabase, scope, uid) {
   return OPP_POOL.filter((x) => (seen.has(x.code) ? false : (seen.add(x.code), true)));
 }
 
+// 场外没有「候选池」这回事：没有统一的场外基金清单可扫（同一指数的场外基金有几十只，挑哪只本身是另一件事），
+// 所以场外只扫「你自己关心的基金」= 持仓里的场外基金 ∪ 自选里的场外基金（f 代码）。
+const OTC_MAX_FUNDS = 20;
+const OTC_NAV_TTL = 30 * 60 * 1000; // 净值一天只更新一次（约 20:30 后），半小时缓存足够
+
+async function otcCandidates(supabase, uid) {
+  const seen = new Map();
+  const positions = await selectWhere(supabase, "positions", "id,code,name,asset_type", { user_id: uid });
+  for (const p of positions) {
+    if (p.asset_type !== "fund") continue;
+    const pure = String(p.code ?? "").replace(/\D/g, "").slice(-6);
+    if (!/^\d{6}$/.test(pure) || seen.has(pure)) continue;
+    seen.set(pure, { code: `f${pure}`, pure, name: p.name || pure, held: true });
+  }
+  const settingsRows = await selectWhere(supabase, "settings", "data", { user_id: uid });
+  const watch = Array.isArray(settingsRows[0]?.data?.watchlist) ? settingsRows[0].data.watchlist : [];
+  for (const w of watch) {
+    const code = String((typeof w === "object" && w ? w.code : w) ?? "").toLowerCase();
+    const pure = isFundCode(code) ? code.slice(1) : "";
+    if (!pure || seen.has(pure)) continue;
+    seen.set(pure, { code: `f${pure}`, pure, name: String((typeof w === "object" && w ? w.name : "") ?? "") || pure, held: false });
+  }
+  return [...seen.values()].slice(0, OTC_MAX_FUNDS);
+}
+
+// 净值序列走 run_state 缓存：每只基金一次上游请求，半小时内复用
+async function cachedNavs(supabase, pure) {
+  const key = `opp:nav:${pure}`;
+  const cached = await getRunState(supabase, key);
+  const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+  if (Array.isArray(cached?.navs) && cached.navs.length >= 60 && age < OTC_NAV_TTL) return cached.navs;
+  const navs = await fetchFundNavHistory(pure, 300);
+  if (navs.length >= 60) await setRunState(supabase, key, { at: new Date().toISOString(), navs });
+  return navs;
+}
+
+// 场外找机会：只有「我的基金」一个范围（精选池在场外不成立，返回空 + 一句说明）
+async function otcOpportunitiesPayload(supabase, { scope = "mine", uid = null } = {}) {
+  const emptyByType = Object.fromEntries(OPP_TYPES_OTC.map((t) => [t.key, 0]));
+  const base = {
+    ok: true, as_of: cnStamp(), scope, channel: "otc", cached: false,
+    types: OPP_TYPES_OTC, counts: { total: 0, byType: emptyByType }, items: [],
+    pool: { candidates: 0, evaluated: 0, failed: 0 },
+  };
+  if (scope === "pool") {
+    return {
+      ...base,
+      env: buildEnv({}),
+      note: "场外没有统一的候选池 —— 同一只指数有几十只场外基金，挑哪只是另一件事；这里只扫你自己的持仓和自选里的基金。",
+    };
+  }
+  const cand = await otcCandidates(supabase, uid);
+  if (!cand.length) {
+    return {
+      ...base,
+      env: buildEnv({}),
+      note: "持仓和自选里还没有场外基金 —— 去「持仓」加一笔，或到「看盘」搜基金代码（f 开头）加进自选。",
+    };
+  }
+  const [navPairs, market, breadth] = await Promise.all([
+    mapLimit(cand, 3, async (x) => {
+      try {
+        return [x.code, await cachedNavs(supabase, x.pure)];
+      } catch {
+        return [x.code, []];
+      }
+    }),
+    marketSnapshot(supabase).catch(() => null),
+    breadthSnapshot(supabase).catch(() => null),
+  ]);
+  const navsByCode = Object.fromEntries(navPairs);
+  const rows = cand.map((x) => ({ code: x.code, name: x.name, navs: navsByCode[x.code] ?? [] }));
+  const env = buildEnv({ market, breadth });
+  const out = buildOtcOpportunities({ rows, env });
+  return {
+    ...base,
+    env,
+    counts: out.counts,
+    items: out.items,
+    pool: {
+      candidates: cand.length,
+      evaluated: rows.filter((r) => r.navs.length >= OPP_CONFIG_OTC.minBars).length,
+      failed: out.failed,
+    },
+    note: "场外口径：只看每日净值（趋势、回撤、连涨连跌），没有盘口/量能/资金；按当日 15:00 前净值申赎，做不了日内 T。",
+  };
+}
+
 // 找机会主流程：一次批量取行情 + 逐码日线（20 分钟缓存）→ 打分 → 头部候选补主力资金再打一次分
 async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {}) {
   const mk = marketState();
@@ -1272,7 +1372,7 @@ async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {
   const emptyByType = Object.fromEntries(OPP_TYPES.map((t) => [t.key, 0]));
   if (!cand.length) {
     const payload = {
-      ok: true, as_of: cnStamp(), scope, cached: false,
+      ok: true, as_of: cnStamp(), scope, channel: "exchange", cached: false,
       env: buildEnv({}), counts: { total: 0, byType: emptyByType },
       types: OPP_TYPES, items: [],
       pool: { candidates: 0, evaluated: 0, failed: 0 },
@@ -1329,6 +1429,7 @@ async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {
     ok: true,
     as_of: cnStamp(),
     scope,
+    channel: "exchange",
     cached: false,
     env,
     types: OPP_TYPES,
@@ -1665,9 +1766,13 @@ async function route(action, method, request, supabase, url) {
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
     if (action === "opportunities") {
       // M20 找机会：候选池筛出「现在值得看」的标的（不是买入信号）
+      // channel=exchange（场内 ETF/股票，默认）｜otc（场外基金，只看净值）
       const scope = String(url.searchParams.get("scope") ?? "pool").trim();
+      const channel = String(url.searchParams.get("channel") ?? "exchange").trim().toLowerCase();
       if (scope !== "pool" && scope !== "mine") return json({ ok: false, error: "invalid_scope" }, 400);
+      if (channel !== "exchange" && channel !== "otc") return json({ ok: false, error: "invalid_channel" }, 400);
       try {
+        if (channel === "otc") return json(await otcOpportunitiesPayload(supabase, { scope, uid }));
         return json(await opportunitiesPayload(supabase, { scope, uid }));
       } catch (e) {
         console.error("opportunities_failed", e?.message ?? e);
@@ -2511,12 +2616,12 @@ function sanitizeSettings(s) {
   if (typeof s.global === "object" && s.global) out.global = sanitizeRuleMap(s.global);
   const fee = sanitizeFeeCfg(s.fee);
   if (fee) out.fee = fee;
-  // M12 自选股（买卖点监测范围）：最多 20 个场内代码，形如 sh600519
+  // 自选（最多 20 个）：场内形如 sh600519；场外基金形如 f110020（M20b 找机会「我的基金」要用）
   if (Array.isArray(s.watchlist)) {
     const wl = [];
     for (const w of s.watchlist.slice(0, 20)) {
       const code = String((typeof w === "object" && w ? w.code : w) ?? "").trim().toLowerCase();
-      if (!/^(sh|sz|bj)\d{6}$/.test(code)) continue;
+      if (!/^(sh|sz|bj)\d{6}$/.test(code) && !/^f\d{6}$/.test(code)) continue;
       const name = String((typeof w === "object" && w ? w.name : "") ?? "").trim().slice(0, 24);
       wl.push({ code, name: name || code });
     }

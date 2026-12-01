@@ -732,6 +732,61 @@ export type WatchQuote = {
   quoteTime: string | null;
 };
 
+// ---------- 复盘（M21）：把今天的行情读成一段人话，不是预测 ----------
+export type WatchReviewTone = "up" | "down" | "flat";
+
+/** 复盘引用的当日行情快照；场外基金没有盘中高低 / 量比，这些字段是 null */
+export type WatchReviewStats = {
+  close: number | null;
+  chgPct: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  prevClose: number | null;
+  gapPct: number | null;
+  amplitudePct: number | null;
+  /** 收盘在当日区间的位置 0-100（0=最低，100=最高） */
+  closePos: number | null;
+  volRatio: number | null;
+  /** 成交额（亿元） */
+  amountYi: number | null;
+  /** 主力净额（亿元） */
+  mainNetYi: number | null;
+  ma20GapPct: number | null;
+  ma60GapPct: number | null;
+  aboveMa20: boolean | null;
+  aboveMa60: boolean | null;
+  /** 距 60 日高点 % */
+  high60GapPct: number | null;
+  upDays: number | null;
+  downDays: number | null;
+};
+
+/** 复盘：verdict/headline/points/flags 都是后端写好的中文解读，前端只做展示 */
+export type WatchReview = {
+  ok: boolean;
+  /** ok=false 时的原因（样本不足等），此时整块不显示 */
+  reason?: string | null;
+  tone: WatchReviewTone;
+  /** 2-4 字，如「偏强」「偏弱」「震荡」「冲高回落」 */
+  verdict: string;
+  /** 一句话总结，如「低开高走、尾盘拉回，收在当日 78% 位置」 */
+  headline: string;
+  /** 3-6 条解读（中文完整句子，可能带数字） */
+  points: string[];
+  /** 2-5 个标签，如 放量 / 缩量 / 收复 MA20 / 跌破支撑 / 资金流入 */
+  flags: { label: string; tone: WatchReviewTone }[];
+  stats: WatchReviewStats;
+  /** 分时段涨跌；分钟数据不足时为 null */
+  intraday: {
+    amPct: number | null;
+    pmPct: number | null;
+    tailPct: number | null;
+    tailLabel: string | null;
+  } | null;
+  note: string;
+};
+
 export type WatchData = {
   ok: boolean;
   code: string;
@@ -771,6 +826,8 @@ export type WatchData = {
   };
   /** 实时播报（量能 / 资金 / 关键位）；场外基金没有 */
   signals?: WatchSignals | null;
+  /** 复盘：按今日行情推算的解读（不是预测）；场外基金也会有，字段少一些 */
+  review?: WatchReview | null;
   /** 做 T 闸门：今天能不能低吸 */
   tguard?: TGuard | null;
   sources: { candle: string | null; m1: string | null; m5: string | null; flow?: string | null };
@@ -857,7 +914,13 @@ export type WatchSearchResult = {
 // - winRate 是同类策略在该标的历史胜率（0-100 的百分数），samples 是样本数；
 // - tab 恒为 "watch"：点「看盘」跳到看盘页看这张图。
 export type OpportunityScope = "pool" | "mine";
-export type OpportunityTypeKey = "breakout" | "trend" | "rebound" | "flow" | "twindow";
+/** 渠道：exchange=场内（ETF/股票，盘中随时买卖）；otc=场外基金（按当日净值成交） */
+export type OpportunityChannel = "exchange" | "otc";
+// 类型 key 由后端 types[] 给：场内是 5 个量价类型，场外是 3 个基金类型（dca/dip/trendhold）。
+// 前端只按 payload.types 渲染 label/tone，不在这里写死中文名。
+export type OpportunityTypeKey =
+  | "breakout" | "trend" | "rebound" | "flow" | "twindow"
+  | "dca" | "dip" | "trendhold";
 export type OpportunityKind = "etf" | "stock" | "index" | "fund";
 export type OpportunityGrade = "A" | "B" | "C";
 export type OpportunityTone = "up" | "down" | "neutral";
@@ -908,7 +971,7 @@ export type OpportunityType = {
   action: string;
 };
 
-/** 展开明细用的指标快照，全部可能为 null（样本不足/不适用） */
+/** 展开明细用的指标快照（场内：量价 + 资金），全部可能为 null（样本不足/不适用） */
 export type OpportunityMetrics = {
   ma20GapPct: number | null;
   volRatio: number | null;
@@ -916,6 +979,20 @@ export type OpportunityMetrics = {
   flowPct: number | null;
   rangePct: number | null;
   tCostMult: number | null;
+};
+
+/**
+ * 场外的指标快照：净值口径下没有量比 / 资金流 / T 成本，
+ * 换成均线偏离 + 区间涨跌 + 回撤 + 连涨天数（目标用 drawdownPct 表示「距一年高点」）
+ */
+export type OpportunityOtcMetrics = {
+  devMa60Pct: number | null;
+  ma20GapPct: number | null;
+  rsi: number | null;
+  ret20: number | null;
+  ret60: number | null;
+  drawdownPct: number | null;
+  upDays: number | null;
 };
 
 export type OpportunityItem = {
@@ -943,7 +1020,12 @@ export type OpportunityItem = {
   invalidate: string;
   winRate: number | null;
   samples: number | null;
-  metrics: OpportunityMetrics;
+  /** 按 channel 区分：场内=6 个量价/资金字段，场外=7 个净值/回撤字段 */
+  metrics: OpportunityMetrics | OpportunityOtcMetrics;
+  /** 场外才有：这条净值是哪天的（"2026-11-28"），可能为 null */
+  navDate?: string | null;
+  /** 场外才有：盈亏比是粗口径（只能按净值申赎、没有盘中止损），后端给的解释文案 */
+  rrNote?: string | null;
   tab: "watch";
 };
 
@@ -952,6 +1034,8 @@ export type OpportunityPayload = {
   /** "2026-12-01 14:40"（东八区） */
   as_of: string;
   scope: OpportunityScope;
+  /** 这次扫描用的渠道：场外时 scope 恒为 mine、items 的 kind 恒为 fund */
+  channel: OpportunityChannel;
   cached: boolean;
   env: OpportunityEnv;
   counts: { total: number; byType: Record<string, number> };
