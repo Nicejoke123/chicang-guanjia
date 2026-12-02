@@ -7,8 +7,9 @@
 // - 只是建议，不自动下单，不构成投资建议。
 // - 图上会标三样东西：支撑/压力（细虚线）、日内 T 点（粗虚线 + 右列价签）、我自己的买卖点
 //   （买 ▲ / 卖 ▼，来自 trades；有买入记录的还会画一条买入均价虚线）。
-// - 紫色波段线连接当前周期已确认的高低拐点；最新一段是虚线，表示还可能被后续价格改写。
-// - 1 分钟级别只看当天（日内就该只画今天）；K 线可缩放：按住滚轮上/下拖、Ctrl+滚轮、或右上角 ＋/－。
+// - 「分时」= 当天 1 分钟收盘价连成的折线：画当日均价（VWAP）+ 昨收基准虚线 + 现价上下的压力/支撑
+//   （量价启发式位置，不是必到点）；分时只画当天，非交易日 / 盘前就是空的，不编数据。
+// - K 线可缩放：按住滚轮上/下拖、Ctrl+滚轮、或右上角 ＋/－。
 // - 搜索结果右侧的 ☆ 可以把 ETF / 股票加进「自选」（= 信号页买卖点监测范围），看盘顶部也会显示自选 chip。
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { toast } from "sonner";
@@ -19,11 +20,11 @@ import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
 import type {
   PositionView, TGuard, WatchData, WatchHorizon, WatchReview, WatchReviewTone, WatchSearchResult,
-  WatchSignalAlert, WatchSignals, WatchSwingRead, WatchTPoint, WatchTPoints, WatchlistEntry,
+  WatchSignalAlert, WatchSignals, WatchTPoint, WatchTPoints, WatchlistEntry,
 } from "../types";
 
 const SCALES = [
-  { value: 1, label: "1 分" },
+  { value: 1, label: "分时" },
   { value: 5, label: "5 分" },
   { value: 15, label: "15 分" },
   { value: 30, label: "30 分" },
@@ -52,14 +53,15 @@ const QUICK_SECTORS = [
 ];
 
 // 各周期只画最近这么多根：240 根压在 800px 里会糊成一片
-const DISPLAY_COUNT: Record<number, number> = { 1: 180, 5: 120, 15: 96, 30: 96, 60: 80, 240: 120 };
+// 分时一天就 240 根（09:30–11:30 + 13:00–15:00），整段画出来才像分时
+const DISPLAY_COUNT: Record<number, number> = { 1: 240, 5: 120, 15: 96, 30: 96, 60: 80, 240: 120 };
 
 const CODE_KEY = "watch:code";
 const SCALE_KEY = "watch:scale";
 const NOTIFY_KEY = "watch:alert-toast"; // 「播报提醒」开关（只是页面内提示，不推送）
 const CARD_TAB_KEY = "watch:card-tab"; // K 线下方几块内容记住上次看的那块
 
-type CardTabKey = "signal" | "review" | "forecast" | "tpoint" | "swing";
+type CardTabKey = "signal" | "review" | "forecast" | "tpoint";
 type CardTabMeta = { key: CardTabKey; label: string; badge: string | null; tone: string; show: boolean };
 
 const dirCls = (dir: string) =>
@@ -244,114 +246,6 @@ function TPointsCard({ tp, price, decimals, guard }: {
         )}
       </p>
       <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{tp.note}</p>
-    </div>
-  );
-}
-
-const SWING_TONE: Record<"up" | "down" | "range", { chip: string; arrow: string }> = {
-  up: { chip: "bg-red-500/15 text-up", arrow: "text-up" },
-  down: { chip: "bg-emerald-500/15 text-down", arrow: "text-down" },
-  range: { chip: "bg-secondary text-muted-foreground", arrow: "text-muted-foreground" },
-};
-
-/** 波段解读：结构（上升/下降/震荡）+ 现价位置 + 关键位 + 历史波幅 */
-function SwingCard({ read, decimals }: { read: WatchSwingRead | null; decimals: number }) {
-  if (!read?.ok) {
-    return (
-      <div className="anim-rise d3 rounded-xl border border-border bg-card p-3 lg:p-4">
-        <h3 className="text-sm font-medium">波段结构</h3>
-        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-          {read?.reason ?? "这根 K 线的拐点还不够，暂时读不出波段结构。"}
-        </p>
-      </div>
-    );
-  }
-  const tone = SWING_TONE[read.trend];
-  const sup = read.levels.support;
-  const res = read.levels.resistance;
-  const px = read.price ?? null;
-  const gap = (v: number | null) => (px != null && v != null && v > 0 ? ((v - px) / px) * 100 : null);
-  return (
-    <div className="anim-rise d3 rounded-xl border border-border bg-card p-3 lg:p-4">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">波段结构（这根 K 线在走什么结构）</h3>
-        <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground"
-          title={read.note}>
-          {SCALES.find((x) => x.value === read.scale)?.label ?? "日 K"} · 反转阈值 {read.thresholdPct?.toFixed(2) ?? "--"}% · 共 {read.stats.legs} 段
-        </span>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${tone.chip}`}>{read.trendLabel}</span>
-        <span className="text-[11px]">{read.headline}</span>
-        {read.amplitudeNote && (
-          <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">{read.amplitudeNote}</span>
-        )}
-      </div>
-      <p className="mt-1.5 text-[11px] leading-relaxed">
-        <span className="mr-1 rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">怎么用</span>
-        {read.advice}
-      </p>
-
-      {/* 关键位：波段支撑 / 波段压力，带距现价多少 */}
-      <div className="mt-2 grid gap-2 sm:grid-cols-2">
-        {[
-          { label: "波段支撑", lv: sup, cls: "border-emerald-500/30 bg-emerald-500/[0.06]", val: "text-down" },
-          { label: "波段压力", lv: res, cls: "border-red-500/30 bg-red-500/[0.06]", val: "text-up" },
-        ].map(({ label, lv, cls, val }) => (
-          <div key={label} className={`rounded-lg border p-2 ${cls}`}>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[11px] text-muted-foreground">{label}</span>
-              <span className={`num text-sm font-semibold ${val}`}>{lv ? fmtNum(lv.price, decimals) : "--"}</span>
-            </div>
-            <div className="mt-0.5 flex items-baseline justify-between gap-2 text-[10px] text-muted-foreground">
-              <span>{lv ? `拐点时间 ${lv.t.slice(5, 16)}` : "还没确认出这个拐点"}</span>
-              {lv && gap(lv.price) != null && (
-                <span className={`num ${(gap(lv.price) ?? 0) < 0 ? "text-down" : "text-up"}`}>
-                  距现价 {(gap(lv.price) ?? 0) > 0 ? "+" : ""}{(gap(lv.price) ?? 0).toFixed(2)}%
-                </span>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* 最近几段：方向、幅度、几根 K 线、是否已确认 */}
-      <div className="mt-2 overflow-hidden rounded-lg border border-border">
-        <div className="flex items-center justify-between bg-secondary/40 px-2 py-1 text-[10px] text-muted-foreground">
-          <span>最近 {read.legs.length} 段（从新到旧）</span>
-          <span>
-            {read.current.positionPct != null && `现价在区间 ${read.current.positionPct}% 位置`}
-            {read.current.retracePct != null && read.trend !== "down" && ` · 回撤 ${read.current.retracePct}%`}
-          </span>
-        </div>
-        <ul className="divide-y divide-border">
-          {read.legs.map((l, k) => (
-            <li key={`${l.i0}-${l.i1}`} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2 py-1 text-[11px]">
-              <span className={`w-4 text-center ${l.dir === "up" ? "text-up" : "text-down"}`}>{l.dir === "up" ? "▲" : "▼"}</span>
-              <span className="num text-muted-foreground">
-                {fmtNum(l.from, decimals)} → {fmtNum(l.to, decimals)}
-              </span>
-              <span className={`num ${l.dir === "up" ? "text-up" : "text-down"}`}>
-                {(l.pct ?? 0) > 0 ? "+" : ""}{l.pct?.toFixed(2) ?? "--"}%
-              </span>
-              <span className="text-[10px] text-muted-foreground">{l.bars} 根</span>
-              {l.current && <span className="rounded bg-primary/10 px-1 py-0.5 text-[9px] text-primary">进行中</span>}
-              {!l.confirmed && !l.current && <span className="rounded bg-secondary px-1 py-0.5 text-[9px] text-muted-foreground">未确认</span>}
-              {k === 0 && <span className="ml-auto text-[9px] text-muted-foreground">最新</span>}
-            </li>
-          ))}
-        </ul>
-      </div>
-
-      {/* 历史波幅：判断这一波是不是走得比平常大 */}
-      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-        <span>已确认 {read.stats.confirmedLegs} 段（涨 {read.stats.upLegs} / 跌 {read.stats.downLegs}）</span>
-        <span>平均波幅 {read.stats.avgAmpPct?.toFixed(2) ?? "--"}%</span>
-        <span>最大 {read.stats.maxAmpPct?.toFixed(2) ?? "--"}% / 最小 {read.stats.minAmpPct?.toFixed(2) ?? "--"}%</span>
-        <span>平均 {read.stats.avgBars ?? "--"} 根 K 线一段</span>
-      </div>
-      <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">{read.note}</p>
     </div>
   );
 }
@@ -669,11 +563,11 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const [notifyOn, setNotifyOn] = useState<boolean>(() => {
     try { return localStorage.getItem(NOTIFY_KEY) !== "0"; } catch { return true; }
   });
-  // K 线下方几块内容（播报 / 复盘 / 方向评分 / T 点 / 波段）收成 tab，一屏只显示一块
+  // K 线下方几块内容（播报 / 复盘 / 方向评分 / T 点）收成 tab，一屏只显示一块
   const [cardTab, setCardTab] = useState<CardTabKey>(() => {
     try {
       const v = localStorage.getItem(CARD_TAB_KEY);
-      return v === "review" || v === "forecast" || v === "tpoint" || v === "swing" ? v : "signal";
+      return v === "review" || v === "forecast" || v === "tpoint" ? v : "signal";
     } catch { return "signal"; }
   });
   const pickTab = useCallback((k: CardTabKey) => {
@@ -824,13 +718,14 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const decimals = decimalsFor(price);
   const overall = data?.forecast?.overall;
   const levels = data?.forecast?.levels;
-  // 1 分钟级别只画当天：日内走势就该是一个交易日的一段，跨日拼在一起反而误导
+  // 分时只画当天：日内走势就该是一个交易日的一段，跨日拼在一起反而误导。
+  // 当天一根都没有（盘前 / 非交易日）就返回空数组，交给空状态说清楚，不拿昨天凑数。
   const kd = useMemo(() => {
     const all = data?.candles ?? [];
-    if (scale === 1 && all.length) {
+    if (scale === 1 && data?.kind !== "fund") {
+      if (!all.length) return [];
       const lastDay = String(all[all.length - 1]?.t ?? "").slice(0, 10);
-      const today = all.filter((b) => String(b.t).slice(0, 10) === lastDay);
-      if (today.length >= 2) return today;
+      return all.filter((b) => String(b.t).slice(0, 10) === lastDay);
     }
     return all.slice(-(DISPLAY_COUNT[scale] ?? 120));
   }, [data, scale]);
@@ -841,22 +736,10 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
     return out;
   }, [data, kd.length]);
 
-  // 接口的拐点下标对齐完整 candles；页面截尾/1 分钟只留当天后，要按时间映射到当前 kd。
-  // 同时保留 kd 前最后一个拐点（负下标），让第一段波段从图左边界外接进来。
-  const swingShown = useMemo(() => {
-    const points = data?.swing?.points ?? [];
-    if (!points.length || !kd.length) return [];
-    const idxByTime = new Map(kd.map((b, i) => [b.t, i]));
-    const mapped = points.flatMap((p) => {
-      const i = idxByTime.get(p.t);
-      return i == null ? [] : [{ ...p, i }];
-    });
-    const firstT = kd[0].t;
-    const before = points.filter((p) => p.t < firstT).at(-1);
-    return before ? [{ ...before, i: -1 }, ...mapped] : mapped;
-  }, [data, kd]);
-
   const isFund = data?.kind === "fund";
+  // 分时：场内标的 + 1 分钟档。图上只留今天，参考位换成当日高低 / 昨收 / 均价 / 5 分钟结构高低点。
+  const isIntraday = !isFund && scale === 1;
+  const intraday = isIntraday ? (data?.intraday ?? null) : null;
   const tp = data?.tpoints?.ok ? data.tpoints : null;
 
   // 当前标的的买卖记录（按持仓代码对齐，不靠名称猜）
@@ -911,7 +794,6 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
 
   // K 线下方几块内容的 tab 徽标（一眼看出哪块有情况）
   const guard = data?.tguard ?? null;
-  const swingRead = data?.swingRead ?? null;
   const reviewData = data?.review ?? null;
   const sigHits = (data?.signals?.alerts ?? []).filter((a) => a.level === "alert" || a.level === "warn").length;
   const allTabs: CardTabMeta[] = [
@@ -942,13 +824,6 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         : null,
       tone: data?.tpoints?.ok && data.tpoints.grade === "good" ? "bg-emerald-500/15 text-success" : "bg-secondary text-muted-foreground",
       show: !!data?.tpoints,
-    },
-    {
-      key: "swing", label: "波段",
-      badge: swingRead?.ok ? swingRead.trendLabel : null,
-      tone: swingRead?.trend === "up" ? "bg-red-500/15 text-up"
-        : swingRead?.trend === "down" ? "bg-emerald-500/15 text-down" : "bg-secondary text-muted-foreground",
-      show: !!data?.swing?.ok,
     },
   ];
   const cardTabs = allTabs.filter((t) => t.show);
@@ -1165,20 +1040,52 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
               K 线数据暂时取不到（行情接口偶发超时）
               <button className="ml-1 underline" onClick={() => void load(false)}>重试</button>
             </div>
+          ) : isIntraday && kd.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border p-6 text-center text-xs leading-relaxed text-muted-foreground">
+              今天还没有分时数据{marketOpen ? "（刚开盘，第一根还没出来）" : "（非交易日或盘前）"}
+              <br />分时只画当天，不拿昨天的走势凑。
+            </div>
           ) : (
-            <CandleChart bars={kd} ma={maShown} supports={levels?.supports ?? []}
-              resistances={levels?.resistances ?? []} vwap={data?.forecast?.vwap ?? null}
-              height={340} decimals={decimals} lineMode={isFund}
+            <CandleChart bars={kd} ma={isIntraday ? {} : maShown}
+              supports={isIntraday ? (intraday?.supports ?? []) : (levels?.supports ?? [])}
+              resistances={isIntraday ? (intraday?.resistances ?? []) : (levels?.resistances ?? [])}
+              vwap={isIntraday
+                ? (intraday?.vwap ?? data?.quote?.avgPrice ?? null)
+                : (data?.forecast?.vwap ?? null)}
+              baseline={isIntraday && intraday?.prevClose != null
+                ? { price: intraday.prevClose, label: "前收" } : null}
+              height={340} decimals={decimals} lineMode={isFund || isIntraday} volume={isIntraday}
               tpoints={tp ? { low: tp.low.price, high: tp.high.price } : null}
-              markers={markers} costLine={costLine} swing={swingShown} resetKey={`${code}|${scale}`} />
+              markers={markers} costLine={costLine} resetKey={`${code}|${scale}`} />
           )}
         </div>
+        {isIntraday && (
+          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground" title={intraday?.note}>
+            分时只画今天；虚线是阻力/支撑（当日高低、昨收、均价、5 分钟结构高低点），均价线是当日成交均价。
+            这些位置是公开量价算出来的参考，不是「到了就会反弹」的必到点。
+          </p>
+        )}
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-          <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 bg-primary" /> MA5</span>
-          <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3" style={{ background: "var(--chart-2)" }} /> MA10</span>
-          <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3" style={{ background: "var(--chart-4)" }} /> MA20</span>
-          {data?.forecast?.vwap != null && (
-            <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t border-dashed border-primary" /> 日内均价</span>
+          {/* 分时是指数/ETF 当天的折线，不叠均线；MA 图例只在 K 线档出现 */}
+          {!isIntraday && (
+            <>
+              <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 bg-primary" /> MA5</span>
+              <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3" style={{ background: "var(--chart-2)" }} /> MA10</span>
+              <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3" style={{ background: "var(--chart-4)" }} /> MA20</span>
+            </>
+          )}
+          {isIntraday && (
+            <>
+              <span className="flex items-center gap-1">
+                <i className="inline-block h-0.5 w-3 border-t border-dashed border-muted-foreground" /> 前收
+              </span>
+              <span className="flex items-center gap-1">
+                <i className="inline-block h-0.5 w-3" style={{ background: "var(--primary)" }} /> 分时价
+              </span>
+            </>
+          )}
+          {((isIntraday && (intraday?.vwap ?? data?.quote?.avgPrice) != null) || (!isIntraday && data?.forecast?.vwap != null)) && (
+            <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t border-dashed border-primary" /> 当日均价</span>
           )}
           {tp && (
             <>
@@ -1186,12 +1093,6 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
               <span className="flex items-center gap-1"><i className="inline-block h-0.5 w-3 border-t-2 border-dashed" style={{ borderColor: "var(--up)" }} /> 高抛 T 点</span>
               <span className="flex items-center gap-1"><i className="inline-block size-2 rounded-full" style={{ background: "var(--primary)" }} /> T 区间 · 触点点</span>
             </>
-          )}
-          {data?.swing?.ok && swingShown.length > 1 && (
-            <span className="flex items-center gap-1" title={data.swing.note}>
-              <i className="inline-block h-0.5 w-3" style={{ background: "var(--swing)" }} /> 波段 · {SCALES.find((s) => s.value === scale)?.label ?? "日 K"}
-              <i className="ml-1 inline-block h-0.5 w-3 border-t border-dashed" style={{ borderColor: "var(--swing)" }} /> 未确认段
-            </span>
           )}
           {markers.length > 0 && (
             <span className="flex items-center gap-1 text-success">
@@ -1209,7 +1110,6 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
             <span className="flex items-center gap-1">成本线 {fmtNum(costLine, decimals)}</span>
           )}
           {isFund && <span>净值日线 · 场外基金没有分钟行情</span>}
-          {data?.swing?.ok && <span title={data.swing.note}>波段按 {data.swing.thresholdPct?.toFixed(2) ?? "--"}% 反转阈值确认 · 虚线末段会回改</span>}
           <span>共 {kd.length} 根 · 源 {data?.sources?.candle ?? "--"}{data?.sources?.m1 ? ` / ${data.sources.m1}` : ""}</span>
         </div>
         {myTrades.length > 0 && markers.length === 0 && (
@@ -1219,7 +1119,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         )}
       </div>
 
-      {/* K 线下方几块内容收成 tab：播报 / 复盘 / 方向评分 / T 点 / 波段 */}
+      {/* K 线下方几块内容收成 tab：播报 / 复盘 / 方向评分 / T 点 */}
       {cardTabs.length > 1 && (
         <div className="anim-rise d2 flex flex-wrap items-center gap-1 rounded-xl border border-border bg-card p-1">
           {cardTabs.map((t) => (
@@ -1319,9 +1219,6 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         <TPointsCard
           tp={data?.tpoints ?? null} price={data?.quote?.price ?? null} decimals={decimals} guard={guard} />
       )}
-
-      {/* 波段：这根 K 线在走什么结构、现在处在哪、关键位在哪 */}
-      {tab === "swing" && <SwingCard read={swingRead} decimals={decimals} />}
     </div>
   );
 }

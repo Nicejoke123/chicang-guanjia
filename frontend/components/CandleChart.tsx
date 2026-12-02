@@ -1,9 +1,10 @@
 // 蜡烛图（M15 看盘）：纯 SVG 手绘，不引第三方图表库。
-// 结构：价格区（蜡烛 + MA + 支撑压力虚线 + 日内均价 + T 点 + 我的买卖点）+ 成交量区 + 右侧价格轴 + 底部时间轴 + 悬停十字光标。
-// 场外基金只有每日净值，没有开高低 → lineMode 画折线，不画蜡烛。
+// 结构：价格区（蜡烛或分时折线 + MA + 支撑压力虚线 + 昨收基准线 + 日内均价 + T 点 + 我的买卖点）
+//       + 成交量区 + 右侧价格轴 + 底部时间轴 + 悬停十字光标。
+// 场外基金只有每日净值、分时只有每分钟收盘价 → lineMode 画折线，不画蜡烛（分时用 volume 保留成交量区）。
 // 缩放：按住滚轮上下拖（或 Ctrl/⌘+滚轮、或右上角 ＋/－）放大缩小；放大后按住左键左右拖翻历史。
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { WatchBar, WatchLevel, WatchSwingPoint } from "../src/types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { WatchBar, WatchLevel } from "../src/types";
 
 export type ChartMarker = {
   i: number;                       // 说明：标在第几根 K 线上
@@ -28,8 +29,10 @@ type Props = {
   markers?: ChartMarker[];
   /** 我的买入均价（虚线） */
   costLine?: number | null;
-  /** 波段拐点（i 对齐 bars；已确认段实线，最后一个未确认点用虚线连接） */
-  swing?: WatchSwingPoint[];
+  /** 基准线（分时用昨收）：贯穿全图的细虚线 + 右侧小价签，颜色走中性灰，不跟支撑/压力撞色 */
+  baseline?: { price: number | null; label: string } | null;
+  /** 折线模式下是否仍画成交量区（分时看量能要画；场外基金没有成交量，不画） */
+  volume?: boolean;
   /** 换标的 / 换周期时清掉缩放（如 "sh600519|1"） */
   resetKey?: string;
 };
@@ -63,10 +66,9 @@ const fmtVol = (v: number | null | undefined) => {
 
 export function CandleChart({
   bars, ma, supports = [], resistances = [], vwap, height = 320, decimals = 2,
-  lineMode = false, tpoints = null, markers = [], costLine = null, swing = [], resetKey,
+  lineMode = false, tpoints = null, markers = [], costLine = null, baseline = null, volume, resetKey,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
-  const clipId = `swing-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
   // 缩放：可见根数（null = 全览）；panEnd = 视野右端离最后一根的根数，用来左右翻历史
@@ -107,23 +109,12 @@ export function CandleChart({
     () => markers.map((m) => ({ ...m, i: m.i - start })).filter((m) => m.i >= 0 && m.i < vb.length),
     [markers, start, vb.length],
   );
-  // 波段点仍使用整段 K 线的下标。缩小时多带左右各一个相邻点，线段由 SVG 裁到绘图区，
-  // 这样从窗口外走进来的波段不会在边缘凭空断掉。
-  const vswing = useMemo(() => {
-    const sorted = swing.filter((p) => Number.isInteger(p.i) && Number.isFinite(p.price)).slice()
-      .sort((a, b) => a.i - b.i);
-    const first = sorted.findIndex((p) => p.i >= start);
-    if (first < 0) return [];
-    const from = Math.max(0, first - 1);
-    let to = first;
-    while (to < sorted.length && sorted[to].i < end) to++;
-    if (to < sorted.length) to++;
-    return sorted.slice(from, to);
-  }, [swing, start, end]);
-
   const tpLow = tpoints?.low != null && Number.isFinite(tpoints.low) ? tpoints.low : null;
   const tpHigh = tpoints?.high != null && Number.isFinite(tpoints.high) ? tpoints.high : null;
   const cost = costLine != null && Number.isFinite(costLine) && costLine > 0 ? costLine : null;
+  const basePrice = baseline?.price != null && Number.isFinite(baseline.price) ? baseline.price : null;
+  // 折线模式默认不画成交量（场外基金没有量）；分时用 volume 显式打开
+  const showVol = volume ?? !lineMode;
 
   const geo = useMemo(() => {
     const n = vb.length;
@@ -131,8 +122,8 @@ export function CandleChart({
     const pad = { l: 4, r: 54, t: 8, b: 18 };
     const innerW = Math.max(10, width - pad.l - pad.r);
     const innerH = Math.max(60, height - pad.t - pad.b);
-    const volH = lineMode ? 0 : Math.round(innerH * 0.2);
-    const priceH = lineMode ? innerH : innerH - volH - 10;
+    const volH = showVol ? Math.round(innerH * 0.2) : 0;
+    const priceH = showVol ? innerH - volH - 10 : innerH;
     const volTop = pad.t + priceH + 10;
     const step = innerW / n;
 
@@ -144,19 +135,24 @@ export function CandleChart({
     const limitHi = rawMax * 1.03;
     const near = (p: number | null | undefined): p is number =>
       typeof p === "number" && Number.isFinite(p) && p >= limitLo && p <= limitHi;
-    const shownSupports = supports.filter((l) => near(l.price));
-    const shownResistances = resistances.filter((l) => near(l.price));
+    // 昨收既画基准线，也可能被后端当作压力/支撑列出来（tags[0] = 「前收」）：
+    // 同一价位叠两条虚线只会糊成一片，所以有基准线时把「前收」那条让给基准线，其余照画。
+    const dupOfBaseline = (l: WatchLevel) => basePrice != null && l.tags?.[0] === "前收";
+    const shownSupports = supports.filter((l) => near(l.price) && !dupOfBaseline(l));
+    const shownResistances = resistances.filter((l) => near(l.price) && !dupOfBaseline(l));
     const shownVwap = near(vwap) ? vwap : null;
     // T 点 / 买入均价 / 买卖点必须可见（哪怕在 1 分钟图上偏出去一点），所以不做 ±3% 过滤，
     // 只在偏得离谱（>8%）时丢——那种情况多半是周期没切对，画进来只会把 K 线压扁。
     const wide = (p: number | null | undefined): p is number =>
       typeof p === "number" && Number.isFinite(p) && p >= rawMin * 0.92 && p <= rawMax * 1.08;
+    // 昨收多半就在今日区间里；放宽到 ±8%，分时开盘头几分钟也能看到基准线
+    const shownBase = wide(basePrice) ? basePrice : null;
     const shownTpLow = wide(tpLow) ? tpLow : null;
     const shownTpHigh = wide(tpHigh) ? tpHigh : null;
     const shownCost = wide(cost) ? cost : null;
     const markerPrices = vmarkers.map((m) => m.price).filter((p) => wide(p));
     const pool = [...candlePool, ...shownSupports.map((l) => l.price), ...shownResistances.map((l) => l.price),
-      ...(shownVwap ? [shownVwap] : []),
+      ...(shownVwap ? [shownVwap] : []), ...(shownBase != null ? [shownBase] : []),
       ...(shownTpLow ? [shownTpLow] : []), ...(shownTpHigh ? [shownTpHigh] : []),
       ...(shownCost ? [shownCost] : []), ...markerPrices];
     let minP = Math.min(...pool);
@@ -185,25 +181,6 @@ export function CandleChart({
       }
       return { n: n2, d };
     });
-
-    // 波段点的 i 是「整段 K 线」里的绝对下标，而 x() 吃的是当前可见窗口内的下标：
-    // 放大后 start > 0，之前直接喂绝对下标会让整条波段线往右错位（用户反馈「一放大就乱了」）。
-    const swingSegments = [];
-    for (let i = 1; i < vswing.length; i++) {
-      const a = vswing[i - 1];
-      const b = vswing[i];
-      if (!Number.isFinite(a.price) || !Number.isFinite(b.price)) continue;
-      const ai = a.i - start;
-      const bi = b.i - start;
-      swingSegments.push({
-        key: `${a.i}-${b.i}`,
-        d: `M${x(ai).toFixed(1)},${y(a.price).toFixed(1)} L${x(bi).toFixed(1)},${y(b.price).toFixed(1)}`,
-        confirmed: a.confirmed && b.confirmed,
-      });
-    }
-    const swingDots = vswing
-      .filter((p) => p.i - start >= 0 && p.i - start < n)
-      .map((p) => ({ ...p, vi: p.i - start }));
 
     // 折线模式的净值曲线
     let navPath = "";
@@ -235,6 +212,27 @@ export function CandleChart({
       // 每个交易日一根标签（首日 + 各日开盘处），日期写在轴上最不容易误读
       timeIdx = days;
       labels = days.map((i) => vb[i].t.slice(5, 10));
+    } else if (n > 0 && String(vb[0].t ?? "").includes(":")) {
+      // 分钟图（分时 / 单日的 5·15·30·60 分）：每 30 分钟一个刻度，09:30 10:00 … 15:00。
+      // 240 根均分 6 个标签会落在 09:31 / 10:19 这种怪时间上，不如按整半点打。
+      const slots = ["09:30", "10:00", "10:30", "11:00", "11:30", "13:00", "13:30", "14:00", "14:30", "15:00"];
+      const firstAt = new Map<string, number>();
+      for (let i = 0; i < n; i++) {
+        const hm = String(vb[i].t).slice(11, 16);
+        if (!firstAt.has(hm)) firstAt.set(hm, i);
+      }
+      const hit = slots.flatMap((sl) => {
+        const i = firstAt.get(sl);
+        return i == null ? [] : [{ i, label: sl }];
+      });
+      if (hit.length >= 2) {
+        timeIdx = hit.map((h) => h.i);
+        labels = hit.map((h) => h.label);
+      } else {
+        const labelCount = Math.min(6, n);
+        timeIdx = Array.from({ length: labelCount }, (_, k) => Math.round((k * (n - 1)) / Math.max(1, labelCount - 1)));
+        labels = timeIdx.map((i) => vb[i].t.slice(11, 16) || vb[i].t.slice(5));
+      }
     } else {
       const labelCount = Math.min(6, n);
       timeIdx = Array.from({ length: labelCount }, (_, k) => Math.round((k * (n - 1)) / Math.max(1, labelCount - 1)));
@@ -294,12 +292,14 @@ export function CandleChart({
     const guardLow = shownTpLow != null ? canRight(y(shownTpLow)) : false;
     const guardHigh = shownTpHigh != null ? canRight(y(shownTpHigh)) : false;
     const guardCost = shownCost != null ? canRight(y(shownCost)) : false;
+    const guardBase = shownBase != null ? canRight(y(shownBase) - 4) : false;
 
     return { n, pad, innerW, innerH, volH, priceH, volTop, step, x, y, yVol, candleW, minP, maxP,
       maPaths, navPath, ticks, timeIdx, labels, shownSupports, shownResistances, shownVwap,
       resLabels, supLabels, shownTpLow, shownTpHigh, shownCost, guardLow, guardHigh, guardCost,
-      tpTouch, swingSegments, swingDots };
-  }, [vb, vma, vmarkers, vswing, supports, resistances, vwap, width, height, lineMode, tpLow, tpHigh, cost, start]);
+      shownBase, guardBase, showVol, tpTouch };
+  }, [vb, vma, vmarkers, supports, resistances, vwap, width, height, lineMode, showVol, basePrice,
+    tpLow, tpHigh, cost, start]);
 
   // 缩放：锚定光标所在的 K 线（不传 clientX 就锚在右端）
   const zoomBy = (factor: number, clientX?: number) => {
@@ -379,7 +379,6 @@ export function CandleChart({
 
   const active = geo && hover != null ? vb[Math.min(vb.length - 1, Math.max(0, hover))] : null;
   // 波段拐点并进现有读数：不会被 SVG 标题或透明热区挡住，点按/悬停 K 线都能看到。
-  const activeSwing = geo && hover != null ? geo.swingDots.find((p) => p.vi === hover) ?? null : null;
   const shownSupports = geo?.shownSupports ?? [];
   const shownResistances = geo?.shownResistances ?? [];
   const shownVwap = geo?.shownVwap ?? null;
@@ -411,13 +410,9 @@ export function CandleChart({
       onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp}
       onMouseLeave={() => { onUp(); setHover(null); }}>
       {geo && (
-        <svg width={width} height={height} role="img" aria-label={lineMode ? "净值走势图" : "K 线图"}
+        <svg width={width} height={height} role="img"
+          aria-label={lineMode ? (showVol ? "分时走势图" : "净值走势图") : "K 线图"}
           className={viewN < total ? "cursor-grab active:cursor-grabbing" : undefined}>
-          <defs>
-            <clipPath id={clipId}>
-              <rect x={geo.pad.l} y={geo.pad.t} width={geo.innerW} height={geo.priceH} />
-            </clipPath>
-          </defs>
           {/* 价格网格 */}
           {geo.ticks.map((t, i) => (
             <g key={`g${i}`}>
@@ -427,7 +422,7 @@ export function CandleChart({
                 className="num">{fmt(t.p, decimals)}</text>
             </g>
           ))}
-          {!lineMode && (
+          {geo.showVol && (
             <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.volTop - 4} y2={geo.volTop - 4}
               stroke="var(--border)" strokeWidth={0.6} opacity={0.6} />
           )}
@@ -460,7 +455,7 @@ export function CandleChart({
             })
           )}
           {/* 成交量柱（基金净值没有成交量，不画） */}
-          {!lineMode && vb.map((b, i) => {
+          {geo.showVol && vb.map((b, i) => {
             const v = b.volume ?? 0;
             if (!v) return null;
             const up = b.close >= b.open;
@@ -475,49 +470,44 @@ export function CandleChart({
             <path key={n} d={d} fill="none" stroke={MA_COLORS[n] ?? "var(--chart-3)"} strokeWidth={1.3}
               strokeLinejoin="round" strokeLinecap="round" opacity={0.95} />
           ))}
-          {/* 波段线：已确认拐点实线，最新未确认段虚线；只裁在价格区，不压成交量 */}
-          <g clipPath={`url(#${clipId})`}>
-            {geo.swingSegments.map((s) => (
-              <path key={s.key} d={s.d} fill="none" stroke="var(--swing)" strokeWidth={1.8}
-                strokeDasharray={s.confirmed ? undefined : "5 3"} strokeLinecap="round" strokeLinejoin="round"
-                opacity={s.confirmed ? 0.95 : 0.8} />
-            ))}
-            {geo.swingDots.map((p) => (
-              <circle key={`sw${p.i}`} cx={geo.x(p.vi)} cy={geo.y(p.price)} r={p.confirmed ? 2.7 : 2.5}
-                fill={p.confirmed ? "var(--swing)" : "var(--card)"} stroke="var(--swing)" strokeWidth={1.3}>
-                <title>{`${p.t} · ${p.kind === "high" ? "波段高点" : "波段低点"} ${fmt(p.price, decimals)} · ${p.confirmed ? "已确认" : "未确认"}`}</title>
-              </circle>
-            ))}
-          </g>
           {/* 支撑/压力 */}
-          {shownResistances.map((l, i) => (
-            <g key={`r${i}`}>
-              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(l.price)} y2={geo.y(l.price)}
-                stroke="var(--up)" strokeWidth={0.7} strokeDasharray={i === 0 ? "5 3" : "2 4"} opacity={i === 0 ? 0.75 : 0.4} />
-              {geo.resLabels[i] && (
-                <g opacity={i === 0 ? 1 : 0.72}>
-                  <rect x={geo.pad.l + 1} y={geo.y(l.price) - 13} width={labelW(`压力 ${fmt(l.price, decimals)}`)}
-                    height={12} rx={2} fill="var(--card)" opacity={0.86} />
-                  <text x={geo.pad.l + 3} y={geo.y(l.price) - 3.5} fontSize={9} fill="var(--up)"
-                    className="num">压力 {fmt(l.price, decimals)}</text>
-                </g>
-              )}
-            </g>
-          ))}
-          {shownSupports.map((l, i) => (
-            <g key={`s${i}`}>
-              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(l.price)} y2={geo.y(l.price)}
-                stroke="var(--down)" strokeWidth={0.7} strokeDasharray={i === 0 ? "5 3" : "2 4"} opacity={i === 0 ? 0.75 : 0.4} />
-              {geo.supLabels[i] && (
-                <g opacity={i === 0 ? 1 : 0.72}>
-                  <rect x={geo.pad.l + 1} y={geo.y(l.price) + 1} width={labelW(`支撑 ${fmt(l.price, decimals)}`)}
-                    height={12} rx={2} fill="var(--card)" opacity={0.86} />
-                  <text x={geo.pad.l + 3} y={geo.y(l.price) + 10.5} fontSize={9} fill="var(--down)"
-                    className="num">支撑 {fmt(l.price, decimals)}</text>
-                </g>
-              )}
-            </g>
-          ))}
+          {shownResistances.map((l, i) => {
+            // 有名字就写名字（分时上是「前收 / 当日高 / 均价 / 5分结构高」），没有才退回「压力」
+            const nm = l.tags?.[0] ?? "压力";
+            const text = `${nm} ${fmt(l.price, decimals)}`;
+            return (
+              <g key={`r${i}`}>
+                <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(l.price)} y2={geo.y(l.price)}
+                  stroke="var(--up)" strokeWidth={0.7} strokeDasharray={i === 0 ? "5 3" : "2 4"} opacity={i === 0 ? 0.75 : 0.4} />
+                {geo.resLabels[i] && (
+                  <g opacity={i === 0 ? 1 : 0.72}>
+                    <rect x={geo.pad.l + 1} y={geo.y(l.price) - 13} width={labelW(text)}
+                      height={12} rx={2} fill="var(--card)" opacity={0.86} />
+                    <text x={geo.pad.l + 3} y={geo.y(l.price) - 3.5} fontSize={9} fill="var(--up)"
+                      className="num">{text}</text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
+          {shownSupports.map((l, i) => {
+            const nm = l.tags?.[0] ?? "支撑";
+            const text = `${nm} ${fmt(l.price, decimals)}`;
+            return (
+              <g key={`s${i}`}>
+                <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(l.price)} y2={geo.y(l.price)}
+                  stroke="var(--down)" strokeWidth={0.7} strokeDasharray={i === 0 ? "5 3" : "2 4"} opacity={i === 0 ? 0.75 : 0.4} />
+                {geo.supLabels[i] && (
+                  <g opacity={i === 0 ? 1 : 0.72}>
+                    <rect x={geo.pad.l + 1} y={geo.y(l.price) + 1} width={labelW(text)}
+                      height={12} rx={2} fill="var(--card)" opacity={0.86} />
+                    <text x={geo.pad.l + 3} y={geo.y(l.price) + 10.5} fontSize={9} fill="var(--down)"
+                      className="num">{text}</text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
           {/* 日内均价 */}
           {shownVwap != null && (
             <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(shownVwap)} y2={geo.y(shownVwap)}
@@ -529,6 +519,15 @@ export function CandleChart({
               <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(geo.shownCost)} y2={geo.y(geo.shownCost)}
                 stroke="var(--muted-foreground)" strokeWidth={0.9} strokeDasharray="3 3" opacity={0.75} />
               {geo.guardCost && rightLabel(geo.y(geo.shownCost), `成本 ${fmt(geo.shownCost, decimals)}`, "var(--muted-foreground)", false)}
+            </g>
+          )}
+          {/* 基准线（分时用昨收）：中性灰细虚线 + 右列小价签；颜色刻意避开支撑绿 / 压力红 */}
+          {geo.shownBase != null && (
+            <g>
+              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(geo.shownBase)} y2={geo.y(geo.shownBase)}
+                stroke="var(--muted-foreground)" strokeWidth={0.8} strokeDasharray="4 3" opacity={0.7} />
+              {geo.guardBase && rightLabel(geo.y(geo.shownBase),
+                `${baseline?.label ?? "基准"} ${fmt(geo.shownBase, decimals)}`, "var(--muted-foreground)", false)}
             </g>
           )}
           {/* T 工作区间：低吸与高抛之间铺一层很淡的底色，一眼看出来「今天该在哪上下」 */}
@@ -673,12 +672,6 @@ export function CandleChart({
             收 <span className={active.close >= active.open ? "text-up" : "text-down"}>{fmt(active.close, decimals)}</span>
           </div>
           <div className="num text-muted-foreground">量 {fmtVol(active.volume)}</div>
-          {activeSwing && (
-            <div className="num mt-0.5 border-t border-border pt-0.5" style={{ color: "var(--swing)" }}>
-              {activeSwing.kind === "high" ? "波段高点" : "波段低点"} {fmt(activeSwing.price, decimals)}
-              <span className="ml-1 text-muted-foreground">· {activeSwing.confirmed ? "已确认" : "未确认，末段会回改"}</span>
-            </div>
-          )}
         </div>
       )}
     </div>

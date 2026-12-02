@@ -6,7 +6,7 @@ import {
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
   buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
-  buildSwingRead, SWING_READ_NOTE,
+  buildSwingRead, SWING_READ_NOTE, intradayLevels,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -88,7 +88,30 @@ const swV = swingPoints(vBars, 2);
 ok(swV.lows.some((l) => near(l.price, 9.5 * 0.999, 1e-6)), "swingPoints 抓到 V 形底低点",
   JSON.stringify(swV.lows));
 
-// ============ 2) 波段线：双阈值 + 反向确认 ============
+// ============ 1b) 分时的压力/支撑（intradayLevels） ============
+const m5 = [
+  { low: 9.9, high: 10.2 }, { low: 9.6, high: 10.0 }, { low: 9.95, high: 10.5 },
+  { low: 9.7, high: 10.1 }, { low: 9.85, high: 10.3 },
+];
+const il = intradayLevels({ quote: { price: 10.0, prevClose: 10.4, high: 10.5, low: 9.6, avgPrice: 9.9 }, m5Bars: m5 });
+ok(il && il.supports.length >= 1 && il.resistances.length >= 1, "分时：现价上方给压力、下方给支撑", JSON.stringify(il && ["s", il.supports.length, "r", il.resistances.length]));
+ok(il.supports.every((l) => l.price < 10.0) && il.resistances.every((l) => l.price > 10.0), "分时：支撑一律在现价下方、压力一律在上方");
+ok(il.supports[0].distPct >= il.supports[il.supports.length - 1].distPct, "分时：支撑按由近到远排");
+ok(il.resistances[0].distPct <= il.resistances[il.resistances.length - 1].distPct, "分时：压力按由近到远排");
+ok(il.prevClose === 10.4 && il.vwap === 9.9, "分时：昨收和均价原样给出", `${il.prevClose}/${il.vwap}`);
+ok(il.supports.some((l) => l.tags[0] === "均价" || l.tags[0] === "当日低") , "分时：支撑里能看到均价/当日低这类名字",
+  il.supports.map((l) => l.tags[0]).join(","));
+ok(il.resistances.some((l) => l.tags[0] === "前收"), "分时：现价低于昨收时，昨收就是压力",
+  il.resistances.map((l) => l.tags[0]).join(","));
+const ilDup = intradayLevels({ quote: { price: 10.0, prevClose: 9.9, high: 10.5, low: 9.5, avgPrice: 9.9001 } });
+ok(ilDup.supports.filter((l) => Math.abs(l.price - 9.9) < 0.005).length === 1, "分时：同一价位（0.15% 内）只留一条",
+  JSON.stringify(ilDup.supports));
+ok(intradayLevels({ quote: { price: 0 } }) === null && intradayLevels({}) === null, "分时：没有有效现价给 null（不编）");
+const ilWide = intradayLevels({ quote: { price: 10.0, prevClose: 9.0, high: 11.5, low: 8.5, avgPrice: 9.5 }, m5Bars: [] });
+ok(ilWide.supports.length <= 3 && ilWide.resistances.length <= 3, "分时：每侧最多 3 条，不会把图糊满",
+  `${ilWide.supports.length}/${ilWide.resistances.length}`);
+
+// ============ 2) 波段线：双阈值 + 反向确认（纯函数仍在用：找机会的方向评分要用） ============
 const swingBar = (i, close, high = close + 0.05, low = close - 0.05) => ({
   t: `2026-11-26 10:${String(i).padStart(2, "0")}:00`,
   open: close, close, high, low, volume: 1000, amount: close * 1000,
@@ -433,26 +456,27 @@ ok(typeof wb.signals.stance.advice === "string" && wb.signals.stance.advice.leng
 ok(typeof wb.signals.volume.ratio === "number", "播报带量能倍数");
 ok(typeof wb.signals.flow.available === "boolean", "播报标明资金口径是否可用");
 ok(wb.tguard && ["ok", "caution", "pause"].includes(wb.tguard.level), "HTTP 回包带做 T 闸门", String(wb.tguard?.level));
-ok(wb.swingRead && ["up", "down", "range"].includes(wb.swingRead.trend), "HTTP 回包带波段解读（结构三态之一）", String(wb.swingRead?.trend));
-ok(Array.isArray(wb.swingRead?.legs), "波段解读带分段列表");
-ok(typeof wb.swingRead?.advice === "string" && wb.swingRead.advice.length > 5, "波段解读带一句怎么用");
-ok(wb.swingRead?.levels && "support" in wb.swingRead.levels && "resistance" in wb.swingRead.levels, "波段解读给波段支撑/压力");
+ok(wb.intraday && typeof wb.intraday.note === "string" && wb.intraday.note.includes("不是必到"), "HTTP 回包带分时的压力/支撑（并说明不是必到点）", String(wb.intraday?.note?.slice(0, 12)));
+ok(Array.isArray(wb.intraday?.supports) && Array.isArray(wb.intraday?.resistances), "分时给支撑和压力两堆");
+ok(Number.isFinite(wb.intraday?.prevClose), "分时带昨收（画基准虚线用）", String(wb.intraday?.prevClose));
+ok(wb.intraday.supports.every((l) => l.price < (wb.quote?.price ?? Infinity)) && wb.intraday.resistances.every((l) => l.price > (wb.quote?.price ?? 0)),
+  "支撑都在现价下方、压力都在现价上方");
+ok(wb.intraday.supports.length <= 3 && wb.intraday.resistances.length <= 3, "每侧最多 3 条（图上不糊）",
+  `${wb.intraday.supports.length}/${wb.intraday.resistances.length}`);
+ok([...wb.intraday.supports, ...wb.intraday.resistances].every((l) => Array.isArray(l.tags) && l.tags.length >= 1 && Number.isFinite(l.distPct)),
+  "每条线都带名字（前收/当日低/均价/5分结构高低）和距现价百分比");
 ok(typeof wb.tguard.buyAllowed === "boolean", "闸门标明买侧是否允许");
 ok(Array.isArray(wb.tguard.reasons), "闸门带拦阻理由列表");
 ok(typeof wb.tguard.advice === "string" && wb.tguard.advice.length > 5, "闸门带一句做法建议");
-ok(wb.swing && wb.swing.scale === 5 && typeof wb.swing.ok === "boolean", "watch 回包带当前周期波段线");
-ok(Array.isArray(wb.swing.points) && wb.swing.points.every((p) =>
-  Number.isInteger(p.i) && p.i >= 0 && p.i < wb.candles.length && ["high", "low"].includes(p.kind)
-  && typeof p.confirmed === "boolean" && near(p.price, p.kind === "high" ? wb.candles[p.i].high : wb.candles[p.i].low, 0.011)),
-  "波段点下标、方向、确认标记与 K 线高低沿对齐");
-if (wb.swing.ok) ok(wb.swing.points.at(-1)?.confirmed === false, "HTTP 波段线末段为未确认");
+ok(!("swing" in wb) && !("swingRead" in wb), "回包不再带波段线/波段解读（用户 2026-12-02 要求去掉波段图）",
+  `swing=${"swing" in wb} swingRead=${"swingRead" in wb}`);
 
 const d = await get("watch", { code: "sh000001", scale: "240" });
 ok(d.status === 200 && d.body.ok === true, "GET watch scale=240 200 ok");
 ok(d.body.candles.length >= 60, "日 K ≥ 60 根", String(d.body.candles?.length));
 ok(d.body.candles[0].t.length === 10, "日 K 时间字段是日期", d.body.candles?.[0]?.t);
 ok(d.body.sources.candle === "daily", "日 K 标源为 daily");
-ok(d.body.swing?.scale === 240, "日 K 波段线使用日线周期阈值");
+ok(d.body.intraday === null, "日 K 那档没有「日内」概念，intraday 为 null");
 ok(d.body.forecast?.mode === "daily", "日 K 回包 forecast.mode=daily", String(d.body.forecast?.mode));
 ok(d.body.signals?.mode === "daily", "日 K 回包播报也是 daily 口径", String(d.body.signals?.mode));
 ok(d.body.signals?.volume?.ratioBasis === "volumeRatio" || d.body.signals?.volume?.ok === false,
@@ -656,7 +680,7 @@ ok(fw.body.tpoints?.ok === false && String(fw.body.tpoints?.reason ?? "").includ
   "场外基金不给 T 点，并说明份额 T+1 确认", String(fw.body.tpoints?.reason));
 ok((fw.body.forecast?.horizons ?? []).length === 0, "场外基金没有 1/5/10 分钟评分");
 ok(fw.body.quote?.volumeRatio === null && fw.body.quote?.amount === null, "基金快照没有量比/成交额（不编）");
-ok(fw.body.swing?.scale === 240 && Array.isArray(fw.body.swing?.points), "基金净值折线也带日线波段结构");
+ok(fw.body.intraday === null, "场外基金没有分时（只有每日净值），intraday 为 null");
 ok(String(fw.body.name ?? "").length > 0, "基金名称取到了", String(fw.body.name));
 
 const badFund = await get("watch", { code: "f12345", scale: "5" });
@@ -701,8 +725,11 @@ const m1lastX = String(m1x.body.candles?.[m1x.body.candles.length - 1]?.t ?? "")
 const m1ofDayX = (m1x.body.candles ?? []).filter((b) => String(b.t).slice(0, 10) === m1lastX);
 ok(m1ofDayX.length >= 1 && m1ofDayX.length <= 240, "最后一天的分时不超过 240 根", String(m1ofDayX.length));
 ok(m1ofDayX[m1ofDayX.length - 1].t === m1x.body.candles[m1x.body.candles.length - 1].t, "最后一天的分时在末尾（尾部切片对齐）");
-ok((m1x.body.swing?.points ?? []).every((p) => String(m1x.body.candles[p.i]?.t ?? "").slice(0, 10) === m1lastX),
-  "1 分钟波段拐点只属于当天，不跨隔夜确认");
+ok(m1x.body.intraday && Array.isArray(m1x.body.intraday.supports), "1 分钟（分时）档也带压力/支撑");
+ok((m1x.body.intraday?.supports ?? []).every((l) => Number(l.price) > 0 && Number(l.distPct) < 0),
+  "分时支撑：价格为正、距现价为负");
+ok([...(m1x.body.intraday?.supports ?? [])].every((l, i, arr) => i === 0 || arr[i - 1].distPct >= l.distPct),
+  "分时支撑按离现价由近到远排（先看最近那条）");
 
 // ============ 11) 自选（看盘 ☆ 写入的就是 settings.watchlist） ============
 const u11 = await post("create_user", { name: `自选${Date.now()}` });

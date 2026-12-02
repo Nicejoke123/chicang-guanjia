@@ -19,8 +19,8 @@ import {
   industryBreadth, marketBreadth, withHistory, sectorBreadthMap,
 } from "./breadth.mjs";
 import {
-  buildForecast, buildTPoints, buildSwingLine, buildSwingRead, buildWatchSignals, buildTGuard, classifyCode,
-  supportResistance, INDEX_PRESETS, SECTOR_PROXIES, buildReview,
+  buildForecast, buildTPoints, buildWatchSignals, buildTGuard, classifyCode,
+  supportResistance, intradayLevels, INDEX_PRESETS, SECTOR_PROXIES, buildReview,
 } from "./watch.mjs";
 import {
   yjbQrCreate, yjbQrState, yjbAccounts, yjbHoldings, mapYjbHoldings, diffYjbHolding,
@@ -106,16 +106,6 @@ async function watchPayload(code, scale) {
   }));
   const bars = scale === 240 ? dailyBars : (minute?.bars ?? []);
   if (!bars.length && !(m5?.bars ?? []).length) throw new Error("watch_no_data");
-  // 1 分钟页面只画当天，波段也只在当天内确认；隔夜跳空不算日内反转。
-  // startIndex 把当天切片的下标映射回完整 candles，接口契约仍与 K 线等长。
-  let swingBars = bars;
-  let swingStart = 0;
-  if (scale === 1 && bars.length) {
-    const lastDay = String(bars[bars.length - 1].t ?? "").slice(0, 10);
-    swingStart = bars.findIndex((b) => String(b.t ?? "").slice(0, 10) === lastDay);
-    if (swingStart < 0) swingStart = 0;
-    swingBars = bars.slice(swingStart);
-  }
   const forecast = buildForecast({
     m1Bars: m1?.bars ?? [],
     m5Bars: m5?.bars ?? [],
@@ -135,7 +125,6 @@ async function watchPayload(code, scale) {
     atr: forecast.indicators?.atr ?? null,
     kind,
   });
-  const swing = buildSwingLine({ bars: swingBars, scale, startIndex: swingStart });
   const signals = buildWatchSignals({
     bars,
     quote: q,
@@ -169,8 +158,12 @@ async function watchPayload(code, scale) {
     },
     candles: bars,
     ma: maLines(bars),
-    swing,
-    swingRead: buildSwingRead({ swing, bars: swingBars, price: q?.price ?? null, scale }),
+    // 分时（scale=1）才给日内压力/支撑；日 K 那档没有「日内」这个概念
+    intraday: scale === 240 ? null : intradayLevels({
+      quote: q,
+      m5Bars: m5?.bars ?? [],
+      price: q?.price ?? (bars.length ? bars[bars.length - 1].close : null),
+    }),
     forecast,
     tpoints,
     signals,
@@ -221,7 +214,7 @@ async function fundWatchPayload(code) {
   const price = q?.price ?? lastBar.close;
   const prevClose = q?.prevClose ?? (bars.length > 1 ? bars[bars.length - 2].close : price);
   const levels = supportResistance({ bars: bars.slice(-120), dailyBars: bars, vwap: null, price });
-  const swing = buildSwingLine({ bars, scale: 240 });
+
   const payload = {
     ok: true,
     code,
@@ -249,8 +242,8 @@ async function fundWatchPayload(code) {
     },
     candles: bars,
     ma: maLines(bars),
-    swing,
-    swingRead: buildSwingRead({ swing, bars, price, scale: 240 }),
+    // 场外只有每日净值：没有「日内」，压力/支撑给 null；波段图已下线（用户 2026-12-02 要求）
+    intraday: null,
     forecast: {
       ok: false,
       price,

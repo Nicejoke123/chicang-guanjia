@@ -652,81 +652,24 @@ export type WatchLevel = {
   price: number;
   distPct?: number | null;
   hits?: number;
+  /** 这条线的名字，如「前收 / 当日低 / 均价 / 5分结构低」；第一个画在价签上 */
   tags?: string[];
 };
 
-export type WatchSwingPoint = {
-  i: number;
-  t: string;
-  price: number;
-  kind: "high" | "low";
-  confirmed: boolean;
-};
-
-export type WatchSwingLine = {
-  ok: boolean;
-  reason?: string;
-  scale: number;
-  points: WatchSwingPoint[];
-  thresholdPct: number | null;
+/** 分时（1 分钟档）的参考位：昨收基准线 + 当日均价 + 现价上下方的压力支撑 */
+export type WatchIntraday = {
+  /** 昨收：画成贯穿全图的虚线基准 */
+  prevClose: number | null;
+  /** 当日成交均价（VWAP） */
+  vwap: number | null;
+  /** 现价下方，按离现价由近到远，最多 3 个 */
+  supports: WatchLevel[];
+  /** 现价上方，最多 3 个 */
+  resistances: WatchLevel[];
+  /** 口径说明：压力/支撑看的是当日高低、昨收、均价和 5 分钟结构高低点 */
   note: string;
 };
 
-/** 波段一段（相邻拐点之间） */
-export type WatchSwingLeg = {
-  from: number;
-  to: number;
-  fromKind: "high" | "low";
-  toKind: "high" | "low";
-  t0: string;
-  t1: string;
-  i0: number;
-  i1: number;
-  pct: number | null;
-  bars: number;
-  dir: "up" | "down";
-  confirmed: boolean;
-  current: boolean;
-};
-
-export type WatchSwingLevel = { price: number; i: number; t: string } | null;
-
-/** 波段解读：这根 K 线在走什么结构、现价处在哪、关键位在哪 */
-export type WatchSwingRead = {
-  ok: boolean;
-  reason?: string;
-  scale: number;
-  price?: number;
-  trend: "up" | "down" | "range";
-  trendLabel: string;
-  headline: string;
-  advice: string;
-  amplitudeNote?: string | null;
-  levels: { support: WatchSwingLevel; resistance: WatchSwingLevel };
-  current: {
-    dir: "up" | "down" | null;
-    pct: number | null;
-    bars: number | null;
-    positionPct: number | null;
-    retracePct: number | null;
-    reboundPct: number | null;
-  };
-  legs: WatchSwingLeg[];
-  stats: {
-    legs: number;
-    confirmedLegs: number;
-    upLegs: number;
-    downLegs: number;
-    avgAmpPct: number | null;
-    maxAmpPct: number | null;
-    minAmpPct: number | null;
-    avgBars: number | null;
-  };
-  thresholdPct: number | null;
-  note: string;
-};
-
-/** 波段一段（相邻拐点之间） */
 export type WatchVote = {
   key: string;
   label: string;
@@ -867,10 +810,9 @@ export type WatchData = {
   quote: WatchQuote | null;
   candles: WatchBar[];
   ma: Record<string, (number | null)[]>;
-  swing?: WatchSwingLine | null;
-  /** 波段解读（人话版：结构 / 位置 / 关键位 / 历史波幅） */
-  swingRead?: WatchSwingRead | null;
-  /** 波段解读（人话版：结构 / 位置 / 关键位 / 历史波幅） */
+  /** 分时的参考位（昨收 / 当日均价 / 现价上下方的压力支撑）；日 K 时为 null */
+  intraday?: WatchIntraday | null;
+  /** 日内 T 点：低吸 / 高抛价位与等级 */
   tpoints?: WatchTPoints | null;
   forecast: {
     ok: boolean;

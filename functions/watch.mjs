@@ -205,6 +205,72 @@ export function buildSwingLine({ bars = [], scale = 5, startIndex = 0 } = {}) {
 }
 
 // ---------- 波段解读 ----------
+/**
+ * 分时图上的压力/支撑（只服务「分时」这一档，日 K 不用）。
+ *
+ * 候选只有四类，全部来自当天看得见的东西，不预测、不算命：
+ * - 昨收（多空分界，最常被当成压力/支撑来用）
+ * - 当日最高 / 当日最低（已经走出来的极值）
+ * - 当日均价 VWAP（成交成本，跌破/站上都有意义）
+ * - 5 分钟结构的高低点（分形拐点里离现价最近的那两个）
+ * 分成两堆：价格在现价下方叫支撑、上方叫压力；每堆按离现价由近到远排，最多 3 个，同价位 0.15% 内去重。
+ */
+export function intradayLevels({ quote = null, m5Bars = [], price = null } = {}) {
+  const p = Number(price ?? quote?.price);
+  if (!Number.isFinite(p) || p <= 0) return null;
+  const prevClose = Number(quote?.prevClose);
+  const vwap = Number(quote?.avgPrice);
+  const dayHigh = Number(quote?.high);
+  const dayLow = Number(quote?.low);
+
+  const raw = [];
+  const add = (val, label) => {
+    const v = Number(val);
+    if (!Number.isFinite(v) || v <= 0) return;
+    raw.push({ price: v, label });
+  };
+  add(prevClose, "前收");
+  add(dayLow, "当日低");
+  add(dayHigh, "当日高");
+  add(vwap, "均价");
+
+  // 5 分钟分形拐点：只取「严格高于/低于左右各一根」的，避免把噪声当结构
+  const bars = Array.isArray(m5Bars) ? m5Bars : [];
+  let lastLow = null;
+  let lastHigh = null;
+  for (let i = 1; i < bars.length - 1; i++) {
+    const low = Number(bars[i]?.low);
+    const high = Number(bars[i]?.high);
+    if (Number.isFinite(low) && low < Number(bars[i - 1]?.low) && low < Number(bars[i + 1]?.low)) lastLow = low;
+    if (Number.isFinite(high) && high > Number(bars[i - 1]?.high) && high > Number(bars[i + 1]?.high)) lastHigh = high;
+  }
+  add(lastLow, "5分结构低");
+  add(lastHigh, "5分结构高");
+
+  const dedupe = (list) => {
+    const out = [];
+    for (const lv of list) {
+      if (out.some((x) => Math.abs(x.price - lv.price) / p <= 0.0015)) continue;
+      out.push(lv);
+    }
+    return out;
+  };
+  const withDist = (lv) => ({
+    price: Number(lv.price.toFixed(3)),
+    distPct: Number(((lv.price / p - 1) * 100).toFixed(2)),
+    tags: [lv.label],
+  });
+  const supports = dedupe(raw.filter((lv) => lv.price < p).sort((a, b) => b.price - a.price)).slice(0, 3).map(withDist);
+  const resistances = dedupe(raw.filter((lv) => lv.price > p).sort((a, b) => a.price - b.price)).slice(0, 3).map(withDist);
+  return {
+    prevClose: Number.isFinite(prevClose) && prevClose > 0 ? prevClose : null,
+    vwap: Number.isFinite(vwap) && vwap > 0 ? Number(vwap.toFixed(3)) : null,
+    supports,
+    resistances,
+    note: "压力/支撑看的是当日最高最低、昨收、当日均价（VWAP）和 5 分钟结构的高低点 —— 是位置参考，不是必到的点位",
+  };
+}
+
 // 输入就是 buildSwingLine 的拐点，把「结构 + 位置 + 关键位 + 历史波幅」翻译成人话。
 export const SWING_READ_NOTE = "波段结构按历史拐点读，末段未确认会随新 K 线回改；不构成投资建议。";
 
