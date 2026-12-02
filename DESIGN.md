@@ -1561,8 +1561,12 @@ HTTP（picks 一定存在、state/stateLabel/stateTone 齐全、signals ≥4、�
 
 **② 从别的页进「持仓」还在弹「添加持仓」**：`addSignal`（总览点「添加持仓」时 +1）原来只判 `addSignal > 0`，
 组件卸载时信号仍是 1，下次挂载又满足条件 → 又弹一次。
-修法：`consumedSignal = useRef(0)`，只有 `addSignal > consumedSignal.current` 才弹并记下已消费的值；
-验收：总览点「添加持仓」→ 跳持仓弹一次 → 关掉 → 去总览再点「持仓」→ **不弹**；再从总览点「添加持仓」→ 弹一次。
+**第一版修法踩了坑**：在 Positions 里用 `consumedSignal = useRef(0)` 记住「消费到哪个信号」—— 但切走 tab 时
+Positions 会**卸载**，`useRef` 跟着丢，回到持仓页又从 0 比 → 照样弹（实机验证时发现的）。
+**最终修法：信号消费后让 App 清零** —— Positions 弹窗打开后调 `onAddSignalConsumed()`，App 里
+`setAddSignal(0)`；下次总览再点「添加持仓」从 0 加回 1，条件成立。
+验收（线上实机走过一遍）：总览点「添加持仓」→ 跳持仓弹一次、弹窗居视口正中 → 取消 → 去总览再点「持仓」→ **不弹**；
+看盘 → 持仓 → **不弹**；再从总览点「添加持仓」→ 弹一次。
 
 **验证**：这两处是纯前端交互，`tsc` 干净 + 线上实机走查（见截图），不新增自动化断言。
 
@@ -1833,7 +1837,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | M5 | 场外基金手续费：trades.fee/net_amount；成本含申购费；FIFO 赎回费 |
 | M4 | 定投 dca_plans；trades.source；盘中估算 |
 | M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
-| 2026-12-02 · M26 分时固定一天 + 两处弹窗修复 | 用户反馈「分时图最好是不能放大缩小的，固定一天，然后下面的坐标时间点有问题」「添加持仓弹窗跑到内容中间」「从总览点了添加持仓后，之后点持仓 tab 都直接弹窗」：`functions/watch.mjs` 新增 `intradaySlots()`（240 个分钟槽 + 10 个刻度，分钟线标号是结束时刻，所以从 09:31 / 13:01 起），`functions/handler.mjs` 的 `scale=1` 改取 400 根 1 分钟数据并把 `slots/ticks` 放进 `intraday`；`CandleChart` 增加固定轴模式（按槽位画、未来槽留空、禁用缩放拖动、`11:30/13:00` 合并标签），`Watch` 的分时「今天」改按东八区判；`Positions` 的 `Modal` 改 `createPortal(…, document.body)` 修好被 `anim-rise` 的 transform 破坏的定位，`addSignal` 改为 `useRef` 只消费一次。`m15` 301 → **313 条断言**，全套 **1071 条全过** |
+| 2026-12-02 · M26 分时固定一天 + 两处弹窗修复 | 用户反馈「分时图最好是不能放大缩小的，固定一天，然后下面的坐标时间点有问题」「添加持仓弹窗跑到内容中间」「从总览点了添加持仓后，之后点持仓 tab 都直接弹窗」：`functions/watch.mjs` 新增 `intradaySlots()`（240 个分钟槽 + 10 个刻度，分钟线标号是结束时刻，所以从 09:31 / 13:01 起），`functions/handler.mjs` 的 `scale=1` 改取 400 根 1 分钟数据并把 `slots/ticks` 放进 `intraday`；`CandleChart` 增加固定轴模式（按槽位画、未来槽留空、禁用缩放拖动、`11:30/13:00` 合并标签），`Watch` 的分时「今天」改按东八区判；`Positions` 的 `Modal` 改 `createPortal(…, document.body)` 修好被 `anim-rise` 的 transform 破坏的定位，`addSignal` 改为「消费后由 App 清零」（`useRef` 版本因组件卸载丢失而无效）。`m15` 301 → **313 条断言**，全套 **1071 条全过** |
 | 2026-12-02 · M25 分时图 + 压力支撑，波段下线 | 按用户「能不能增加一个分时图，分时图上有压力和支撑位，波段图不要」：`functions/watch.mjs` 新增 `intradayLevels()`（昨收 / 当日高低 / 均价 / 5 分钟分形拐点 → 现价下方支撑、上方压力，各按由近到远 ≤3 条、0.15% 去重）；`functions/handler.mjs` 的 `watch` 回包新增 `intraday`（日 K 与场外为 null），并**移除** `swing` / `swingRead`；前端看盘 `1 分` 档改为「分时」折线图，`CandleChart` 新增 `baseline`（昨收虚线）与价签取名（前收/当日低/均价），删除波段 tab / 波段结构卡 / 紫色波段线 / 图例与阈值说明；`m15` 289 → **301 条断言**，全套 **1059 条全过** |
 | 2026-12-01 · M24 从养基宝同步持仓 | 按用户「基金加仓可以图片识别吗 → 或者可以同步养基宝的数据 → 你去 github 上找一找，有没有养基宝的 api」：从 GitHub `Ye-Yu-Mo/yjb-api` 拿到养基宝浏览器插件老接口的用法，`functions/yjb.mjs` 实现签名（`md5(路径+token+时间戳+SECRET)`）、二维码登录、账户/持仓读取、字段映射（不猜数）与 diff；`functions/handler.mjs` 新增 `yjb_qr / yjb_qr_state / yjb_status / yjb_preview / yjb_apply / yjb_unlink`，token 存 `settings.data.yjb` 且 `action=settings` 响应剥离、`set_settings` 原样接回；持仓页加「从养基宝同步」弹窗（二维码 → 扫码 → 预览勾选 → 导入，新增依赖 `qrcode`）；`m24-yjb-e2e.mjs` **30 条断言**，全套 **1047 条全过** |
 | 2026-12-01 · M23 场外按板块看 | 按用户「根据不同板块，到了可以补仓的节点，显示对应的板块，然后里面有一些比较强势优质的基金供挑选，然后可以加自选」：`functions/opps.mjs` 新增 `otcBoardState`（超跌 / 打折定投 / 趋势还在 / 先别动四态 + 优先级 + 5 个信号）与 `otcBoardGap`（离最近补仓节点还差多远）；`functions/handler.mjs` 把 M22 的「按持有行业找同类」换成 **22 板块判定 → 到位板块下钻挑 3 只基金**（板块判定复用 `marketSnapshot`，0 额外请求；到位不足 3 个用最接近的补齐；`picks.gate` 带大盘闸门）；前端 `Opportunities.tsx` 重写成「按板块看场外」卡片（板块名 + 节点徽标 + 信号 chips + 3 只基金 + **加自选** + 看盘 →）；`m20-opps-e2e.mjs` 218 → **250 条断言**，全套 **1017 条全过**；同日追加「场外是补仓+开仓」与「板块要卖出的也提醒下」两次修订（`otcBoardActionLabel` / `otcFundActionLabel` / `otcBoardSellState`） |
