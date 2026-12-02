@@ -401,7 +401,8 @@ export default function App() {
         ) : tab === "positions" ? (
           <Positions userId={user.id} positions={annotatedPositions}
             feeDefaults={data.fee_defaults} feeCfgByPos={data.fee_cfg_by_pos}
-            onChanged={onChanged} notify={notify} addSignal={addSignal} />
+            onChanged={onChanged} notify={notify} addSignal={addSignal}
+            onAddSignalConsumed={() => setAddSignal(0)} />
         ) : (
           <Settings userId={user.id} notify={notify} onChanged={onChanged} />
         )}

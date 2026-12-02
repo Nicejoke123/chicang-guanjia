@@ -44,7 +44,7 @@ interface NavPlan {
 }
 
 export default function Positions({
-  userId, positions, feeDefaults, feeCfgByPos, onChanged, notify, addSignal,
+  userId, positions, feeDefaults, feeCfgByPos, onChanged, notify, addSignal, onAddSignalConsumed,
 }: {
   userId: string;
   positions: PositionView[];
@@ -53,6 +53,8 @@ export default function Positions({
   onChanged: (opts?: { refresh?: boolean }) => void;
   notify: (msg: string, kind?: "ok" | "err") => void;
   addSignal: number;
+  /** 弹窗已打开：让 App 把 addSignal 清零，避免切走再回来又弹一次 */
+  onAddSignalConsumed: () => void;
 }) {
   const [editing, setEditing] = useState<PositionView | null>(null);
   const [trading, setTrading] = useState<PositionView | null>(null);
@@ -75,13 +77,13 @@ export default function Positions({
   }, [userId, showAdd, trading, dcaFor, tradesTick]);
   const reloadTrades = () => setTradesTick((x) => x + 1);
 
-  // 总览点「添加持仓」会把 addSignal 加一。信号是全局的，离开持仓页再回来时它还是旧值，
-  // 所以记住「已经消费到哪个信号」，只有更新（更大）时才弹窗，否则每次切回持仓 tab 都会弹。
-  const consumedSignal = useRef(0);
+  // 总览点「添加持仓」会把 addSignal 加一。信号在 App 里，持仓页切走会卸载，
+  // 所以不能只在组件里「记住消费过没」（卸载就丢），必须消费完让 App 把它清零，
+  // 否则每次切回持仓 tab 都会再弹一次。
   useEffect(() => {
-    if (addSignal > consumedSignal.current) {
-      consumedSignal.current = addSignal;
+    if (addSignal > 0) {
       setShowAdd(true);
+      onAddSignalConsumed();
     }
   }, [addSignal]);
 
