@@ -6,7 +6,7 @@ import {
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
   buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
-  buildSwingRead, SWING_READ_NOTE, intradayLevels,
+  buildSwingRead, SWING_READ_NOTE, intradayLevels, intradaySlots,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -110,6 +110,21 @@ ok(intradayLevels({ quote: { price: 0 } }) === null && intradayLevels({}) === nu
 const ilWide = intradayLevels({ quote: { price: 10.0, prevClose: 9.0, high: 11.5, low: 8.5, avgPrice: 9.5 }, m5Bars: [] });
 ok(ilWide.supports.length <= 3 && ilWide.resistances.length <= 3, "分时：每侧最多 3 条，不会把图糊满",
   `${ilWide.supports.length}/${ilWide.resistances.length}`);
+
+// ============ 1c) 分时的固定坐标轴（intradaySlots） ============
+const slotsInfo = intradaySlots();
+ok(slotsInfo.slots.length === 240, "分时固定一天 = 240 个分钟槽", String(slotsInfo.slots?.length));
+ok(slotsInfo.slots[0] === "09:31" && slotsInfo.slots[119] === "11:30", "上午槽：09:31 起、11:30 止（分钟线标的是结束时刻）",
+  `${slotsInfo.slots[0]}/${slotsInfo.slots[119]}`);
+ok(slotsInfo.slots[120] === "13:01" && slotsInfo.slots[239] === "15:00", "下午槽：13:01 起、15:00 止",
+  `${slotsInfo.slots[120]}/${slotsInfo.slots[239]}`);
+ok(slotsInfo.slots.every((x) => !x.startsWith("12:") && !x.startsWith("11:31")), "午休 11:30–13:00 不占槽");
+ok(slotsInfo.slots.every((x, i) => i === 0 || x > slotsInfo.slots[i - 1]), "槽位严格递增（图上从早到晚）");
+ok(slotsInfo.ticks.length >= 6 && slotsInfo.ticks[0] === "09:31" && slotsInfo.ticks.includes("15:00"),
+  "刻度含开盘第一根和收盘", slotsInfo.ticks.join(" "));
+ok(slotsInfo.ticks.every((t) => slotsInfo.slots.includes(t) || t === "13:00" || t === "10:00"),
+  "刻度都落在固定轴上（13:00/10:00 允许落在整点缝上）", slotsInfo.ticks.join(" "));
+ok(intradaySlots().slots.join() === slotsInfo.slots.join(), "同一输入两次结果一致（坐标轴不能抖）");
 
 // ============ 2) 波段线：双阈值 + 反向确认（纯函数仍在用：找机会的方向评分要用） ============
 const swingBar = (i, close, high = close + 0.05, low = close - 0.05) => ({
@@ -465,6 +480,11 @@ ok(wb.intraday.supports.length <= 3 && wb.intraday.resistances.length <= 3, "每
   `${wb.intraday.supports.length}/${wb.intraday.resistances.length}`);
 ok([...wb.intraday.supports, ...wb.intraday.resistances].every((l) => Array.isArray(l.tags) && l.tags.length >= 1 && Number.isFinite(l.distPct)),
   "每条线都带名字（前收/当日低/均价/5分结构高低）和距现价百分比");
+ok(Array.isArray(wb.intraday.slots) && wb.intraday.slots.length === 240, "回包带固定一天的 240 个时间槽（前端据此刻度）",
+  String(wb.intraday?.slots?.length));
+ok(wb.intraday.slots[0] === "09:31" && wb.intraday.slots[239] === "15:00", "时间槽从开盘第一根铺到收盘",
+  `${wb.intraday.slots?.[0]}…${wb.intraday.slots?.[239]}`);
+ok(Array.isArray(wb.intraday.ticks) && wb.intraday.ticks.length >= 6, "回包带该打的刻度列表", String(wb.intraday?.ticks?.length));
 ok(typeof wb.tguard.buyAllowed === "boolean", "闸门标明买侧是否允许");
 ok(Array.isArray(wb.tguard.reasons), "闸门带拦阻理由列表");
 ok(typeof wb.tguard.advice === "string" && wb.tguard.advice.length > 5, "闸门带一句做法建议");
@@ -726,6 +746,14 @@ const m1ofDayX = (m1x.body.candles ?? []).filter((b) => String(b.t).slice(0, 10)
 ok(m1ofDayX.length >= 1 && m1ofDayX.length <= 240, "最后一天的分时不超过 240 根", String(m1ofDayX.length));
 ok(m1ofDayX[m1ofDayX.length - 1].t === m1x.body.candles[m1x.body.candles.length - 1].t, "最后一天的分时在末尾（尾部切片对齐）");
 ok(m1x.body.intraday && Array.isArray(m1x.body.intraday.supports), "1 分钟（分时）档也带压力/支撑");
+{
+  // 只取 240 根时盘中下午会把早盘挤掉（时间轴从 10:00 起）—— 现在取 400 根，下午也该有早盘。
+  const nowHM = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(11, 16);
+  const firstHM = String(m1ofDayX[0]?.t ?? "").slice(11, 16);
+  if (m1ofDayX.length && nowHM > "13:00" && nowHM < "15:10") {
+    ok(firstHM <= "10:00", "下午跑时分时仍有早盘（不是从 10:00 之后才开始）", `首根 ${firstHM}`);
+  }
+}
 ok((m1x.body.intraday?.supports ?? []).every((l) => Number(l.price) > 0 && Number(l.distPct) < 0),
   "分时支撑：价格为正、距现价为负");
 ok([...(m1x.body.intraday?.supports ?? [])].every((l, i, arr) => i === 0 || arr[i - 1].distPct >= l.distPct),

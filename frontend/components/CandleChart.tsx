@@ -33,6 +33,13 @@ type Props = {
   baseline?: { price: number | null; label: string } | null;
   /** 折线模式下是否仍画成交量区（分时看量能要画；场外基金没有成交量，不画） */
   volume?: boolean;
+  /**
+   * 分时固定槽（240 个「HH:MM」，09:31…11:30 + 13:01…15:00）。
+   * 传了它就按固定时间轴铺开：还没走到的时间槽留空、x 轴不随 bar 根数伸缩，并且禁掉缩放/拖动。
+   */
+  slots?: string[];
+  /** 分时时间轴刻度（「HH:MM」，允许 13:00 这种没有 bar 的钟点，落在午休那道缝上） */
+  ticks?: string[];
   /** 换标的 / 换周期时清掉缩放（如 "sh600519|1"） */
   resetKey?: string;
 };
@@ -66,7 +73,8 @@ const fmtVol = (v: number | null | undefined) => {
 
 export function CandleChart({
   bars, ma, supports = [], resistances = [], vwap, height = 320, decimals = 2,
-  lineMode = false, tpoints = null, markers = [], costLine = null, baseline = null, volume, resetKey,
+  lineMode = false, tpoints = null, markers = [], costLine = null, baseline = null, volume,
+  slots, ticks, resetKey,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
@@ -94,21 +102,80 @@ export function CandleChart({
     setPanEnd(0);
   }, [resetKey]);
 
-  // 可见窗口（尾部对齐；放大后可以用 panEnd 往回翻）
-  const total = bars.length;
-  const viewN = total ? clamp(Math.round(zoomN ?? total), MIN_VISIBLE, total) : 0;
-  const end = total ? clamp(total - panEnd, viewN, total) : 0;
-  const start = Math.max(0, end - viewN);
-  const vb = useMemo(() => bars.slice(start, end), [bars, start, end]);
+  // ---- 分时固定槽 ----
+  // A 股 1 分钟线的标号是「这一分钟的结束时刻」：没有 09:30，第一根是 09:31；下午第一根是 13:01。
+  // 所以 bar → 槽位：09:31 = 槽 0 … 11:30 = 槽 119，13:01 = 槽 120 … 15:00 = 槽 239。
+  const slotCount = slots?.length ?? 0;
+  const slotMode = slotCount > 0;
+  const hmOf = (t: string): number | null => {
+    const raw = String(t ?? "");
+    const hm = raw.length > 5 ? raw.slice(11, 16) : raw.slice(0, 5);
+    if (!/^\d{2}:\d{2}$/.test(hm)) return null;
+    return Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5));
+  };
+  // bar 落到哪个槽（0..239），落在午休/收盘后就丢掉（隔夜尾巴不会混进来）
+  const slotOf = (t: string): number | null => {
+    const m0 = hmOf(t);
+    if (m0 == null) return null;
+    if (m0 >= 571 && m0 <= 690) return m0 - 571;              // 09:31–11:30
+    if (m0 >= 781 && m0 <= 900) return m0 - 781 + 120;        // 13:01–15:00
+    return null;
+  };
+  // 刻度落在哪条「分钟边界」上（1..240）：13:00 是 120，正好夹在 11:30(120) 和 13:01(121) 之间
+  const seamOf = (t: string): number | null => {
+    const m0 = hmOf(t);
+    if (m0 == null) return null;
+    if (m0 >= 571 && m0 <= 690) return m0 - 570;              // 09:31–11:30
+    if (m0 >= 780 && m0 <= 900) return m0 - 780 + 120;        // 13:00–15:00
+    return null;
+  };
+  const vslot = useMemo<(WatchBar | null)[]>(() => {
+    if (!slotMode) return [];
+    const arr: (WatchBar | null)[] = new Array(slotCount).fill(null);
+    // 1 分钟数据会多取几百根（跨到前一交易日），只认最后一根那天的 bar：
+    // 否则昨天的 bar 会填进同样的槽位，把今天的分时画花。
+    let day = "";
+    for (let i = bars.length - 1; i >= 0; i--) {
+      const b = bars[i];
+      if (b) { day = String(b.t ?? "").slice(0, 10); break; }
+    }
+    for (const b of bars) {
+      if (String(b.t ?? "").slice(0, 10) !== day) continue;
+      const i = slotOf(String(b.t));
+      if (i != null && i >= 0 && i < slotCount) arr[i] = b;
+    }
+    return arr;
+  }, [bars, slotMode, slotCount]);
+
+  // 可见窗口（尾部对齐；放大后可以用 panEnd 往回翻）。固定槽模式下没有窗口概念：整天 240 格
+  const total = slotMode ? slotCount : bars.length;
+  const viewN = slotMode ? slotCount : total ? clamp(Math.round(zoomN ?? total), MIN_VISIBLE, total) : 0;
+  const end = slotMode ? slotCount : total ? clamp(total - panEnd, viewN, total) : 0;
+  const start = slotMode ? 0 : Math.max(0, end - viewN);
+  const vb = useMemo<(WatchBar | null)[]>(
+    () => (slotMode ? vslot : bars.slice(start, end)),
+    [slotMode, vslot, bars, start, end],
+  );
   const vma = useMemo(() => {
     const out: Record<string, (number | null)[]> = {};
-    for (const [k, arr] of Object.entries(ma ?? {})) out[k] = (arr ?? []).slice(start, end);
+    // 固定槽模式下 x 轴是槽位、不是 bar 下标，均线切片对不上；分时页本来就不传 ma
+    for (const [k, arr] of Object.entries(ma ?? {})) out[k] = slotMode ? [] : (arr ?? []).slice(start, end);
     return out;
-  }, [ma, start, end]);
-  const vmarkers = useMemo(
-    () => markers.map((m) => ({ ...m, i: m.i - start })).filter((m) => m.i >= 0 && m.i < vb.length),
-    [markers, start, vb.length],
-  );
+  }, [ma, start, end, slotMode]);
+  const vmarkers = useMemo(() => {
+    if (slotMode) {
+      // markers 的下标对齐的是传进来的 bars（分时 = 当天的分钟 K），槽位要按时间重新算
+      const out: ChartMarker[] = [];
+      for (const m of markers) {
+        const t = bars[m.i]?.t;
+        if (t == null) continue;
+        const i = slotOf(String(t));
+        if (i != null && i >= 0 && i < slotCount) out.push({ ...m, i });
+      }
+      return out;
+    }
+    return markers.map((m) => ({ ...m, i: m.i - start })).filter((m) => m.i >= 0 && m.i < vb.length);
+  }, [markers, start, vb.length, slotMode, bars, slotCount]);
   const tpLow = tpoints?.low != null && Number.isFinite(tpoints.low) ? tpoints.low : null;
   const tpHigh = tpoints?.high != null && Number.isFinite(tpoints.high) ? tpoints.high : null;
   const cost = costLine != null && Number.isFinite(costLine) && costLine > 0 ? costLine : null;
@@ -128,7 +195,7 @@ export function CandleChart({
     const step = innerW / n;
 
     // 纵轴按 K 线本身定；离得超过 ±3% 的支撑压力既不画也不参与定标（否则 K 线会被压成一条线）
-    const candlePool = vb.flatMap((b) => [b.high, b.low]).filter((p) => Number.isFinite(p));
+    const candlePool = vb.flatMap((b) => (b ? [b.high, b.low] : [])).filter((p) => Number.isFinite(p));
     const rawMin = Math.min(...candlePool);
     const rawMax = Math.max(...candlePool);
     const limitLo = rawMin * 0.97;
@@ -162,7 +229,7 @@ export function CandleChart({
     minP -= padP;
     maxP += padP;
 
-    const vols = vb.map((b) => b.volume ?? 0);
+    const vols = vb.map((b) => b?.volume ?? 0);
     const maxVol = Math.max(1, ...vols);
 
     const x = (i: number) => pad.l + (i + 0.5) * step;
@@ -187,7 +254,7 @@ export function CandleChart({
     if (lineMode) {
       let open = false;
       for (let i = 0; i < n; i++) {
-        const v = vb[i].close;
+        const v = vb[i]?.close;
         if (v == null || !Number.isFinite(v)) { open = false; continue; }
         navPath += `${open ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
         open = true;
@@ -195,33 +262,65 @@ export function CandleChart({
     }
 
     const gridLines = 4;
-    const ticks = Array.from({ length: gridLines + 1 }, (_, k) => {
+    const gridTicks = Array.from({ length: gridLines + 1 }, (_, k) => {
       const p = minP + ((maxP - minP) * k) / gridLines;
       return { p, y: y(p) };
     });
 
     const dayOf = (t: string) => String(t ?? "").slice(0, 10);
     const days: number[] = []; // 每个交易日的首根下标
-    for (let i = 0; i < n; i++) {
-      if (i === 0 || dayOf(vb[i].t) !== dayOf(vb[i - 1].t)) days.push(i);
+    if (!slotMode) {
+      for (let i = 0; i < n; i++) {
+        const cur = vb[i];
+        if (!cur) continue;
+        const prev = i > 0 ? vb[i - 1] : null;
+        if (!prev || dayOf(cur.t) !== dayOf(prev.t)) days.push(i);
+      }
     }
-    const multiDay = days.length > 1;
+    const multiDay = !slotMode && days.length > 1;
     let timeIdx: number[];
     let labels: string[];
-    if (multiDay && days.length <= 6) {
+    let timeX: number[] | null = null;
+    if (slotMode) {
+      // 只画后端给的 10 个整点刻度，位置按「分钟边界」算（13:00 正好落在午休缝上）
+      // 11:30 和 13:00 是同一道缝（都落在分钟边界 120），两个标签叠一起没法看 → 合成「11:30/13:00」
+      const bySeam = new Map<number, string[]>();
+      for (const tk0 of ticks ?? []) {
+        const b = seamOf(tk0);
+        if (b == null) continue;
+        const lab = String(tk0).length > 5 ? String(tk0).slice(11, 16) : String(tk0).slice(0, 5);
+        bySeam.set(b, [...(bySeam.get(b) ?? []), lab]);
+      }
+      const tk = [...bySeam.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([b, labs]) => ({ b, label: [...new Set(labs)].join("/") }));
+      if (tk.length >= 2) {
+        timeX = tk.map((x) => clamp(pad.l + x.b * step, pad.l, width - pad.r));
+        timeIdx = tk.map((x) => clamp(x.b - 1, 0, Math.max(0, n - 1)));
+        labels = tk.map((x) => x.label);
+      } else {
+        // slots 有、ticks 没给（老缓存回包）：退回「每 30 分钟一个刻度」
+        const pick: number[] = [];
+        for (let i = 0; i < n; i += 30) pick.push(i);
+        if (pick[pick.length - 1] !== n - 1) pick.push(n - 1);
+        timeIdx = pick;
+        timeX = pick.map((i) => clamp(pad.l + (i + 0.5) * step, pad.l, width - pad.r));
+        labels = pick.map((i) => String((slots ?? [])[i] ?? "").slice(-5));
+      }
+    } else if (multiDay && days.length <= 6) {
       // 每个交易日一根标签（首日 + 各日开盘处），日期写在轴上最不容易误读
       timeIdx = days;
-      labels = days.map((i) => vb[i].t.slice(5, 10));
-    } else if (n > 0 && String(vb[0].t ?? "").includes(":")) {
+      labels = days.map((i) => String(vb[i]?.t ?? "").slice(5, 10));
+    } else if (n > 0 && String(vb[0]?.t ?? "").includes(":")) {
       // 分钟图（分时 / 单日的 5·15·30·60 分）：每 30 分钟一个刻度，09:30 10:00 … 15:00。
       // 240 根均分 6 个标签会落在 09:31 / 10:19 这种怪时间上，不如按整半点打。
-      const slots = ["09:30", "10:00", "10:30", "11:00", "11:30", "13:00", "13:30", "14:00", "14:30", "15:00"];
+      const halfHours = ["09:30", "10:00", "10:30", "11:00", "11:30", "13:00", "13:30", "14:00", "14:30", "15:00"];
       const firstAt = new Map<string, number>();
       for (let i = 0; i < n; i++) {
-        const hm = String(vb[i].t).slice(11, 16);
+        const hm = String(vb[i]?.t ?? "").slice(11, 16);
         if (!firstAt.has(hm)) firstAt.set(hm, i);
       }
-      const hit = slots.flatMap((sl) => {
+      const hit = halfHours.flatMap((sl) => {
         const i = firstAt.get(sl);
         return i == null ? [] : [{ i, label: sl }];
       });
@@ -231,12 +330,15 @@ export function CandleChart({
       } else {
         const labelCount = Math.min(6, n);
         timeIdx = Array.from({ length: labelCount }, (_, k) => Math.round((k * (n - 1)) / Math.max(1, labelCount - 1)));
-        labels = timeIdx.map((i) => vb[i].t.slice(11, 16) || vb[i].t.slice(5));
+        labels = timeIdx.map((i) => String(vb[i]?.t ?? "").slice(11, 16) || String(vb[i]?.t ?? "").slice(5));
       }
     } else {
       const labelCount = Math.min(6, n);
       timeIdx = Array.from({ length: labelCount }, (_, k) => Math.round((k * (n - 1)) / Math.max(1, labelCount - 1)));
-      labels = timeIdx.map((i) => (multiDay ? vb[i].t.slice(5, 10) : vb[i].t.slice(11, 16) || vb[i].t.slice(5)));
+      labels = timeIdx.map((i) => {
+        const t = String(vb[i]?.t ?? "");
+        return multiDay ? t.slice(5, 10) : t.slice(11, 16) || t.slice(5);
+      });
     }
 
     // 标签防重叠：从上往下扫，与前一个已画标签不足 11px 的档位只留虚线不画字
@@ -250,12 +352,19 @@ export function CandleChart({
     const tpTouch = (() => {
       const empty = { low: null as number | null, high: null as number | null, lowN: 0, highN: 0, intraday: false };
       if (shownTpLow == null && shownTpHigh == null) return empty;
-      const intraday = n > 0 && String(vb[0].t ?? "").includes(":");
-      const lastDay = n > 0 ? dayOf(vb[n - 1].t) : "";
+      const intraday = n > 0 && String(vb[0]?.t ?? "").includes(":");
+      // 固定槽模式下后面全是空槽，最后一天要取「最后一根真的有数据的 bar」
+      let lastDay = "";
+      for (let i = n - 1; i >= 0; i--) {
+        const b = vb[i];
+        if (b) { lastDay = dayOf(b.t); break; }
+      }
       const pool: number[] = [];
       for (let i = 0; i < n; i++) {
+        const b = vb[i];
+        if (!b) continue;
         // 分钟视图只看当天；日 K 视图里 T 点是「今天的日内价位」，只有最后一根有意义
-        if (intraday ? dayOf(vb[i].t) === lastDay : i === n - 1) pool.push(i);
+        if (intraday ? dayOf(b.t) === lastDay : i === n - 1) pool.push(i);
       }
       let low: number | null = null;
       let lowN = 0;
@@ -263,6 +372,7 @@ export function CandleChart({
       let highN = 0;
       for (const i of pool) {
         const b = vb[i];
+        if (!b) continue;
         if (shownTpLow != null && Number.isFinite(b.low) && b.low <= shownTpLow * 1.0005) {
           lowN += 1;
           if (low == null) low = i;
@@ -295,15 +405,15 @@ export function CandleChart({
     const guardBase = shownBase != null ? canRight(y(shownBase) - 4) : false;
 
     return { n, pad, innerW, innerH, volH, priceH, volTop, step, x, y, yVol, candleW, minP, maxP,
-      maPaths, navPath, ticks, timeIdx, labels, shownSupports, shownResistances, shownVwap,
+      maPaths, navPath, gridTicks, timeIdx, labels, timeX, shownSupports, shownResistances, shownVwap,
       resLabels, supLabels, shownTpLow, shownTpHigh, shownCost, guardLow, guardHigh, guardCost,
       shownBase, guardBase, showVol, tpTouch };
   }, [vb, vma, vmarkers, supports, resistances, vwap, width, height, lineMode, showVol, basePrice,
-    tpLow, tpHigh, cost, start]);
+    tpLow, tpHigh, cost, start, ticks, slotMode]);
 
   // 缩放：锚定光标所在的 K 线（不传 clientX 就锚在右端）
   const zoomBy = (factor: number, clientX?: number) => {
-    if (!total || !geo) return;
+    if (slotMode || !total || !geo) return;
     const next = clamp(Math.round(viewN * factor), MIN_VISIBLE, total);
     if (next === viewN) return;
     let anchorI = end - 1;
@@ -327,6 +437,7 @@ export function CandleChart({
     const el = wrapRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      if (slotMode) return; // 分时固定一天，不给缩放
       const zoomIntent = e.ctrlKey || e.metaKey || (e.buttons & 4) === 4;
       if (!zoomIntent) return;
       e.preventDefault();
@@ -350,6 +461,7 @@ export function CandleChart({
   });
 
   const onDown = (e: React.MouseEvent) => {
+    if (slotMode) return;
     if (e.button === 1) {
       e.preventDefault();
       drag.current = { mode: "mid", x: e.clientX, y: e.clientY, zoom0: viewN, pan0: panEnd };
@@ -361,6 +473,7 @@ export function CandleChart({
   };
 
   const onMove = (e: React.MouseEvent) => {
+    if (slotMode) return;
     const d = drag.current;
     if (!d) return;
     if (d.mode === "mid") {
@@ -377,8 +490,13 @@ export function CandleChart({
 
   const onUp = () => { drag.current = null; };
 
-  const active = geo && hover != null ? vb[Math.min(vb.length - 1, Math.max(0, hover))] : null;
-  // 波段拐点并进现有读数：不会被 SVG 标题或透明热区挡住，点按/悬停 K 线都能看到。
+  const active = geo && hover != null ? (vb[Math.min(vb.length - 1, Math.max(0, hover))] ?? null) : null;
+  // 折线末端那个小圆点：固定槽模式下尾部是「还没到的时间」，要落在最后一根真有数据的 bar 上
+  const lastIdx = (() => {
+    for (let i = vb.length - 1; i >= 0; i--) if (vb[i]) return i;
+    return -1;
+  })();
+  const lastBar = lastIdx >= 0 ? vb[lastIdx] : null;
   const shownSupports = geo?.shownSupports ?? [];
   const shownResistances = geo?.shownResistances ?? [];
   const shownVwap = geo?.shownVwap ?? null;
@@ -412,9 +530,9 @@ export function CandleChart({
       {geo && (
         <svg width={width} height={height} role="img"
           aria-label={lineMode ? (showVol ? "分时走势图" : "净值走势图") : "K 线图"}
-          className={viewN < total ? "cursor-grab active:cursor-grabbing" : undefined}>
+          className={!slotMode && viewN < total ? "cursor-grab active:cursor-grabbing" : undefined}>
           {/* 价格网格 */}
-          {geo.ticks.map((t, i) => (
+          {geo.gridTicks.map((t, i) => (
             <g key={`g${i}`}>
               <line x1={geo.pad.l} x2={width - geo.pad.r} y1={t.y} y2={t.y}
                 stroke="var(--border)" strokeWidth={0.6} strokeDasharray="2 3" opacity={0.75} />
@@ -431,13 +549,14 @@ export function CandleChart({
             <>
               <path d={geo.navPath} fill="none" stroke="var(--primary)" strokeWidth={1.7}
                 strokeLinejoin="round" strokeLinecap="round" />
-              {vb.length > 0 && (
-                <circle cx={geo.x(vb.length - 1)} cy={geo.y(vb[vb.length - 1].close)} r={2.6}
+              {lastBar && (
+                <circle cx={geo.x(lastIdx)} cy={geo.y(lastBar.close)} r={2.6}
                   fill="var(--primary)" stroke="var(--card)" strokeWidth={1.2} />
               )}
             </>
           ) : (
             vb.map((b, i) => {
+              if (!b) return null;
               const up = b.close >= b.open;
               const color = up ? "var(--up)" : "var(--down)";
               const cx = geo.x(i);
@@ -456,6 +575,7 @@ export function CandleChart({
           )}
           {/* 成交量柱（基金净值没有成交量，不画） */}
           {geo.showVol && vb.map((b, i) => {
+            if (!b) return null;
             const v = b.volume ?? 0;
             if (!v) return null;
             const up = b.close >= b.open;
@@ -612,18 +732,20 @@ export function CandleChart({
           {/* 时间轴 */}
           {geo.timeIdx.map((i, k) => {
             const anchor = k === 0 ? "start" : k === geo.timeIdx.length - 1 ? "end" : "middle";
-            const x = k === 0 ? geo.pad.l + 1 : k === geo.timeIdx.length - 1 ? width - geo.pad.r : geo.x(i);
+            const x = geo.timeX
+              ? geo.timeX[k]
+              : k === 0 ? geo.pad.l + 1 : k === geo.timeIdx.length - 1 ? width - geo.pad.r : geo.x(i);
             return (
               <text key={`t${i}`} x={x} y={height - 5} fontSize={9} fill="var(--muted-foreground)"
                 textAnchor={anchor}>{geo.labels[k]}</text>
             );
           })}
           {/* 十字光标 */}
-          {hover != null && vb[hover] && (
+          {hover != null && active && (
             <g pointerEvents="none">
               <line x1={geo.x(hover)} x2={geo.x(hover)} y1={geo.pad.t} y2={geo.volTop + geo.volH}
                 stroke="var(--foreground)" strokeWidth={0.7} strokeDasharray="3 3" opacity={0.45} />
-              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(vb[hover].close)} y2={geo.y(vb[hover].close)}
+              <line x1={geo.pad.l} x2={width - geo.pad.r} y1={geo.y(active.close)} y2={geo.y(active.close)}
                 stroke="var(--foreground)" strokeWidth={0.7} strokeDasharray="3 3" opacity={0.45} />
             </g>
           )}
@@ -643,7 +765,7 @@ export function CandleChart({
         </svg>
       )}
       {/* 缩放控制：＋/－/全览，手机或不想用滚轮时也能缩放 */}
-      {total > MIN_VISIBLE && (
+      {!slotMode && total > MIN_VISIBLE && (
         <div className="absolute right-[58px] top-1 z-10 flex items-center gap-0.5 rounded-md border border-border bg-card/90 px-1 py-0.5 text-[10px] text-muted-foreground shadow-sm backdrop-blur">
           <button type="button" onClick={() => zoomBy(1 / 1.4)} className="px-1 leading-5 hover:text-foreground"
             title="放大（也可按住滚轮上拖 / Ctrl+滚轮）" aria-label="放大">＋</button>

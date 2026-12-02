@@ -206,6 +206,29 @@ export function buildSwingLine({ bars = [], scale = 5, startIndex = 0 } = {}) {
 
 // ---------- 波段解读 ----------
 /**
+ * 分时的「固定一天」时间槽：240 个分钟槽（上午 120 + 下午 120），午休不占位。
+ * 前端拿它当固定坐标轴 —— 分时图不缩放、不拖动，一天的长度永远一样，
+ * 这样早上开盘时曲线只占左边一小段，收盘时铺满，跟券商的分时图一致。
+ * 同时给出该打刻度的整半点（09:31 是 A 股第一根，10:00 之后都是整半点）。
+ */
+export function intradaySlots() {
+  const pad = (h, m) => `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  const slots = [];
+  // 上午 09:31 … 11:30（第 1 根到第 120 根）
+  for (let i = 1; i <= 120; i++) {
+    const total = 9 * 60 + 30 + i;
+    slots.push(pad(Math.floor(total / 60), total % 60));
+  }
+  // 下午 13:01 … 15:00
+  for (let i = 1; i <= 120; i++) {
+    const total = 13 * 60 + i;
+    slots.push(pad(Math.floor(total / 60), total % 60));
+  }
+  const ticks = ["09:31", "10:00", "10:30", "11:00", "11:30", "13:00", "13:30", "14:00", "14:30", "15:00"];
+  return { slots, ticks };
+}
+
+/**
  * 分时图上的压力/支撑（只服务「分时」这一档，日 K 不用）。
  *
  * 候选只有四类，全部来自当天看得见的东西，不预测、不算命：

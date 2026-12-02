@@ -20,7 +20,7 @@ import {
 } from "./breadth.mjs";
 import {
   buildForecast, buildTPoints, buildWatchSignals, buildTGuard, classifyCode,
-  supportResistance, intradayLevels, INDEX_PRESETS, SECTOR_PROXIES, buildReview,
+  supportResistance, intradayLevels, intradaySlots, INDEX_PRESETS, SECTOR_PROXIES, buildReview,
 } from "./watch.mjs";
 import {
   yjbQrCreate, yjbQrState, yjbAccounts, yjbHoldings, mapYjbHoldings, diffYjbHolding,
@@ -92,9 +92,12 @@ async function watchPayload(code, scale) {
   const hit = watchCache.get(key);
   if (hit && Date.now() - hit.at < ttl) return hit.payload;
 
+  // 1 分钟要多取：240 根只覆盖最近 4 小时，盘中 14:00 之后早盘就被挤掉，
+  // 分时图的时间轴会从 10:00 起（用户 2026-12-02 反馈「坐标时间点有问题」就是它）。
+  const m1Count = scale === 1 ? 400 : 240;
   const [minute, m1, m5, daily, quotes, moneyFlow] = await Promise.all([
-    scale === 240 ? Promise.resolve(null) : fetchMinuteKline(code, scale, 240).catch(() => null),
-    fetchMinuteKline(code, 1, 240).catch(() => null),
+    scale === 240 ? Promise.resolve(null) : fetchMinuteKline(code, scale, scale === 1 ? 400 : 240).catch(() => null),
+    fetchMinuteKline(code, 1, m1Count).catch(() => null),
     fetchMinuteKline(code, 5, 240).catch(() => null),
     fetchKlineHistory(code, 240).catch(() => []),
     fetchTencentRealtime([code, "sh000001"]).catch(() => ({})), // 多要一个上证：做 T 闸门要看大盘
@@ -159,11 +162,18 @@ async function watchPayload(code, scale) {
     candles: bars,
     ma: maLines(bars),
     // 分时（scale=1）才给日内压力/支撑；日 K 那档没有「日内」这个概念
-    intraday: scale === 240 ? null : intradayLevels({
-      quote: q,
-      m5Bars: m5?.bars ?? [],
-      price: q?.price ?? (bars.length ? bars[bars.length - 1].close : null),
-    }),
+    intraday: (() => {
+      if (scale === 240) return null;
+      const lv = intradayLevels({
+        quote: q,
+        m5Bars: m5?.bars ?? [],
+        price: q?.price ?? (bars.length ? bars[bars.length - 1].close : null),
+      });
+      if (!lv) return null;
+      // 固定一天的坐标轴：240 个分钟槽 + 该打刻度的整半点（前端据此画轴，不再按根数均分）
+      const { slots, ticks } = intradaySlots();
+      return { ...lv, slots, ticks };
+    })(),
     forecast,
     tpoints,
     signals,

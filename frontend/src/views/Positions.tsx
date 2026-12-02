@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiGet, apiPost, ApiError } from "../api";
@@ -74,8 +75,14 @@ export default function Positions({
   }, [userId, showAdd, trading, dcaFor, tradesTick]);
   const reloadTrades = () => setTradesTick((x) => x + 1);
 
+  // 总览点「添加持仓」会把 addSignal 加一。信号是全局的，离开持仓页再回来时它还是旧值，
+  // 所以记住「已经消费到哪个信号」，只有更新（更大）时才弹窗，否则每次切回持仓 tab 都会弹。
+  const consumedSignal = useRef(0);
   useEffect(() => {
-    if (addSignal > 0) setShowAdd(true);
+    if (addSignal > consumedSignal.current) {
+      consumedSignal.current = addSignal;
+      setShowAdd(true);
+    }
   }, [addSignal]);
 
   // M10：定投扣款到期即进流水（先记待确认行），份额要等净值公布才折算。
@@ -508,15 +515,38 @@ function DcaForm({ position, plan, pendingNote, userId, onClose, onDone, notify 
 }
 
 // ---------------- shared modal shell ----------------
+// 必须挂到 body：页面上那层 <div className="anim-rise"> 有 animation-fill-mode: both 的 transform，
+// 带 transform 的祖先会成为 position: fixed 的包含块 —— 于是遮罩跟着 3000px 高的内容算尺寸，
+// 弹窗「居中」到内容中间去，用户在视口里根本看不见（要往下滚）。createPortal 到 body 就没这问题。
 function Modal({ title, children, onClose }: {
   title: string; children: React.ReactNode; onClose: () => void;
 }) {
-  return (
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  // onClose 每次渲染都是新函数，用 ref 存住，避免每次父组件重渲染都重新锁滚动/抢焦点
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeRef.current(); };
+    window.addEventListener("keydown", onKey);
+    // 打开就把焦点放到第一个可输入控件，键盘用户不用一路 Tab
+    const first = boxRef.current?.querySelector<HTMLElement>("input:not([type=hidden]), textarea, select");
+    first?.focus();
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
+  const overlay = (
     <div
       className="anim-fade fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-[2px] sm:items-center sm:p-6"
       onClick={onClose}
     >
       <div
+        ref={boxRef}
         className="anim-pop max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-border bg-card p-5 shadow-2xl sm:rounded-2xl lg:max-w-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -525,6 +555,7 @@ function Modal({ title, children, onClose }: {
       </div>
     </div>
   );
+  return createPortal(overlay, document.body);
 }
 
 const Field = ({ label, children, className }: {

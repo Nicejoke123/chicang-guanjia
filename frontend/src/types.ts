@@ -668,6 +668,10 @@ export type WatchIntraday = {
   resistances: WatchLevel[];
   /** 口径说明：压力/支撑看的是当日高低、昨收、均价和 5 分钟结构高低点 */
   note: string;
+  /** 固定 240 个时间槽（09:31…11:30 + 13:01…15:00）：分时按它铺满一整天，后面的槽留空 */
+  slots?: string[];
+  /** 时间轴要打的 10 个刻度（09:31 10:00 … 15:00；13:00 落在午休那道缝上） */
+  ticks?: string[];
 };
 
 export type WatchVote = {

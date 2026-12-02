@@ -724,8 +724,10 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
     const all = data?.candles ?? [];
     if (scale === 1 && data?.kind !== "fund") {
       if (!all.length) return [];
-      const lastDay = String(all[all.length - 1]?.t ?? "").slice(0, 10);
-      return all.filter((b) => String(b.t).slice(0, 10) === lastDay);
+      // 「今天」= 东八区今天，不是「最后一根那天」：盘前/非交易日只有上一交易日的 bar，
+      // 按最后一天取会把昨天的分时当成今天画（1 分钟接口还会多给几百根跨日数据）。
+      const todayCN = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+      return all.filter((b) => String(b.t).slice(0, 10) === todayCN);
     }
     return all.slice(-(DISPLAY_COUNT[scale] ?? 120));
   }, [data, scale]);
@@ -1055,14 +1057,17 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
               baseline={isIntraday && intraday?.prevClose != null
                 ? { price: intraday.prevClose, label: "前收" } : null}
               height={340} decimals={decimals} lineMode={isFund || isIntraday} volume={isIntraday}
+              slots={isIntraday ? intraday?.slots : undefined}
+              ticks={isIntraday ? intraday?.ticks : undefined}
               tpoints={tp ? { low: tp.low.price, high: tp.high.price } : null}
               markers={markers} costLine={costLine} resetKey={`${code}|${scale}`} />
           )}
         </div>
         {isIntraday && (
           <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground" title={intraday?.note}>
-            分时只画今天；虚线是阻力/支撑（当日高低、昨收、均价、5 分钟结构高低点），均价线是当日成交均价。
-            这些位置是公开量价算出来的参考，不是「到了就会反弹」的必到点。
+            分时固定一天（09:31–11:30 + 13:01–15:00 正好 240 格），不缩放、图上也
+            没有「根数」可调；虚线是阻力/支撑（当日高低、昨收、均价、5 分钟结构高低点），
+            均价线是当日成交均价。这些位置是公开量价算出来的参考，不是「到了就会反弹」的必到点。
           </p>
         )}
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
