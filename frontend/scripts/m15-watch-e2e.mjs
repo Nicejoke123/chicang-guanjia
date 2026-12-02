@@ -2,11 +2,11 @@
 // 用法：先起测试服务（PORT=8011 DB_DEV=memory node server.mjs），再 node scripts/m15-watch-e2e.mjs
 // 纯函数部分直接 import 生产模块（不另写一套公式，避免「自证」）。
 import {
-  HORIZONS, HORIZONS_DAILY, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
+  HORIZONS_DAILY, STRATEGY_WEIGHTS, INDEX_PRESETS, SECTOR_PROXIES,
   aggregateBars, emaSeries, macdSeries, atrSeries, bollingerSeries, swingPoints,
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
   buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
-  buildSwingRead, SWING_READ_NOTE, intradayLevels, intradaySlots,
+  buildSwingRead, SWING_READ_NOTE, intradayLevels, intradaySlots, horizonsForScale,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -179,7 +179,17 @@ ok(lvFlat.supports.length === 0 && lvFlat.resistances.length === 0, "空数据�
 // ============ 3) 方向评分 ============
 const weightsSum = Object.values(STRATEGY_WEIGHTS).reduce((s, v) => s + v, 0);
 ok(near(weightsSum, 1, 1e-9), "策略权重合计 = 1", String(weightsSum));
-ok(HORIZONS.map((h) => h.key).join(",") === "m1,m5,m10", "三档预测为 1/5/10 分钟");
+// 三档永远跟着「选中的周期」走：1 分钟图看未来 1/2/3 分钟，5 分钟图看 5/10/15 分钟（用户 2026-12-02 要求）
+ok(horizonsForScale(1).map((h) => h.label).join("/") === "未来 1 分钟/未来 2 分钟/未来 3 分钟",
+  "1 分钟图：三档是未来 1/2/3 分钟", horizonsForScale(1).map((h) => h.label).join("/"));
+ok(horizonsForScale(5).map((h) => h.label).join("/") === "未来 5 分钟/未来 10 分钟/未来 15 分钟",
+  "5 分钟图：三档是未来 5/10/15 分钟", horizonsForScale(5).map((h) => h.label).join("/"));
+ok(horizonsForScale(15).map((h) => h.minutes).join(",") === "15,30,45", "15 分钟图：三档是 15/30/45 分钟",
+  horizonsForScale(15).map((h) => h.minutes).join(","));
+ok(horizonsForScale(60).map((h) => h.minutes).join(",") === "60,120,180", "60 分钟图：三档是 60/120/180 分钟",
+  horizonsForScale(60).map((h) => h.minutes).join(","));
+ok(horizonsForScale(240).map((h) => h.key).join(",") === "d1,d2,d3", "日 K：三档回到未来 1/2/3 天");
+ok([1, 5, 15, 30, 60].every((s) => horizonsForScale(s).length === 3), "任何分钟周期都还是三档（不多不少）");
 ok(HORIZONS_DAILY.map((h) => h.key).join(",") === "d1,d2,d3", "日 K 三档为未来 1/2/3 天");
 ok(HORIZONS_DAILY.map((h) => h.aggregate).join(",") === "1,2,3", "日 K 三档分别按 1/2/3 根日线聚合");
 ok(INDEX_PRESETS.some((x) => x.code === "sh000001") && INDEX_PRESETS[0].code === "sh000001", "预置指数含上证且排第一");
@@ -202,13 +212,13 @@ ok(fcUp.horizons.every((h) => h.score >= -100 && h.score <= 100), "score ∈ [-1
 ok(fcUp.horizons.every((h) => h.probUp >= 0 && h.probUp <= 100), "probUp ∈ [0,100]");
 ok(fcUp.horizons.every((h) => ["up", "down", "flat"].includes(h.dir)), "dir 取值合法");
 ok(fcUp.horizons.every((h) => Math.sign(h.score) === 0 ? h.dir === "flat" : true), "score 为 0 时判震荡");
-ok(fcUp.horizons[0].dir === "up", "单边上涨时 1 分钟档偏多", `${fcUp.horizons[0].dir} ${fcUp.horizons[0].score}`);
+ok(fcUp.horizons[0].dir === "up", "单边上涨时第一档偏多", `${fcUp.horizons[0].dir} ${fcUp.horizons[0].score}`);
 ok(fcUp.horizons.every((h) => h.votes.every((v) => typeof v.detail === "string" && v.detail.length > 0)), "每个维度都有中文依据");
 ok(typeof fcUp.disclaimer === "string" && fcUp.disclaimer.includes("不构成投资建议"), "响应带免责声明");
 
 const fall = synth(Array.from({ length: 90 }, (_, i) => 10 * (1 - i * 0.0015)));
 const fcDown = buildForecast({ m1Bars: fall, m5Bars: fall, dailyBars: fall });
-ok(fcDown.horizons[0].score < 0 && fcDown.horizons[0].dir === "down", "单边下跌时 1 分钟档偏空",
+ok(fcDown.horizons[0].score < 0 && fcDown.horizons[0].dir === "down", "单边下跌时第一档偏空",
   `${fcDown.horizons[0].dir} ${fcDown.horizons[0].score}`);
 ok(fcDown.horizons[0].probUp < 50, "偏空时偏多概率 < 50", String(fcDown.horizons[0].probUp));
 
@@ -507,8 +517,21 @@ ok((d.body.forecast?.horizons ?? []).every((h) => h.label.includes("天")), "HTT
   (d.body.forecast?.horizons ?? []).map((h) => h.label).join("/"));
 ok((d.body.forecast?.horizons ?? []).every((h) => h.ok === true || typeof h.reason === "string"),
   "日 K 每档给结论或原因");
-ok(wb.forecast?.mode === "intraday" && wb.forecast.horizons.map((h) => h.key).join(",") === "m1,m5,m10",
-  "分钟周期仍走 1/5/10 分钟三档", String(wb.forecast?.mode));
+ok(wb.forecast?.mode === "intraday" && wb.forecast.horizons.map((h) => h.key).join(",") === "h1,h2,h3",
+  "分钟周期三档是 h1/h2/h3", String(wb.forecast?.mode));
+ok(wb.forecast?.scale === 5 && wb.forecast.horizons.map((h) => h.minutes).join(",") === "5,10,15",
+  "5 分钟图的回包：三档是未来 5/10/15 分钟", `${wb.forecast?.scale}/${(wb.forecast?.horizons ?? []).map((h) => h.minutes).join(",")}`);
+
+// 换周期，三档必须跟着变（这是这次需求的核心）
+const hz1 = await get("watch", { code: "sh588940", scale: "1" });
+ok(hz1.body.forecast?.horizons.map((h) => h.minutes).join(",") === "1,2,3",
+  "1 分钟图回包：三档变未来 1/2/3 分钟", (hz1.body.forecast?.horizons ?? []).map((h) => h.minutes).join(","));
+const hz15 = await get("watch", { code: "sh588940", scale: "15" });
+ok(hz15.body.forecast?.horizons.map((h) => h.minutes).join(",") === "15,30,45",
+  "15 分钟图回包：三档变未来 15/30/45 分钟", (hz15.body.forecast?.horizons ?? []).map((h) => h.minutes).join(","));
+ok(hz15.body.forecast.horizons.every((h) => h.bars === 240 || h.bars === 120 || h.bars === 80 || h.ok === false),
+  "每档用的是「当前周期」的 K 线聚合（15 分钟 → 240/120/80 根）",
+  hz15.body.forecast.horizons.map((h) => h.bars).join(","));
 
 const m1 = await get("watch", { code: "sz399001", scale: "1" });
 ok(m1.status === 200 && m1.body.ok === true, "GET watch 深成 1 分钟 200 ok");
@@ -698,7 +721,7 @@ ok(near(fwLast?.close, fw.body.quote?.price, 0.01), "净值快照 = 最后一根
   `${fwLast?.close} / ${fw.body.quote?.price}`);
 ok(fw.body.tpoints?.ok === false && String(fw.body.tpoints?.reason ?? "").includes("T+1"),
   "场外基金不给 T 点，并说明份额 T+1 确认", String(fw.body.tpoints?.reason));
-ok((fw.body.forecast?.horizons ?? []).length === 0, "场外基金没有 1/5/10 分钟评分");
+ok((fw.body.forecast?.horizons ?? []).length === 0, "场外基金没有分钟级方向评分");
 ok(fw.body.quote?.volumeRatio === null && fw.body.quote?.amount === null, "基金快照没有量比/成交额（不编）");
 ok(fw.body.intraday === null, "场外基金没有分时（只有每日净值），intraday 为 null");
 ok(String(fw.body.name ?? "").length > 0, "基金名称取到了", String(fw.body.name));

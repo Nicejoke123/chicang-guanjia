@@ -113,8 +113,11 @@ async function watchPayload(code, scale) {
     m1Bars: m1?.bars ?? [],
     m5Bars: m5?.bars ?? [],
     dailyBars,
+    // 方向评分的三档跟着选中的周期：1 分钟→1/2/3 分钟，5 分钟→5/10/15 分钟，日 K→1/2/3 天
+    scaleBars: bars,
+    scale,
     vwap: q?.avgPrice ?? null,
-    mode: scale === 240 ? "daily" : "intraday", // 日 K 视图给未来 1/2/3 天
+    mode: scale === 240 ? "daily" : "intraday",
   });
   // 日内 T 点：把支撑/压力 + ATR 换算成「低吸 / 高抛」两个价位（§6.18）
   const kind = classifyCode(code, q?.name ?? "");
@@ -262,7 +265,7 @@ async function fundWatchPayload(code) {
       overall: { score: 0, dir: "flat", dirLabel: "不适用" },
       indicators: null,
       vwap: null,
-      disclaimer: "场外基金每天只有一个净值，没有分钟行情，1/5/10 分钟方向评分不适用。",
+      disclaimer: "场外基金每天只有一个净值，没有分钟行情，分钟级方向评分不适用。",
     },
     tpoints: {
       ok: false,
@@ -2124,7 +2127,7 @@ async function route(action, method, request, supabase, url) {
       return json({ ok: true, ...snap, sectors, breadth: bw });
     }
     if (action === "watch") {
-      // M15 实时看盘：分钟 K 线 + 1/5/10 分钟方向评分。公开行情、不含用户数据，免 user_id。
+      // M15 实时看盘：分钟 K 线 + 跟着当前周期走的三档方向评分。公开行情、不含用户数据，免 user_id。
       const code = (url.searchParams.get("code") ?? "sh000001").trim();
       if (!isExchangeCode(code) && !isFundCode(code)) return json({ error: "invalid_code", ok: false }, 400);
       const scale = Number(url.searchParams.get("scale") ?? 5);

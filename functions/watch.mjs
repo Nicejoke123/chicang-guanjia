@@ -29,11 +29,23 @@ export const INDEX_PRESETS = [
 export const SECTOR_PROXIES = SECTOR_UNIVERSE.map((s) => ({ code: s.code, name: s.name, group: s.group }));
 
 // 三档预测：1 分钟用 1 分钟线；5 分钟用 5 分钟线；10 分钟用 5 分钟线两两合成
-export const HORIZONS = [
-  { key: "m1", label: "未来 1 分钟", source: "m1", aggregate: 1 },
-  { key: "m5", label: "未来 5 分钟", source: "m5", aggregate: 1 },
-  { key: "m10", label: "未来 10 分钟", source: "m5", aggregate: 2 },
-];
+/**
+ * 方向评分的三档**永远跟着「当前选中的周期」走**（用户 2026-12-02 要求）：
+ * 1 分钟图看未来 1/2/3 分钟，5 分钟图看未来 5/10/15 分钟，15 分钟图看 15/30/45 ……
+ * 日 K 那档看未来 1/2/3 个交易日（见 HORIZONS_DAILY）。
+ * 每一档都用「当前周期的 K 线」按 k 根聚合来分析，所以档位里写的是「未来 N 分钟」而不是固定 1/5/10。
+ */
+export function horizonsForScale(scale = 5) {
+  const s = Math.max(1, Math.round(Number(scale) || 5));
+  if (s >= 240) return HORIZONS_DAILY;
+  return [1, 2, 3].map((k) => ({
+    key: `h${k}`,
+    label: `未来 ${s * k} 分钟`,
+    minutes: s * k,       // 这一档对应多少分钟之后
+    bars: k,              // = 未来第 k 根「当前周期」的 K 线
+    aggregate: k,         // 分析时把当前周期按 k 根聚合（口径随档位一起放粗）
+  }));
+}
 
 // 日 K 视图的三档：未来 1 / 2 / 3 天（三个交易日）。日线只有一份（没有「日线的日线」），
 // 所以三档的差别来自聚合倍数——2 天档用 2 根日线合成一根，3 天档用 3 根，
@@ -653,19 +665,25 @@ function dirOf(score) {
 }
 
 // 主入口：三档预测 + 支撑压力 + 关键指标
-export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap = null, mode = "intraday" }) {
+export function buildForecast({
+  m1Bars = [], m5Bars = [], dailyBars = [], scaleBars = [], scale = 5, vwap = null, mode = "intraday",
+}) {
   // mode = "daily"：日 K 视图，三档换成未来 1/2/3 天，取数用日线本身
   const isDaily = mode === "daily";
-  const seriesByKey = isDaily ? { daily: dailyBars } : { m1: m1Bars, m5: m5Bars };
+  // 分钟档用「当前选中周期」的 K 线（scaleBars）；拿不到才退回 5 分钟 / 1 分钟，保证老调用不炸
+  const series = isDaily
+    ? dailyBars
+    : (scaleBars.length ? scaleBars : m5Bars.length ? m5Bars : m1Bars);
+  const horizonList = horizonsForScale(isDaily ? 240 : scale);
   const dailyCtx = dailyContext(dailyBars);
   const horizons = [];
-  for (const h of (isDaily ? HORIZONS_DAILY : HORIZONS)) {
-    const raw = seriesByKey[h.source] ?? [];
-    const bars = aggregateBars(raw, h.aggregate);
+  for (const h of horizonList) {
+    const bars = aggregateBars(series, h.aggregate);
     if (bars.length < 25) {
       horizons.push({
         key: h.key,
         label: h.label,
+        minutes: h.minutes ?? null,
         ok: false,
         reason: "样本不足（该周期还没攒够 25 根）",
         dir: "flat",
@@ -695,6 +713,7 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
     horizons.push({
       key: h.key,
       label: h.label,
+      minutes: h.minutes ?? null,
       ok: true,
       dir,
       dirLabel,
@@ -717,7 +736,9 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
     });
   }
 
-  const baseBars = aggregateBars(isDaily ? dailyBars : m5Bars, 1);
+  // 价位（支撑/压力）继续看 5 分钟结构：分钟档用它更稳，1 分钟的分形全是噪声
+  const levelSource = isDaily ? dailyBars : (m5Bars.length >= 25 ? m5Bars : series);
+  const baseBars = aggregateBars(levelSource, 1);
   const price = baseBars.length ? last(baseBars).close : null;
   const levels = supportResistance({
     bars: baseBars.length >= 25 ? baseBars : (isDaily ? dailyBars : m1Bars),
@@ -730,6 +751,7 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
   return {
     ok: valid.length > 0,
     mode: isDaily ? "daily" : "intraday",
+    scale: isDaily ? 240 : scale,
     price: round(price, 3),
     horizons,
     levels,
@@ -748,7 +770,7 @@ export function buildForecast({ m1Bars = [], m5Bars = [], dailyBars = [], vwap =
     vwap: vwap ?? null,
     disclaimer: isDaily
       ? "日线方向评分为公开量价的启发式打分（未来 1/2/3 个交易日，分别按 1/2/3 根日线聚合），概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。"
-      : "分钟级方向评分为公开量价的启发式打分，概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。",
+      : `方向评分跟着当前周期走（${(horizonList ?? []).map((h) => h.label).join(" / ")}），只用公开量价的启发式打分，概率是信心刻度而非回测胜率；不预测点位、不构成投资建议。`,
   };
 }
 

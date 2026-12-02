@@ -739,6 +739,14 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   }, [data, kd.length]);
 
   const isFund = data?.kind === "fund";
+  // 方向评分三档的档位文案（跟着选中周期变）：「未来 5 / 10 / 15 分钟」
+  const horizonTitle = (() => {
+    const labels = (data?.forecast?.horizons ?? []).map((h) => h.label.replace("未来 ", "").trim());
+    if (!labels.length) return "";
+    const unit = labels[0].replace(/^[\d.]+\s*/, "");       // 分钟 / 天
+    const nums = labels.map((l) => l.replace(/[^\d.]/g, ""));
+    return nums.every((n) => n) ? `未来 ${nums.join(" / ")} ${unit}` : labels.join(" / ");
+  })();
   // 分时：场内标的 + 1 分钟档。图上只留今天，参考位换成当日高低 / 昨收 / 均价 / 5 分钟结构高低点。
   const isIntraday = !isFund && scale === 1;
   const intraday = isIntraday ? (data?.intraday ?? null) : null;
@@ -1156,12 +1164,12 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
       {/* 复盘：按今日行情推算的解读（不是预测）—— 文案全在后端 points / flags 里，前端只做展示 */}
       {tab === "review" && reviewData?.ok && <ReviewCard review={reviewData} decimals={decimals} />}
 
-      {/* 方向评分：分钟周期是 1/5/10 分钟，日 K 是未来 1/2/3 天（场外基金没有分钟行情，整块不显示） */}
+      {/* 方向评分：三档永远跟着选中的周期（1 分钟→1/2/3 分钟，5 分钟→5/10/15 分钟，日 K→1/2/3 天） */}
       {tab === "forecast" && !isFund && (
       <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-medium">
-            {scale === 240 ? "日线方向评分（未来 1 / 2 / 3 天）" : "短线方向评分（1 / 5 / 10 分钟）"}
+            {scale === 240 ? "日线方向评分（未来 1 / 2 / 3 天）" : `短线方向评分（${horizonTitle || "当前周期"}）`}
           </h3>
           {overall && (
             <span className={`rounded-full border px-2 py-0.5 text-[11px] ${dirBg(overall.dir)}`}>
