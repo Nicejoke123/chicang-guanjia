@@ -533,6 +533,28 @@ ok(hz15.body.forecast.horizons.every((h) => h.bars === 240 || h.bars === 120 || 
   "每档用的是「当前周期」的 K 线聚合（15 分钟 → 240/120/80 根）",
   hz15.body.forecast.horizons.map((h) => h.bars).join(","));
 
+// T 点的档位必须跟着周期变：1 分钟按 1 分钟结构、15 分钟按 15 分钟结构、日 K 按日线结构
+const tp1 = await get("watch", { code: "sh600519", scale: "1" });
+ok(tp1.body.tpoints?.period?.scale === 1 && tp1.body.tpoints.period.label === "1 分钟结构",
+  "1 分钟图：T 点按 1 分钟结构算", JSON.stringify(tp1.body.tpoints?.period));
+const tp15 = await get("watch", { code: "sh600519", scale: "15" });
+ok(tp15.body.tpoints?.period?.scale === 15 && tp15.body.tpoints.period.label === "15 分钟结构",
+  "15 分钟图：T 点按 15 分钟结构算", JSON.stringify(tp15.body.tpoints?.period));
+const tpD = await get("watch", { code: "sh600519", scale: "240" });
+ok(tpD.body.tpoints?.period?.scale === 240 && tpD.body.tpoints.period.label === "日线结构",
+  "日 K：T 点按日线结构算（波段 T 点）", JSON.stringify(tpD.body.tpoints?.period));
+ok(tpD.body.tpoints?.period?.intradayLabel === "当日", "日 K：区间文案写「当日」");
+// 同一只票、同一时刻：1 分钟档与日线档的 T 点价位不该是同一组数字（否则就是没跟着周期变）
+ok(tp1.body.tpoints?.low?.price !== tpD.body.tpoints?.low?.price
+  || tp1.body.tpoints?.high?.price !== tpD.body.tpoints?.high?.price,
+  "1 分钟档与日线档的 T 点价位不同（确实按周期重算）",
+  `${tp1.body.tpoints?.low?.price}/${tp1.body.tpoints?.high?.price} vs ${tpD.body.tpoints?.low?.price}/${tpD.body.tpoints?.high?.price}`);
+// 当日区间是「今天的高低点」，不该因为换周期而变
+const rg1 = tp1.body.tpoints?.intraday, rgD = tpD.body.tpoints?.intraday;
+ok(rg1 && rgD && rg1.high === rgD.high && rg1.low === rgD.low,
+  "当日最高/最低与选中周期无关（换周期不该改今天的高低点）",
+  `${JSON.stringify(rg1)} vs ${JSON.stringify(rgD)}`);
+
 const m1 = await get("watch", { code: "sz399001", scale: "1" });
 ok(m1.status === 200 && m1.body.ok === true, "GET watch 深成 1 分钟 200 ok");
 ok(m1.body.name.includes("深证"), "深证成指名称正确", String(m1.body.name));
@@ -656,6 +678,10 @@ const tpFund = buildTPoints({
 ok(tpFund.grade === "thin", "成本 1% 的场外基金判为太窄别折腾", `${tpFund.spreadPct}% / ${tpFund.costRatio}`);
 
 ok(buildTPoints({ price: null }).ok === false, "没有现价时返回 ok:false 而不是瞎算");
+ok(buildTPoints({ price: 100, scale: 1 }).period?.label === "1 分钟结构"
+  && buildTPoints({ price: 100, scale: 240 }).period?.label === "日线结构",
+  "纯函数：period 跟着 scale 变（1 分钟 / 日线）");
+ok(buildTPoints({ price: 100 }).period?.scale === 5, "纯函数：不传 scale 默认按 5 分钟");
 
 // 今日最低已经探过这一档 → touched（T 点是从现价推出来的，不能靠「现价穿过自己」判断）
 const mkBar = (t, c, hi, lo) => ({ t, open: c, close: c, high: hi, low: lo, volume: 1000, amount: null });
@@ -698,6 +724,10 @@ ok(tt.low.price < tw.body.quote.price && tt.high.price > tw.body.quote.price, "�
 ok(tt.spreadPct > 0 && tt.spreadPct < 6, "上证：价差量级合理", `${tt.spreadPct}%`);
 ok(Array.isArray(tt.low.zone) && tt.low.zone.length === 2, "上证：低吸区间是二元数组");
 ok(typeof tt.advice === "string" && tt.advice.length > 20, "上证：有中文建议");
+// T 点也跟着选中周期走（用户 2026-12-03 要求「日内 T 点也随选择的 K 线时间推测」）
+ok(tt.period?.scale === 5 && tt.period?.label === "5 分钟结构", "5 分钟图：T 点按 5 分钟结构算",
+  JSON.stringify(tt.period));
+ok(typeof tt.note === "string" && tt.note.includes("5 分钟结构"), "T 点口径写明是哪个周期", String(tt.note).slice(0, 60));
 ok(tt.note.includes("T+1"), "上证：带 T+1 提示");
 
 const twStock = await get("watch", { code: "sh600519", scale: "5" });

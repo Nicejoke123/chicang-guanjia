@@ -717,6 +717,8 @@ export type WatchTPoint = {
 export type WatchTPoints = {
   ok: boolean;
   reason?: string;
+  /** 这一档 T 点是按哪个周期算的（跟着看盘上选中的 K 线走） */
+  period?: { scale: number; label: string; intradayLabel: string };
   kind: "index" | "etf" | "stock" | "fund";
   tradeable: boolean;
   costPct: number;

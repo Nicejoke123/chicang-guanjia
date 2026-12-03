@@ -174,6 +174,12 @@ function TGuardBanner({ guard }: { guard: TGuard | null | undefined }) {
   );
 }
 
+// T 点标题跟着选中周期走：日线是「波段 T 点」，分钟档写清是按几 分钟结构算的
+function tpTitle(period?: { scale: number; label: string } | null) {
+  if (!period) return "日内 T 点（低吸 / 高抛）";
+  return period.scale >= 240 ? "波段 T 点（日线结构 · 低吸 / 高抛）" : `日内 T 点（${period.label} · 低吸 / 高抛）`;
+}
+
 function TPointsCard({ tp, price, decimals, guard }: {
   tp: WatchTPoints | null; price: number | null; decimals: number; guard?: TGuard | null;
 }) {
@@ -181,7 +187,7 @@ function TPointsCard({ tp, price, decimals, guard }: {
   if (!tp.ok) {
     return (
       <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
-        <h3 className="text-sm font-medium">日内 T 点（低吸 / 高抛）</h3>
+        <h3 className="text-sm font-medium">{tpTitle(tp.period)}</h3>
         <p className="mt-1 text-[11px] text-muted-foreground">{tp.reason ?? "样本不足，算不出 T 点"}</p>
       </div>
     );
@@ -199,7 +205,7 @@ function TPointsCard({ tp, price, decimals, guard }: {
     <div className="anim-rise d2 rounded-xl border border-primary/25 bg-primary/[0.04] p-3 lg:p-4">
       <TGuardBanner guard={guard} />
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">日内 T 点（低吸 / 高抛）</h3>
+        <h3 className="text-sm font-medium">{tpTitle(tp.period)}</h3>
         <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
           <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-muted-foreground">
             理论价差 <span className="num text-foreground">{tp.spreadPct.toFixed(2)}%</span>

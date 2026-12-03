@@ -122,7 +122,9 @@ async function watchPayload(code, scale) {
   // 日内 T 点：把支撑/压力 + ATR 换算成「低吸 / 高抛」两个价位（§6.18）
   const kind = classifyCode(code, q?.name ?? "");
   const tpoints = buildTPoints({
+    periodBars: bars, // T 点跟着当前选中周期（1/5/15/30/60 分钟或日线）
     m5Bars: m5?.bars ?? [],
+    scale,
     dailyBars,
     price: q?.price ?? (bars.length ? bars[bars.length - 1].close : null),
     vwap: q?.avgPrice ?? null,

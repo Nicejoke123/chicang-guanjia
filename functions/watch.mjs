@@ -736,8 +736,12 @@ export function buildForecast({
     });
   }
 
-  // 价位（支撑/压力）继续看 5 分钟结构：分钟档用它更稳，1 分钟的分形全是噪声
-  const levelSource = isDaily ? dailyBars : (m5Bars.length >= 25 ? m5Bars : series);
+  // 价位（支撑/压力）跟着选中周期走（用户 2026-12-03 要求「日内 T 点也随选择的 K 线时间推测」）：
+  // 5 分钟图看 5 分钟结构、15 分钟图看 15 分钟结构、日 K 看日线结构；周期太短攒不够 25 根才退回 5 分钟。
+  // 代价要knowing：1 分钟图的分形全是噪声，档位会更密、更容易被一次小波动打掉 —— 页面上写明了「是参考，不是必到」。
+  const levelSource = isDaily
+    ? dailyBars
+    : (series.length >= 25 ? series : (m5Bars.length >= 25 ? m5Bars : series));
   const baseBars = aggregateBars(levelSource, 1);
   const price = baseBars.length ? last(baseBars).close : null;
   const levels = supportResistance({
@@ -1198,8 +1202,8 @@ function basisOf(tags = [], hits = 0, dir = 0) {
 }
 
 export function buildTPoints({
-  m5Bars = [], dailyBars = [], price = null, vwap = null,
-  supports = [], resistances = [], atr = null, kind = "stock",
+  periodBars = [], m5Bars = [], dailyBars = [], price = null, vwap = null,
+  supports = [], resistances = [], atr = null, kind = "stock", scale = 5,
 }) {
   const px = Number(price);
   if (!Number.isFinite(px) || px <= 0) return { ok: false, reason: "没有现价，算不出 T 点" };
@@ -1256,11 +1260,22 @@ export function buildTPoints({
   const ratio = cost > 0 ? spreadPct / (cost * 100) : 0;
   const grade = ratio >= 3 ? "good" : ratio >= 1.5 ? "ok" : "thin";
 
-  // 今日区间与现价在区间里的位置（只用最后一天的分钟线）
+  // 周期标签：T 点是从「当前选中周期的结构 + 该周期的 ATR」推出来的，页面上要说清是哪一档
+  const s = Math.max(1, Math.round(Number(scale) || 5));
+  const period = s >= 240
+    ? { scale: 240, label: "日线结构", intradayLabel: "当日" }
+    : { scale: s, label: `${s} 分钟结构`, intradayLabel: "今天" };
+
+  // 当日区间与现价在区间里的位置：日 K 用最后那根日线的高低点，分钟档用最后一天的分钟线
+  // 日线档的「当日区间」不能取最后一根日线：盘中 sina 的日线还没生成今天这根，
+  // 那根其实昨天，写「当日」就是错的 —— 所以日线档也优先用今天的分时数据
+  const daySource = s >= 240
+    ? (m5Bars.length ? m5Bars : dailyBars)
+    : (periodBars.length ? periodBars : m5Bars);
   let intraday = null;
-  if (m5Bars.length) {
-    const lastDay = String(m5Bars[m5Bars.length - 1].t ?? "").slice(0, 10);
-    const todays = m5Bars.filter((b) => String(b.t ?? "").slice(0, 10) === lastDay);
+  if (daySource.length) {
+    const lastDay = String(daySource[daySource.length - 1].t ?? "").slice(0, 10);
+    const todays = daySource.filter((b) => String(b.t ?? "").slice(0, 10) === lastDay);
     if (todays.length) {
       const hi = Math.max(...todays.map((b) => b.high));
       const lo = Math.min(...todays.map((b) => b.low));
@@ -1315,6 +1330,7 @@ export function buildTPoints({
   return {
     ok: true,
     kind,
+    period,
     tradeable: kind !== "index",
     costPct: round(cost * 100, 3),
     costBasis: kind === "index" ? "按对应 ETF 代理估算（指数本身不能下单）" : null,
@@ -1327,7 +1343,7 @@ export function buildTPoints({
     intraday,
     vwap: vwap ?? null,
     advice,
-    note: "T 点是把支撑/压力 + ATR 换算成的价位区间，不是方向预测；A 股股票与 ETF 都是 T+1，所谓「做 T」只能用底仓先卖后买（或先买后卖占用底仓额度），本质是摊低成本，不是当日往返套利。不构成投资建议。",
+    note: `T 点按当前选中的周期（${period.label}）算：该周期的支撑/压力 + 该周期 ATR 换算成价位区间，不是方向预测；A 股股票与 ETF 都是 T+1，所谓「做 T」只能用底仓先卖后买（或先买后卖占用底仓额度），本质是摊低成本，不是当日往返套利。不构成投资建议。`,
   };
 }
 
