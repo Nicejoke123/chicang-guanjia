@@ -941,6 +941,7 @@ export default function Opportunities({ userId, onGotoWatch, onGotoPositions }: 
             )}
             <p className="num mt-1 text-muted-foreground/75">
               候选 {data.pool.candidates} · 评估 {data.pool.evaluated} · 取数失败 {data.pool.failed}
+              {data.pool.byKind ? `（ETF ${data.pool.byKind.etf} + 个股 ${data.pool.byKind.stock}）` : null}
               <span className="ml-1">（范围：{scopeLabel}）</span>
             </p>
           </div>

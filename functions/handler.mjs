@@ -26,7 +26,7 @@ import {
   yjbQrCreate, yjbQrState, yjbAccounts, yjbHoldings, mapYjbHoldings, diffYjbHolding,
 } from "./yjb.mjs";
 import {
-  OPP_TYPES, OPP_CONFIG, buildOpportunities, buildEnv,
+  OPP_TYPES, OPP_CONFIG, OPP_STOCK_POOL, buildOpportunities, buildEnv,
   OPP_TYPES_OTC, OPP_CONFIG_OTC, buildOtcOpportunities,
   OTC_PICK_CONFIG, rankOtcPickFunds, OTC_BOARD_CONFIG, otcBoardState, otcBoardGap,
   otcBoardActionLabel, otcFundActionLabel, otcBoardSellState,
@@ -1280,7 +1280,9 @@ async function oppCandidates(supabase, scope, uid) {
     }));
   }
   const seen = new Set();
-  return OPP_POOL.filter((x) => (seen.has(x.code) ? false : (seen.add(x.code), true)));
+  return [...OPP_POOL, ...OPP_STOCK_POOL].filter((x) =>
+    seen.has(x.code) ? false : (seen.add(x.code), true)
+  );
 }
 
 // 场外没有「候选池」这回事：没有统一的场外基金清单可扫（同一指数的场外基金有几十只，挑哪只本身是另一件事），
@@ -1826,9 +1828,16 @@ async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {
       candidates: cand.length,
       evaluated: rows.filter((r) => r.bars.length >= OPP_CONFIG.minBars).length,
       failed: final.failed,
+      // 池子构成：页面据此说明「22 只 ETF + 19 只个股龙头」，不必在前端硬编数字
+      byKind: {
+        etf: cand.filter((x) => x.kind !== "stock").length,
+        stock: cand.filter((x) => x.kind === "stock").length,
+      },
     },
     // 页面底部已有固定的「不是买入信号」免责，这里只补扫描口径，别重复同一句话
-    note: "扫描口径：日线结构 + 当日行情 + 主力资金，同一套阈值对池子里所有标的生效（不按单只调参）；一次最多列 12 条。",
+    note: scope === "pool"
+      ? "扫描口径：日线结构 + 当日行情 + 主力资金，同一套阈值对池子里所有标的生效（不按单只调参）；一次最多列 12 条。精选池 = 22 只 ETF + 19 只个股龙头：个股有涨跌停、停牌、退市与业绩暴雷风险，波动比 ETF 大，还没练熟就先做 ETF。"
+      : "扫描口径：日线结构 + 当日行情 + 主力资金，同一套阈值对池子里所有标的生效（不按单只调参）；一次最多列 12 条。",
   };
   // 成功率太低不写缓存，避免把一次网络抖动固化 5 分钟
   if (scope === "pool" && payload.pool.evaluated >= Math.max(3, Math.ceil(cand.length * 0.4))) {

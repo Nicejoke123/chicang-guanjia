@@ -6,10 +6,12 @@ import {
   OPP_TYPES_OTC, OPP_CONFIG_OTC, otcMetrics, evalOtcOpportunity, buildOtcOpportunities, OTC_RR_NOTE,
   OTC_PICK_CONFIG, otcShareClass, otcQualityScore, otcPickReasons, applyOtcPercentiles, rankOtcPickFunds,
   OTC_BOARD_CONFIG, otcBoardState, otcBoardGap, otcBoardSellState, otcBoardActionLabel, otcFundActionLabel,
+  OPP_STOCK_POOL,
 } from "../../functions/opps.mjs";
 import { buildReview } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
+
 
 let pass = 0, fail = 0;
 const ok = (cond, name, extra = "") => {
@@ -47,6 +49,16 @@ function dayBars(closes, { vols = null, highs = null, lows = null, start = "2026
 }
 
 const N = (n, v) => Array.from({ length: n }, () => v);
+
+// 个股池（M28）：19 只行业龙头，替代「精选池只有 ETF」的做法
+ok(OPP_STOCK_POOL.length === 19, "个股池 19 只行业龙头", String(OPP_STOCK_POOL.length));
+ok(new Set(OPP_STOCK_POOL.map((x) => x.code)).size === OPP_STOCK_POOL.length, "个股池代码不重复");
+ok(OPP_STOCK_POOL.every((x) => /^(sh|sz)\d{6}$/.test(x.code)), "个股池代码是交易所格式",
+  OPP_STOCK_POOL.map((x) => x.code).join(","));
+ok(OPP_STOCK_POOL.every((x) => x.kind === "stock" && typeof x.name === "string" && x.name.length >= 2),
+  "个股池每只都有 kind=stock 与中文名");
+ok(OPP_STOCK_POOL.every((x) => typeof x.group === "string" && x.group.length > 0), "个股池每只都标了行业");
+ok(new Set(OPP_STOCK_POOL.map((x) => x.group)).size === OPP_STOCK_POOL.length, "19 只覆盖 19 个不同行业/主题");
 
 // ============ 1) 指标口径 ============
 const flat = dayBars(N(120, 10));
@@ -234,7 +246,15 @@ const pb = pool.body ?? {};
 ok(pool.status === 200 && pb.ok === true, "HTTP：精选池 200 ok", `${pool.status} ${JSON.stringify(pb).slice(0, 160)}`);
 ok(Array.isArray(pb.items), "HTTP：items 是数组");
 ok(pb.items.length > 0 && pb.items.length <= OPP_CONFIG.maxItems, "HTTP：精选池给出 1..12 条机会", String(pb.items.length));
-ok(pb.pool?.candidates >= 20, "HTTP：精选池候选数 ≥ 20（4 只宽基 + 18 个行业 ETF）", String(pb.pool?.candidates));
+ok(pb.pool?.candidates === 41, "HTTP：精选池 41 只（22 只 ETF + 19 只个股龙头）", String(pb.pool?.candidates));
+ok(pb.pool?.byKind?.etf === 22 && pb.pool?.byKind?.stock === OPP_STOCK_POOL.length,
+  "HTTP：池子构成 = 22 只 ETF + 19 只个股", JSON.stringify(pb.pool?.byKind));
+ok(pb.pool?.evaluated === pb.pool?.candidates, "HTTP：41 只都取到了足够日线（没有静默丢码）",
+  `${pb.pool?.evaluated}/${pb.pool?.candidates}`);
+ok(pb.items.every((x) => ["etf", "stock"].includes(x.kind)), "HTTP：每条都带 kind（ETF / 个股）",
+  JSON.stringify(pb.items.map((x) => x.kind)));
+ok(typeof pb.note === "string" && pb.note.includes("个股") && pb.note.includes("涨跌停"),
+  "HTTP：口径里写明个股有涨跌停/停牌风险", String(pb.note).slice(0, 80));
 ok(pb.items.every((x) => ["breakout", "trend", "rebound", "flow", "twindow"].includes(x.type)), "HTTP：类型都在五类里");
 ok(pb.items.every((x) => Number.isFinite(x.score) && x.score >= OPP_CONFIG.minScore), "HTTP：分数都过最低分",
   pb.items.map((x) => x.score).join(","));

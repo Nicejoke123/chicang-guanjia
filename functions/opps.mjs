@@ -43,6 +43,31 @@ export const OPP_TYPES = [
   },
 ];
 
+// 个股池（M28）：用户问「为啥精选池里只有 ETF，没有个股」。原来只扫 ETF 是为了「都能直接交易 + 都有 260 根日线」，
+// 不是个股不能扫 —— 全市场 5000 只扫不动，但每个行业挑一只龙头（19 只）完全扫得动。
+// 挑的是各行业市值/流动性最大的 A 股龙头，跟上面 18 个行业 ETF 代理一一对应；中概互联没有 A 股龙头（跳）。
+// 口径提醒（页面上也写）：个股有涨跌停、停牌、退市、业绩暴雷，波动比 ETF 大，新手先用 ETF 练手。
+export const OPP_STOCK_POOL = [
+  { code: "sz002371", name: "北方华创", kind: "stock", group: "半导体" },
+  { code: "sz002415", name: "海康威视", kind: "stock", group: "科技" },
+  { code: "sh600276", name: "恒瑞医药", kind: "stock", group: "医药" },
+  { code: "sz300760", name: "迈瑞医疗", kind: "stock", group: "医疗" },
+  { code: "sh600519", name: "贵州茅台", kind: "stock", group: "白酒" },
+  { code: "sh600887", name: "伊利股份", kind: "stock", group: "消费" },
+  { code: "sz002714", name: "牧原股份", kind: "stock", group: "农业" },
+  { code: "sh600036", name: "招商银行", kind: "stock", group: "银行" },
+  { code: "sh600030", name: "中信证券", kind: "stock", group: "券商" },
+  { code: "sh600048", name: "保利发展", kind: "stock", group: "房地产" },
+  { code: "sh600760", name: "中航沈飞", kind: "stock", group: "军工" },
+  { code: "sz300750", name: "宁德时代", kind: "stock", group: "新能源车" },
+  { code: "sh601012", name: "隆基绿能", kind: "stock", group: "光伏" },
+  { code: "sh601088", name: "中国神华", kind: "stock", group: "煤炭" },
+  { code: "sh601899", name: "紫金矿业", kind: "stock", group: "有色" },
+  { code: "sh600028", name: "中国石化", kind: "stock", group: "红利" },
+  { code: "sh600547", name: "山东黄金", kind: "stock", group: "黄金" },
+  { code: "sh601318", name: "中国平安", kind: "stock", group: "保险" },
+  { code: "sz000333", name: "美的集团", kind: "stock", group: "家电" },
+];
 export const OPP_CONFIG = {
   maxItems: 12,
   minScore: 55,
@@ -270,6 +295,9 @@ export function evalOpportunity({ code, name, kind = "etf", bars = [], quote = n
     else if (rr >= 2.5) score += 3;
     score = clamp(score, 0, 100);
   }
+  // 最低分门槛在「所有压分之后」再判一次：方向不一致 / 盈亏比不足会再扣几分，
+  // 只判前面那一次的话，页面上会出现 53 分这种低于门槛的卡片（门槛就形同虚设）。
+  if (score < OPP_CONFIG.minScore) return null;
 
   return {
     code,
@@ -599,6 +627,8 @@ export function evalOtcOpportunity({ code, name, navs = [], env = null } = {}) {
     else if (rr >= 2.5) score += 3;
   }
   score = clamp(score, 0, 100);
+  // 跟场内一样：压分之后再判一次最低分，别让低于门槛的卡片漏到页面上
+  if (score < OPP_CONFIG_OTC.minScore) return null;
   const meta = OPP_TYPES_OTC.find((t) => t.key === best.key);
   return {
     code,

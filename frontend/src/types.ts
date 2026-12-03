@@ -1056,7 +1056,13 @@ export type OpportunityPayload = {
   types: OpportunityType[];
   /** 后端已按 score 降序排好，前端不重排 */
   items: OpportunityItem[];
-  pool: { candidates: number; evaluated: number; failed: number };
+  pool: {
+    candidates: number;
+    evaluated: number;
+    failed: number;
+    /** 池子构成（M28）：精选池 = ETF + 个股龙头 */
+    byKind?: { etf: number; stock: number };
+  };
   /** 免责/口径说明 */
   note: string;
   /** 场外才有：同行业参考（从同行业里挑几只更优质的场外基金给用户比一比）；场内没有这个字段 */
