@@ -1011,6 +1011,42 @@ export type OpportunityOtcMetrics = {
   upDays: number | null;
 };
 
+// ---- 消息面：近 30 天公告标题的关键词命中（利好词 / 风险词）----
+// 口径：只数关键词，不是程序读懂了公告，也不是「利好就会涨」。
+export type OpportunityNewsTone = "good" | "bad" | "neutral" | "none";
+
+export type OpportunityNewsItem = {
+  /** 公告标题（已去掉「公司名:」前缀） */
+  title: string;
+  /** "2026-11-28" */
+  date: string;
+  tone: "good" | "bad" | "neutral";
+  /** 命中的关键词，如 "回购" / "减持"；没命中为 null */
+  hit: string | null;
+};
+
+export type OpportunityNews = {
+  ok: boolean;
+  source: "eastmoney";
+  /** 回看天数（30） */
+  days: number;
+  /** 近 N 天公告条数 */
+  total: number;
+  goodCount: number;
+  badCount: number;
+  tone: OpportunityNewsTone;
+  /** "偏利好" / "有风险" / "中性" / "无公告" */
+  toneLabel: string;
+  /** 一句人话，如「近 30 天 5 条公告：命中利好 2 条（回购、业绩预增），风险关键词 1 条（减持）」 */
+  summary: string;
+  /** 因风险关键词把 A 降到 B 时的一句说明 */
+  gradeNote?: string | null;
+  /** 最多 8 条，日期倒序 */
+  items: OpportunityNewsItem[];
+  /** 口径说明，如「公告标题关键词命中，不是程序读懂了公告」 */
+  note: string;
+};
+
 export type OpportunityItem = {
   code: string;
   name: string;
@@ -1042,6 +1078,8 @@ export type OpportunityItem = {
   navDate?: string | null;
   /** 场外才有：盈亏比是粗口径（只能按净值申赎、没有盘中止损），后端给的解释文案 */
   rrNote?: string | null;
+  /** 消息面：近 30 天公告标题的关键词命中，不是利好判断（后端可能不给 / 给 null） */
+  news?: OpportunityNews | null;
   tab: "watch";
 };
 

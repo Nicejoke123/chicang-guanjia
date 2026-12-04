@@ -9,6 +9,10 @@ import {
   OPP_STOCK_POOL,
 } from "../../functions/opps.mjs";
 import { buildReview } from "../../functions/watch.mjs";
+import {
+  classifyAnnouncement, cleanAnnTitle, buildNewsDigest, capGradeByNews,
+  NEWS_GOOD_WORDS, NEWS_BAD_WORDS, NEWS_NOTE,
+} from "../../functions/news.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
 
@@ -59,6 +63,61 @@ ok(OPP_STOCK_POOL.every((x) => x.kind === "stock" && typeof x.name === "string" 
   "个股池每只都有 kind=stock 与中文名");
 ok(OPP_STOCK_POOL.every((x) => typeof x.group === "string" && x.group.length > 0), "个股池每只都标了行业");
 ok(new Set(OPP_STOCK_POOL.map((x) => x.group)).size === OPP_STOCK_POOL.length, "19 只覆盖 19 个不同行业/主题");
+
+// ---------- 消息面（M30）：公告标题关键词 → 利好 / 风险 / 中性 ----------
+ok(classifyAnnouncement("关于回购公司股份的进展公告").tone === "good"
+  && classifyAnnouncement("关于回购公司股份的进展公告").hit === "回购",
+  "消息面：回购 → 利好并回传命中词");
+ok(classifyAnnouncement("关于持股5%以上股东减持计划的预披露公告").tone === "bad", "消息面：减持 → 风险");
+ok(classifyAnnouncement("第五届董事会第八次会议决议公告").tone === "neutral"
+  && classifyAnnouncement("第五届董事会第八次会议决议公告").hit === null,
+  "消息面：董事会决议 → 中性（不硬归类）");
+ok(classifyAnnouncement("关于回购股份暨股东减持的公告").tone === "bad", "消息面：同时命中利好与风险时按风险算");
+ok(classifyAnnouncement("").tone === "neutral", "消息面：空标题算中性");
+ok(classifyAnnouncement("公司中标重大项目公告").hit === "中标", "消息面：中标 → 利好");
+ok(cleanAnnTitle("贵州茅台:关于回购公司股份的公告") === "关于回购公司股份的公告", "消息面：标题去掉公司名前缀");
+ok(cleanAnnTitle("关于回购公司股份的公告") === "关于回购公司股份的公告", "消息面：没前缀的标题原样返回");
+ok(NEWS_GOOD_WORDS.includes("回购") && NEWS_BAD_WORDS.includes("减持") && NEWS_GOOD_WORDS.length > 10,
+  "消息面：两组关键词都在（利好/风险各一表）");
+
+const digestMix = buildNewsDigest({
+  code: "sh600519", name: "贵州茅台",
+  list: [
+    { title: "贵州茅台:关于回购公司股份的进展公告", date: "2026-11-28" },
+    { title: "贵州茅台:关于股东减持计划的公告", date: "2026-11-20" },
+    { title: "贵州茅台:董事会决议公告", date: "2026-11-10" },
+  ],
+});
+ok(digestMix.ok === true && digestMix.total === 3, "消息面：汇总条数", String(digestMix.total));
+ok(digestMix.goodCount === 1 && digestMix.badCount === 1, "消息面：利好/风险各算一条",
+  `${digestMix.goodCount}/${digestMix.badCount}`);
+ok(digestMix.tone === "bad" && digestMix.toneLabel === "有风险", "消息面：有风险时整体标「有风险」", digestMix.toneLabel);
+ok(digestMix.summary.includes("近 30 天 3 条公告") && digestMix.summary.includes("回购") && digestMix.summary.includes("减持"),
+  "消息面：一句话汇总带上命中词", digestMix.summary);
+ok(typeof digestMix.gradeNote === "string" && digestMix.gradeNote.includes("B 级"), "消息面：有风险时给降级说明");
+ok(digestMix.items.length === 3 && digestMix.items[0].date >= digestMix.items[2].date, "消息面：条目按日期倒序");
+ok(digestMix.items.every((x) => typeof x.title === "string" && !x.title.startsWith("贵州茅台:")),
+  "消息面：条目标题已去掉公司名前缀");
+ok(digestMix.note === NEWS_NOTE && NEWS_NOTE.includes("关键词"), "消息面：口径说明写明是关键词命中");
+
+const digestOld = buildNewsDigest({ list: [{ title: "关于回购公司股份的公告", date: "2025-01-05" }] });
+ok(digestOld.ok === false && digestOld.total === 0, "消息面：30 天窗口外的旧公告不计入");
+const digestEmpty = buildNewsDigest({ list: [] });
+ok(digestEmpty.ok === false && digestEmpty.tone === "none" && digestEmpty.toneLabel === "无公告",
+  "消息面：查不到公告时 ok:false 且明确写「无公告」（不硬凑）");
+const digestMany = buildNewsDigest({
+  list: Array.from({ length: 20 }, (_, i) => ({ title: `关于回购公司股份的公告（${i}）`, date: `2026-11-${String(28 - (i % 20)).padStart(2, "0")}` })),
+});
+ok(digestMany.items.length <= 8, "消息面：条目最多 8 条", String(digestMany.items.length));
+const digestGoodOnly = buildNewsDigest({ list: [{ title: "关于回购公司股份的公告", date: "2026-11-28" }] });
+ok(digestGoodOnly.tone === "good" && digestGoodOnly.toneLabel === "偏利好" && digestGoodOnly.gradeNote === null,
+  "消息面：只有利好时不降级");
+
+// 降级规则：命中风险把 A 降到 B，只降一级；利好不加分（不改 grade）
+ok(capGradeByNews("A", digestMix) === "B", "消息面：命中风险 → A 降到 B");
+ok(capGradeByNews("B", digestMix) === "B", "消息面：命中风险 → B 不会变 C（只降一级）");
+ok(capGradeByNews("A", digestGoodOnly) === "A", "消息面：利好不加分（grade 不动）");
+ok(capGradeByNews("A", null) === "A", "消息面：没有消息面数据时不动 grade");
 
 // ============ 1) 指标口径 ============
 const flat = dayBars(N(120, 10));
@@ -255,6 +314,25 @@ ok(pb.items.every((x) => ["etf", "stock"].includes(x.kind)), "HTTP：每条都�
   JSON.stringify(pb.items.map((x) => x.kind)));
 ok(typeof pb.note === "string" && pb.note.includes("个股") && pb.note.includes("涨跌停"),
   "HTTP：口径里写明个股有涨跌停/停牌风险", String(pb.note).slice(0, 80));
+// 消息面：只补个股（ETF 没有上市公司公告），取不到也要有对象说明，不能凭空消失
+const stockItems = pb.items.filter((x) => x.kind === "stock");
+const etfItems = pb.items.filter((x) => x.kind !== "stock");
+ok(stockItems.length === 0 || stockItems.every((x) => x.news && typeof x.news === "object"),
+  "HTTP：个股条目都带消息面对象（取不到也有 ok:false 说明）",
+  JSON.stringify(stockItems.map((x) => x.code)));
+ok(etfItems.every((x) => x.news == null), "HTTP：ETF 不给消息面（没有上市公司公告）",
+  JSON.stringify(etfItems.map((x) => x.code)));
+ok(stockItems.every((x) => x.news.days === 30 && typeof x.news.note === "string" && x.news.note.includes("关键词")),
+  "HTTP：消息面写清窗口 30 天 + 关键词口径");
+ok(stockItems.every((x) => Array.isArray(x.news.items) && x.news.items.every((y) => /^\d{4}-\d{2}-\d{2}$/.test(y.date))),
+  "HTTP：消息面条目的日期格式正确");
+ok(stockItems.every((x) => ["good", "bad", "neutral", "none"].includes(x.news.tone)),
+  "HTTP：消息面 tone 在四态里", JSON.stringify(stockItems.map((x) => x.news.tone)));
+ok(stockItems.every((x) => !(x.news.badCount > 0) || x.grade !== "A"),
+  "HTTP：命中风险关键词的个股不会是 A 级（降级生效）",
+  JSON.stringify(stockItems.map((x) => [x.code, x.grade, x.news.badCount])));
+ok(typeof pb.note === "string" && pb.note.includes("消息面") && pb.note.includes("ETF"),
+  "HTTP：口径里写明消息面只覆盖个股", String(pb.note).slice(-90));
 ok(pb.items.every((x) => ["breakout", "trend", "rebound", "flow", "twindow"].includes(x.type)), "HTTP：类型都在五类里");
 ok(pb.items.every((x) => Number.isFinite(x.score) && x.score >= OPP_CONFIG.minScore), "HTTP：分数都过最低分",
   pb.items.map((x) => x.score).join(","));

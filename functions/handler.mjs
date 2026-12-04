@@ -31,6 +31,7 @@ import {
   OTC_PICK_CONFIG, rankOtcPickFunds, OTC_BOARD_CONFIG, otcBoardState, otcBoardGap,
   otcBoardActionLabel, otcFundActionLabel, otcBoardSellState,
 } from "./opps.mjs";
+import { buildNewsDigest, fetchAnnouncementList, capGradeByNews, NEWS_NOTE } from "./news.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -1751,6 +1752,54 @@ async function otcOpportunitiesPayload(supabase, { scope = "mine", uid = null } 
 }
 
 // 找机会主流程：一次批量取行情 + 逐码日线（20 分钟缓存）→ 打分 → 头部候选补主力资金再打一次分
+// ---------- M30 消息面：公告标题的关键词命中（利好 / 风险） ----------
+// 只给「头部候选」拉公告（一次 12 个请求，3 并发），30 分钟缓存：公告一天几条，没必要每次扫描都打一遍
+const OPP_NEWS_TOP = 12;
+const NEWS_TTL_MS = 30 * 60 * 1000;
+
+async function cachedAnnouncements(supabase, code) {
+  const key = `opp:ann:${code}`;
+  try {
+    const cached = await getRunState(supabase, key);
+    const age = cached?.at ? Date.now() - Date.parse(cached.at) : Infinity;
+    if (Array.isArray(cached?.list) && age < NEWS_TTL_MS) return cached.list;
+  } catch { /* 缓存读不到就当没有 */ }
+  const list = await fetchAnnouncementList(code);
+  if (list.length) {
+    try { await setRunState(supabase, key, { at: new Date().toISOString(), list }); } catch { /* 写缓存失败不影响返回 */ }
+  }
+  return list;
+}
+
+const newsUnavailable = (code, name) => ({
+  ok: false, code, name, source: "eastmoney", days: 30,
+  total: 0, goodCount: 0, badCount: 0, tone: "none", toneLabel: "无公告",
+  summary: "公告接口这次没取到（不影响上面的技术面判断）", gradeNote: null, items: [], note: NEWS_NOTE,
+});
+
+// 给头部候选补消息面：利好只展示、不加分；命中风险关键词把 A 降到 B（风险披露要让人先看见）
+async function attachNews(supabase, items = []) {
+  // ETF 没有「上市公司公告」（东财公告库对 510300/512690/159928 都是 0 条），
+  // ETF 的消息面是指数/行业新闻，是另一套东西 —— 这一版不做，也不在卡片上写「无公告」占位。
+  const targets = items.filter((it) => it.kind === "stock").slice(0, OPP_NEWS_TOP);
+  const pairs = await mapLimit(targets, 3, async (it) => {
+    try {
+      const list = await cachedAnnouncements(supabase, it.code);
+      return [it.code, buildNewsDigest({ code: it.code, name: it.name, list })];
+    } catch {
+      return [it.code, newsUnavailable(it.code, it.name)];
+    }
+  });
+  const byCode = Object.fromEntries(pairs);
+  for (const it of items) {
+    const d = byCode[it.code];
+    if (!d) continue;
+    it.news = d;
+    it.grade = capGradeByNews(it.grade, d);
+  }
+  return items;
+}
+
 async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {}) {
   const mk = marketState();
   const ttl = mk.isOpen ? OPP_TTL_OPEN : OPP_TTL_CLOSED;
@@ -1816,6 +1865,9 @@ async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {
     withBacktest: true,
   });
 
+  // 消息面只补在头部候选上（后面的条目本来也不看）；取不到就 ok:false，不假装「暂无消息」
+  await attachNews(supabase, final.items);
+
   const payload = {
     ok: true,
     as_of: cnStamp(),
@@ -1838,7 +1890,7 @@ async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {
     },
     // 页面底部已有固定的「不是买入信号」免责，这里只补扫描口径，别重复同一句话
     note: scope === "pool"
-      ? "扫描口径：日线结构 + 当日行情 + 主力资金，同一套阈值对池子里所有标的生效（不按单只调参）；一次最多列 12 条。精选池 = 22 只 ETF + 19 只个股龙头：个股有涨跌停、停牌、退市与业绩暴雷风险，波动比 ETF 大，还没练熟就先做 ETF。"
+      ? "扫描口径：日线结构 + 当日行情 + 主力资金，同一套阈值对池子里所有标的生效（不按单只调参）；一次最多列 12 条。精选池 = 22 只 ETF + 19 只个股龙头：个股有涨跌停、停牌、退市与业绩暴雷风险，波动比 ETF 大，还没练熟就先做 ETF。消息面只覆盖个股：近 30 天上市公司公告标题的关键词命中（利好不加分，命中风险关键词最多给到 B 级），程序读不懂公告正文；ETF 没有上市公司公告，这一版不给 ETF 补消息面。"
       : "扫描口径：日线结构 + 当日行情 + 主力资金，同一套阈值对池子里所有标的生效（不按单只调参）；一次最多列 12 条。",
   };
   // 成功率太低不写缓存，避免把一次网络抖动固化 5 分钟

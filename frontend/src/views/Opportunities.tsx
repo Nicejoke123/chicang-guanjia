@@ -14,7 +14,8 @@ import { apiGet, apiPost } from "../api";
 import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import type {
-  OpportunityChannel, OpportunityEnv, OpportunityGate, OpportunityItem, OpportunityOtcMetrics,
+  OpportunityChannel, OpportunityEnv, OpportunityGate, OpportunityItem, OpportunityNews,
+  OpportunityNewsItem, OpportunityNewsTone, OpportunityOtcMetrics,
   OpportunityPayload, OpportunityPicks, OpportunityScope, OpportunityTone, OpportunityType,
   OpportunityTypeKey, OtcPickFund, OtcPickGroup, OtcSellBoard, PickSignal, WatchlistEntry,
 } from "../types";
@@ -57,6 +58,20 @@ const TONE_CHIP: Record<OpportunityTone, string> = {
   up: "bg-red-500/15 text-up",
   down: "bg-emerald-500/15 text-down",
   neutral: "bg-secondary text-muted-foreground",
+};
+
+// 消息面（公告关键词命中）的色调：跟 A 股习惯 + 本工程的涨跌色一致 —— 利好偏红、风险偏绿、中性灰。
+// 这里说的「红/绿」是新闻性质，不是涨跌方向；但颜色跟「涨红跌绿」对齐，用户扫一眼不会理解反。
+const NEWS_CHIP: Record<OpportunityNewsTone, string> = {
+  good: "bg-red-500/15 text-up",
+  bad: "bg-emerald-500/15 text-down",
+  neutral: "bg-secondary text-muted-foreground",
+  none: "bg-secondary text-muted-foreground",
+};
+const NEWS_DOT: Record<OpportunityNewsItem["tone"], string> = {
+  good: "bg-up",
+  bad: "bg-down",
+  neutral: "bg-muted-foreground/60",
 };
 
 // 评级：A 金、B 中性、C 灰（只有徽标上色，卡片整体不上色，免得一屏全是红绿块）
@@ -179,6 +194,65 @@ function MetricGrid({ id, m }: { id: string; m: OpportunityItem["metrics"] }) {
   );
 }
 
+/** 卡片上的消息面一行（克制：一个 chip + 计数 + 一句 summary，最多两行） */
+function NewsLine({ news }: { news: OpportunityNews }) {
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10px]">
+      <span className={`shrink-0 rounded px-1.5 py-0.5 ${NEWS_CHIP[news.tone]}`}
+        title={news.note}>
+        消息面 · {news.toneLabel}
+      </span>
+      {news.goodCount > 0 && (
+        <span className="shrink-0 text-muted-foreground">
+          利好 <span className="num text-foreground">{news.goodCount}</span>
+        </span>
+      )}
+      {news.badCount > 0 && (
+        <span className="shrink-0 text-muted-foreground">
+          {news.goodCount > 0 ? "/ " : ""}风险 <span className="num text-foreground">{news.badCount}</span>
+        </span>
+      )}
+      <span className="min-w-0 flex-1 basis-40 text-[11px] leading-relaxed text-muted-foreground line-clamp-2">
+        {news.summary}
+      </span>
+      {news.gradeNote && (
+        <span className="shrink-0 text-[10px] text-warn">{news.gradeNote}</span>
+      )}
+    </div>
+  );
+}
+
+/** 展开后的消息面：近 N 天公告，最多 5 条（日期 + 标题，左侧小圆点按 tone 上色） */
+function NewsBlock({ id, news }: { id: string; news: OpportunityNews }) {
+  return (
+    <div id={id} className="anim-fade mt-1.5 rounded-lg border border-border bg-secondary/30 p-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+        <p className="text-[10px] font-medium">消息面 · 近 {news.days} 天公告</p>
+        <p className="num text-[10px] text-muted-foreground">
+          共 {news.total} 条
+          {news.goodCount > 0 ? ` · 利好 ${news.goodCount}` : ""}
+          {news.badCount > 0 ? ` · 风险 ${news.badCount}` : ""}
+        </p>
+      </div>
+      {news.items.length > 0 && (
+        <ul className="mt-1 space-y-0.5">
+          {news.items.slice(0, 5).map((n, k) => (
+            <li key={`${n.date}-${k}`} className="flex items-start gap-1.5 text-[11px] leading-relaxed">
+              <i className={`mt-1.5 size-1 shrink-0 rounded-full ${NEWS_DOT[n.tone]}`} />
+              <span className="num shrink-0 text-[10px] text-muted-foreground">{n.date.slice(5)}</span>
+              <span className="min-w-0 flex-1">
+                {n.title}
+                {n.hit && <span className="ml-1 text-[10px] text-muted-foreground">（命中：{n.hit}）</span>}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{news.note}</p>
+    </div>
+  );
+}
+
 function OppCard({ item, meta, channel, open, index, onToggle, onGotoWatch }: {
   item: OpportunityItem;
   meta: OpportunityType | undefined;
@@ -190,6 +264,8 @@ function OppCard({ item, meta, channel, open, index, onToggle, onGotoWatch }: {
 }) {
   const panelId = `opp-metrics-${item.code}`;
   const isOtc = channel === "otc";
+  // 消息面可能整个缺 / ok=false：那种情况一行都不占，别留「暂无消息」的占位
+  const news = item.news?.ok ? item.news : null;
   // 场外全是单位净值（1.8342 这种），标签要说「净值」，别让人当成盘中价
   const levels: { label: string; value: string; cls: string; title?: string }[] = [
     { label: isOtc ? "观察净值" : "观察价", value: fmtNum(item.entry, item.decimals), cls: "text-foreground" },
@@ -250,6 +326,8 @@ function OppCard({ item, meta, channel, open, index, onToggle, onGotoWatch }: {
           ))}
         </div>
 
+        {news && <NewsLine news={news} />}
+
         {/* 为什么是现在：2-4 条人话 */}
         <ul className="mt-1.5 space-y-0.5">
           {item.reasons.map((r, k) => (
@@ -261,12 +339,14 @@ function OppCard({ item, meta, channel, open, index, onToggle, onGotoWatch }: {
         </ul>
       </div>
 
-      <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={panelId}
+      <button type="button" onClick={onToggle} aria-expanded={open}
+        aria-controls={news ? `${panelId} ${panelId}-news` : panelId}
         className="mt-1 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
         {open ? "收起指标明细 ▴" : "指标明细 ▾"}
       </button>
 
       {open && <MetricGrid id={panelId} m={item.metrics} />}
+      {open && news && <NewsBlock id={`${panelId}-news`} news={news} />}
 
       {/* 失效条件 + 净值日 + 历史胜率 + 去看盘 */}
       <div className="mt-2 flex flex-wrap items-end justify-between gap-2 border-t border-border pt-2">
