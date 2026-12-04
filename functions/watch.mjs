@@ -1201,9 +1201,25 @@ function basisOf(tags = [], hits = 0, dir = 0) {
   return `${names.join(" + ")}${tail}`;
 }
 
+// T 点锚定（M32）：T 点如果每 15 秒跟着现价重算，就会出现「越跌低吸点越低、永远买不到」——
+// 用户 2026-12-04 正是这么反馈的。正确做法是：**开盘后第一次算出来就锁定**，一天内不随价格漂移；
+// 只有「档位真的失效」（价格跌破低吸档 / 突破高抛档）才重算，且每次重算都留痕、写明原因。
+/** 北京时间时间戳 "2026-12-04 10:54:16"（服务器时区无关，前端直接 slice(11,16) 取 HH:mm） */
+export function cnTimeStamp(now = Date.now()) {
+  const d = new Date(Number(now) + 8 * 3600 * 1000);
+  return d.toISOString().slice(0, 19).replace("T", " ");
+}
+
+export const TPIN_CONFIG = {
+  breakPct: 0.3,      // 现价跌破低吸档 0.3%（或突破高抛档 0.3%）才算失效
+  maxRevisions: 20,   // 一天最多留 20 条修订记录
+  giveUpBreaks: 3,    // 一天被跌破 3 次 → 单边下跌，做 T 环境不成立
+};
+
 export function buildTPoints({
   periodBars = [], m5Bars = [], dailyBars = [], price = null, vwap = null,
   supports = [], resistances = [], atr = null, kind = "stock", scale = 5,
+  pin = null, now = null, dayKey = null,
 }) {
   const px = Number(price);
   if (!Number.isFinite(px) || px <= 0) return { ok: false, reason: "没有现价，算不出 T 点" };
@@ -1253,8 +1269,59 @@ export function buildTPoints({
       state: "wait", // 由下面的「今日是否已经触及」覆盖
     };
   };
-  const low = build(lowLevels[0] ?? null, -1);
-  const high = build(highLevels[0] ?? null, 1);
+  let low = build(lowLevels[0] ?? null, -1);
+  let high = build(highLevels[0] ?? null, 1);
+
+  // ---- 锚定：今天第一次算出来的档位锁住，之后只在失效时重算 ----
+  const today = dayKey ?? new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const pinValid = pin && pin.date === today
+    && Number.isFinite(Number(pin.low)) && Number.isFinite(Number(pin.high))
+    && Number(pin.low) > 0 && Number(pin.high) > 0;
+  const pinnedLow = pinValid ? Number(pin.low) : null;
+  const pinnedHigh = pinValid ? Number(pin.high) : null;
+  // 失效判定：价格真的走穿了档位（不是「靠近」）。靠近不算失效，否则又变成跟着价格跑。
+  const brokeLow = pinValid && px <= pinnedLow * (1 - TPIN_CONFIG.breakPct / 100);
+  const brokeHigh = pinValid && px >= pinnedHigh * (1 + TPIN_CONFIG.breakPct / 100);
+  const broken = brokeLow || brokeHigh;
+  const usePinned = pinValid && !broken;
+
+  // 把锁定价覆盖回去：zone / 距离都要按锁定价重算，否则页面上的「距现价」会跟价位对不上
+  const forcedOf = (raw, forced) => {
+    if (!Number.isFinite(forced)) return raw;
+    const price2 = Number(forced.toFixed(px >= 100 ? 2 : 3));
+    const zone = zoneOf(price2);
+    return {
+      ...raw,
+      price: price2,
+      zone,
+      distPct: round(((price2 - px) / px) * 100, 2),
+      distAbsPct: round(Math.abs((price2 - px) / px) * 100, 2),
+      from: "pin",
+      basis: `沿用今天 ${String(pin?.at ?? "").slice(11, 16)} 锁定的档位（锚定后不随现价漂移）`,
+    };
+  };
+  if (usePinned) {
+    low = forcedOf(low, pinnedLow);
+    high = forcedOf(high, pinnedHigh);
+  }
+
+  const revision = broken ? {
+    reason: brokeLow
+      ? `价格跌破低吸档 ${pinnedLow.toFixed(px >= 100 ? 2 : 3)}（现价 ${px.toFixed(px >= 100 ? 2 : 3)}），原来那个位置已经不成立，下方支撑重算`
+      : `价格突破高抛档 ${pinnedHigh.toFixed(px >= 100 ? 2 : 3)}（现价 ${px.toFixed(px >= 100 ? 2 : 3)}），上方压力重算`,
+    from: { low: pinnedLow, high: pinnedHigh },
+    to: { low: low.price, high: high.price },
+  } : null;
+  const pinInfo = {
+    // new=今天第一次锁定｜locked=沿用锁定档位｜revised=这一次刚重算
+    status: !pinValid ? "new" : (broken ? "revised" : "locked"),
+    lockedAt: pinValid ? (pin?.at ?? null) : cnTimeStamp(now ?? Date.now()),
+    date: today,
+    breaks: Number(pin?.breaks ?? 0) + (broken ? 1 : 0),
+    revision,
+    giveUp: (Number(pin?.breaks ?? 0) + (broken ? 1 : 0)) >= TPIN_CONFIG.giveUpBreaks,
+    history: Array.isArray(pin?.revisions) ? pin.revisions.slice(-3) : [],
+  };
 
   const spreadPct = Math.max(0, ((high.price - low.price) / px) * 100);
   const ratio = cost > 0 ? spreadPct / (cost * 100) : 0;
@@ -1326,6 +1393,15 @@ export function buildTPoints({
   } else {
     advice = `现价离低吸点 ${low.distAbsPct.toFixed(2)}%、离高抛点 ${high.distAbsPct.toFixed(2)}%，理论价差 ${spreadPct.toFixed(2)}%（≈${costTimes}双边成本）：回落到 ${money(low.price)} 附近接、反弹到 ${money(high.price)} 附近还，两边都不追。`;
   }
+  // 档位今天已经反复被跌破 → 说明不是「震荡做 T」的环境，直接劝退，别让人一路接飞刀
+  if (pinInfo.giveUp) {
+    advice = `今天低吸档已经被跌破 ${pinInfo.breaks} 次 —— 这是单边下跌，不是震荡。档位下调不代表「现在便宜了」，做 T 的环境不成立，今天别接。`
+      .concat(kind && kind !== "index" && touchedLow ? "（手上有底仓的，等反弹到高抛位再减，不要摊平。）" : "");
+  } else if (pinInfo.status === "locked") {
+    advice += `（今天的档位是 ${String(pinInfo.lockedAt ?? "").slice(11, 16)} 锁定的，不随现价往下挪；价格真跌穿 ${money(pinInfo.revision ? pinInfo.revision.to.low : low.price)} 才会重算。）`;
+  } else if (pinInfo.status === "revised" && pinInfo.revision) {
+    advice += `（档位刚重算过：${pinInfo.revision.reason}。）`;
+  }
 
   return {
     ok: true,
@@ -1340,6 +1416,7 @@ export function buildTPoints({
     costRatio: round(ratio, 2),
     grade,
     state,
+    pin: pinInfo,
     intraday,
     vwap: vwap ?? null,
     advice,

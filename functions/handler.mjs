@@ -20,7 +20,7 @@ import {
 } from "./breadth.mjs";
 import {
   buildForecast, buildTPoints, buildWatchSignals, buildTGuard, classifyCode,
-  supportResistance, intradayLevels, intradaySlots, INDEX_PRESETS, SECTOR_PROXIES, buildReview,
+  supportResistance, intradayLevels, intradaySlots, INDEX_PRESETS, SECTOR_PROXIES, buildReview, TPIN_CONFIG, cnTimeStamp,
 } from "./watch.mjs";
 import {
   yjbQrCreate, yjbQrState, yjbAccounts, yjbHoldings, mapYjbHoldings, diffYjbHolding,
@@ -84,7 +84,7 @@ function maLines(bars, ns = [5, 10, 20]) {
   return out;
 }
 
-async function watchPayload(code, scale) {
+async function watchPayload(supabase, code, scale) {
   const p = cnParts();
   const open = isMarketOpen(p);
   const ttl = open ? WATCH_TTL_OPEN : WATCH_TTL_CLOSED;
@@ -123,7 +123,14 @@ async function watchPayload(code, scale) {
   });
   // 日内 T 点：把支撑/压力 + ATR 换算成「低吸 / 高抛」两个价位（§6.18）
   const kind = classifyCode(code, q?.name ?? "");
+  // M32：T 点锚定 —— 每只票每档每天锁一次；只有价格真走穿档位才重算，且留痕（run_state 里存 tpin:*）
+  const tpinKey = `tpin:${code}:${scale}:${p.today}`;
+  let tpin = null;
+  try { tpin = await getRunState(supabase, tpinKey); } catch { tpin = null; }
   const tpoints = buildTPoints({
+    pin: tpin,
+    now: Date.now(),
+    dayKey: p.today,
     periodBars: bars, // T 点跟着当前选中周期（1/5/15/30/60 分钟或日线）
     m5Bars: m5?.bars ?? [],
     scale,
@@ -135,6 +142,27 @@ async function watchPayload(code, scale) {
     atr: forecast.indicators?.atr ?? null,
     kind,
   });
+  // 落库：今天第一次锁定 / 档位刚失效重算（其余情况一个字都不写，避免 15 秒一次打库）
+  try {
+    const info = tpoints?.pin;
+    if (tpoints?.ok && info?.status === "new") {
+      await setRunState(supabase, tpinKey, {
+        date: p.today, at: info.lockedAt, low: tpoints.low.price, high: tpoints.high.price,
+        breaks: 0, revisions: [],
+      });
+    } else if (tpoints?.ok && info?.status === "revised" && tpin) {
+      const revisions = [...(Array.isArray(tpin.revisions) ? tpin.revisions : []), {
+        at: cnTimeStamp(),
+        reason: info.revision?.reason ?? "",
+        from: info.revision?.from ?? null,
+        to: { low: tpoints.low.price, high: tpoints.high.price },
+      }].slice(-TPIN_CONFIG.maxRevisions);
+      await setRunState(supabase, tpinKey, {
+        date: p.today, at: tpin.at ?? info.lockedAt, low: tpoints.low.price, high: tpoints.high.price,
+        breaks: info.breaks, revisions,
+      });
+    }
+  } catch { /* 锚定写不进去不影响看盘 */ }
   const signals = buildWatchSignals({
     bars,
     quote: q,
@@ -2231,7 +2259,7 @@ async function route(action, method, request, supabase, url) {
       const scale = Number(url.searchParams.get("scale") ?? 5);
       if (!WATCH_SCALES.includes(scale)) return json({ error: "invalid_scale", ok: false }, 400);
       try {
-        return json(await watchPayload(code, scale));
+        return json(await watchPayload(supabase, code, scale));
       } catch (e) {
         console.error("watch_failed", e?.message ?? e);
         return json({ ok: false, error: "watch_unavailable" }, 503);

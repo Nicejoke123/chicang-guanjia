@@ -7,6 +7,7 @@ import {
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
   buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
   buildSwingRead, SWING_READ_NOTE, intradayLevels, intradaySlots, horizonsForScale,
+  TPIN_CONFIG, cnTimeStamp,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -836,6 +837,86 @@ await post("set_settings", { user_id: uid11, data: { targetGoldPct: 12, watchlis
 const st11c = await get("settings", { user_id: uid11 });
 ok(st11c.body.settings?.targetGoldPct === 12 && st11c.body.settings?.watchlist?.[0]?.code === "sh510300",
   "整份写回时 watchlist 与其它设置共存", JSON.stringify(st11c.body.settings));
+
+
+// ============ M32：T 点锚定（用户「日内 T 点一直在变，价格接近低点低点就更低，一直买不到」）============
+// 构造一组固定的支撑/压力与行情，专门验「锁定 / 失效重算 / 留痕 / 反复跌破劝退」
+const PIN_ARGS = {
+  periodBars: [], m5Bars: [], dailyBars: [],
+  price: 100, vwap: 100,
+  supports: [{ price: 98.5, tag: "前低", hits: 3 }, { price: 97.2, tag: "下轨", hits: 2 }],
+  resistances: [{ price: 101.8, tag: "前高", hits: 3 }, { price: 103, tag: "上轨", hits: 2 }],
+  atr: 1.2, kind: "stock", scale: 5, dayKey: "2026-12-04",
+};
+const fresh = buildTPoints(PIN_ARGS);
+ok(fresh.ok && fresh.pin.status === "new", "锚定：第一次算出来是 new（今天首次锁定）", JSON.stringify(fresh.pin?.status));
+ok(fresh.pin.breaks === 0 && fresh.pin.revision === null, "锚定：new 时没有修订也没有跌破次数");
+ok(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(fresh.pin.lockedAt ?? ""), "锚定：lockedAt 是北京时间字符串",
+  String(fresh.pin.lockedAt));
+ok(cnTimeStamp(Date.UTC(2026, 11, 4, 2, 54, 16)) === "2026-12-04 10:54:16", "锚定：cnTimeStamp 按北京时间（UTC+8）",
+  cnTimeStamp(Date.UTC(2026, 11, 4, 2, 54, 16)));
+
+// 价格从 100 跌到 99.4（档位没走穿）→ 仍用锁定档位，价位不能跟着往下挪
+const pinned = { date: "2026-12-04", at: "2026-12-04 09:35:02", low: fresh.low.price, high: fresh.high.price,
+  breaks: 0, revisions: [] };
+const pinNear = buildTPoints({ ...PIN_ARGS, price: 99.4, pin: pinned });
+ok(pinNear.pin.status === "locked", "锚定：价格靠近但没走穿 → locked", pinNear.pin.status);
+ok(pinNear.low.price === fresh.low.price && pinNear.high.price === fresh.high.price,
+  "锚定：locked 时价格与首次锁定完全一致（不漂移）",
+  `${pinNear.low.price}/${fresh.low.price} ${pinNear.high.price}/${fresh.high.price}`);
+ok(pinNear.low.from === "pin" && /沿用今天 09:35 锁定/.test(String(pinNear.low.basis)), "锚定：标出这是锁定档位",
+  String(pinNear.low.basis));
+ok(/锁定/.test(String(pinNear.advice)) && /不随现价往下挪/.test(String(pinNear.advice)), "锚定：建议里说明价位不随现价下移",
+  String(pinNear.advice).slice(0, 80));
+const spreadPinned = Math.round(((pinNear.high.price - pinNear.low.price) / 99.4) * 10000) / 100;
+ok(Math.abs(Number(pinNear.spreadPct) - spreadPinned) < 0.011, "锚定：价差/评级按锁定档位与现价重算",
+  `${pinNear.spreadPct} vs ${spreadPinned}`);
+
+// 价格真跌穿（-0.3% 以上）→ 重算，且写明原因是「跌破」
+const pinBelow = buildTPoints({ ...PIN_ARGS, price: Number((pinned.low * 0.99).toFixed(2)), pin: pinned });
+ok(pinBelow.pin.status === "revised", "锚定：价格走穿低吸档 → revised", pinBelow.pin.status);
+ok(pinBelow.pin.breaks === 1, "锚定：跌破次数 +1", String(pinBelow.pin.breaks));
+ok(/跌破低吸档/.test(String(pinBelow.pin.revision?.reason)), "锚定：修订原因写「跌破低吸档」",
+  String(pinBelow.pin.revision?.reason).slice(0, 60));
+ok(pinBelow.pin.revision.from.low === pinned.low, "锚定：修订记录里留着旧档位（可回查）");
+ok(pinBelow.low.price <= pinned.low, "锚定：重算后的低吸档不高于旧档位", `${pinBelow.low.price} vs ${pinned.low}`);
+ok(/重算/.test(String(pinBelow.advice)), "锚定：建议里说明档位刚重算", String(pinBelow.advice).slice(0, 80));
+
+// 价格突破高抛档 → 同样重算，原因写「突破」
+const pinAbove = buildTPoints({ ...PIN_ARGS, price: Number((pinned.high * 1.01).toFixed(2)), pin: pinned });
+ok(pinAbove.pin.status === "revised" && /突破高抛档/.test(String(pinAbove.pin.revision?.reason)),
+  "锚定：突破高抛档也重算并写明原因", String(pinAbove.pin.revision?.reason).slice(0, 50));
+
+// 昨天的锁定不算今天：换了日期就重新锁定
+const pinStale = buildTPoints({ ...PIN_ARGS, pin: { ...pinned, date: "2026-12-03" } });
+ok(pinStale.pin.status === "new", "锚定：跨日重新锁定（昨天的档位不沿用）", pinStale.pin.status);
+
+// 一天被跌破 3 次 → 劝退：不是震荡就别接
+const pinGiven = buildTPoints({ ...PIN_ARGS, price: Number((pinned.low * 0.99).toFixed(2)),
+  pin: { ...pinned, breaks: TPIN_CONFIG.giveUpBreaks - 1 } });
+ok(pinGiven.pin.giveUp === true && pinGiven.pin.breaks >= TPIN_CONFIG.giveUpBreaks, "锚定：跌破 3 次判定单边下跌",
+  `${pinGiven.pin.breaks}/${pinGiven.pin.giveUp}`);
+ok(/单边下跌/.test(String(pinGiven.advice)) && /别接/.test(String(pinGiven.advice)), "锚定：劝退文案说清「单边下跌、今天别接」",
+  String(pinGiven.advice).slice(0, 80));
+ok(TPIN_CONFIG.breakPct === 0.3 && TPIN_CONFIG.giveUpBreaks === 3, "锚定：阈值写死 0.3% / 3 次");
+
+// 没有 pin（老数据 / 场外基金）照常工作
+const pinNone = buildTPoints({ ...PIN_ARGS, pin: null });
+ok(pinNone.ok && pinNone.pin.status === "new", "锚定：没有 pin 也能算（等价于今天首次锁定）");
+ok(pinNone.high.price === fresh.high.price, "锚定：没有 pin 时与纯函数结果一致");
+
+// HTTP：线上 watch 返回里带 pin，且同一只票短时间内价位不漂移
+const uPin = await post("create_user", { name: `锚定${Date.now()}` });
+const uidPin = uPin.body.user.id;
+await get("watch", { code: "sh600519", scale: 5, user_id: uidPin });
+const w1 = (await get("watch", { code: "sh600519", scale: 5, user_id: uidPin })).body;
+const w2 = (await get("watch", { code: "sh600519", scale: 5, user_id: uidPin })).body;
+ok(["new", "locked", "revised"].includes(w2.tpoints?.pin?.status), "HTTP：watch 带 pin.status", String(w2.tpoints?.pin?.status));
+ok(w1.tpoints?.low?.price === w2.tpoints?.low?.price, "HTTP：连续两次刷新低吸档不漂移",
+  `${w1.tpoints?.low?.price} vs ${w2.tpoints?.low?.price}`);
+ok(Array.isArray(w2.tpoints?.pin?.history), "HTTP：pin.history 是数组");
+ok(w2.tpoints?.pin?.date === new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
+  "HTTP：pin.date 是北京时间今天", String(w2.tpoints?.pin?.date));
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

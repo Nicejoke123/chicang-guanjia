@@ -192,6 +192,33 @@ function TPointsCard({ tp, price, decimals, guard }: {
       </div>
     );
   }
+  // 档位锚定：pin 缺失（老缓存回包 / 场外基金）就三行提示都不渲染，其它保持原样
+  const pin = tp.pin ?? null;
+  // 时间戳三种写法都认：ISO「2026-12-04T09:35:00+08:00」/「2026-12-04 09:35:12」/ 已经是「09:35」
+  const hhmm = (t: string | null | undefined) => {
+    if (!t) return "";
+    const s = String(t);
+    const i = s.includes("T") ? s.indexOf("T") : s.indexOf(" ");
+    const clock = i >= 0 ? s.slice(i + 1, i + 6) : s.slice(0, 5);
+    return /^\d{2}:\d{2}$/.test(clock) ? clock : "";
+  };
+  // 重算留痕：一条一行小字，形如「09:35 低吸 1492.44 → 10:02 1466.50」（只列低吸这一侧）
+  const pinRevised = (() => {
+    if (!pin || pin.status !== "revised" || !pin.revision) return null;
+    const hs = [...(pin.history ?? [])].sort((a, b) => (a.at < b.at ? -1 : 1));
+    const lines = hs.map((h, i) => {
+      const toLow = h.to?.low ?? null;
+      const fromLow = h.from?.low ?? null;
+      if (fromLow == null) return `${hhmm(h.at)} 低吸 ${nf(toLow, decimals)}`;
+      // 旧价位是什么时候立的：上一条重算的时间，第一条就用今天的锁定时间
+      const prevAt = i > 0 ? hs[i - 1].at : pin.lockedAt;
+      const fromTime = hhmm(prevAt);
+      return fromTime
+        ? `${fromTime} 低吸 ${nf(fromLow, decimals)} → ${hhmm(h.at)} ${nf(toLow, decimals)}`
+        : `${hhmm(h.at)} 低吸 ${nf(fromLow, decimals)} → ${nf(toLow, decimals)}`;
+    });
+    return lines.length > 0 ? lines : null;
+  })();
   const px = price ?? (tp.vwap ?? tp.low.price + tp.high.price) / 2;
   const span = Math.max(1e-9, tp.high.price - tp.low.price);
   // 价差条上的圆点：两端各留 1.5%，免得半个点被卡片裁掉
@@ -215,6 +242,35 @@ function TPointsCard({ tp, price, decimals, guard }: {
           {!tp.tradeable && <span className="rounded-full border border-border px-2 py-0.5 text-muted-foreground">指数仅作参考</span>}
         </div>
       </div>
+
+      {/* 档位锚定说明：给「为什么刷新几次价位都不动」一个明确的说法 */}
+      {pin && (
+        <div className="mb-2 space-y-1">
+          {pin.giveUp && (
+            <div className="rounded border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-up">
+              今天低吸档已经被跌破 {pin.breaks} 次 —— 这是单边下跌，不是震荡，做 T 的环境不成立，今天别接。
+            </div>
+          )}
+          {pinRevised && (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-warn">
+              档位刚重算：{pin.revision?.reason}
+              <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
+                {pinRevised.join(" · ")}
+              </span>
+            </div>
+          )}
+          {(!pin.revision && pin.status !== "new") && (
+            <p className="text-[11px] text-muted-foreground">
+              {pin.status === "locked" && pin.lockedAt
+                ? `档位 ${hhmm(pin.lockedAt)} 锁定 · 不随现价漂移`
+                : "档位今天已锁定 · 不随现价漂移"}
+            </p>
+          )}
+          {pin.status === "new" && (
+            <p className="text-[11px] text-muted-foreground">今天档位刚锁定（随时刷新都不会再往下挪）</p>
+          )}
+        </div>
+      )}
 
       <div className="grid gap-2 sm:grid-cols-2">
         <TPointBox p={tp.low} side="low" decimals={decimals} paused={guard?.buyAllowed === false} />

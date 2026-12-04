@@ -709,9 +709,42 @@ export type WatchTPoint = {
   distAbsPct: number;
   hits: number;
   tags: string[];
-  from: "level" | "atr";
+  // 这一档是怎么来的：level=结构位 / atr=波动幅度 / pin=今天锚定的档位（不随现价漂移）…
+  // 页面不读它，只用 basis 文案；放宽成后端实际会给的值，免得类型和回包对不上
+  from: "level" | "atr" | "pin" | "levels" | "gap";
   basis: string;
   state: "touched" | "near" | "wait";
+};
+
+/**
+ * T 点档位的「锚定 / 锁定」信息。
+ * 口径：开盘后第一次把低吸档算出来就锁定，**价位不随现价漂移**（以前每 15 秒跟着现价重算，
+ * 价格越跌低吸档越低、永远买不到）；只有价格真走穿档位才重算一次，每次重算都留痕。
+ */
+export type WatchTPointsPin = {
+  /** new = 今天刚锁定；locked = 沿用锁定档位；revised = 这一次刚重算 */
+  status: "new" | "locked" | "revised";
+  /** 今天第一次锁定的时间（ISO），可能为 null */
+  lockedAt: string | null;
+  /** 锁定所属的交易日 "2026-12-04" */
+  date: string;
+  /** 今天低吸/高抛档被走穿的次数 */
+  breaks: number;
+  /** 这一次重算的来龙去脉（status = revised 时才给） */
+  revision: {
+    reason: string;
+    from: { low: number; high: number } | null;
+    to: { low: number; high: number };
+  } | null;
+  /** breaks >= 3：单边下跌，做 T 的环境不成立 */
+  giveUp: boolean;
+  /** 最近 3 次重算留痕（日期时间倒序或正序都容错，页面会自己排一次） */
+  history: Array<{
+    at: string;
+    reason: string;
+    from?: { low: number; high: number } | null;
+    to: { low: number; high: number };
+  }>;
 };
 
 export type WatchTPoints = {
@@ -725,6 +758,8 @@ export type WatchTPoints = {
   costBasis?: string | null;
   low: WatchTPoint;
   high: WatchTPoint;
+  /** 档位锚定信息：被锁定的那一侧 `from` 会是 "pin"，价位不随现价漂移（老数据/场外没有这个字段） */
+  pin?: WatchTPointsPin | null;
   spreadPct: number;
   costRatio: number;
   grade: "good" | "ok" | "thin";
