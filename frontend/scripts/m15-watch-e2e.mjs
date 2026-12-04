@@ -808,8 +808,9 @@ ok(m1x.body.intraday && Array.isArray(m1x.body.intraday.supports), "1 分钟（�
     ok(firstHM <= "10:00", "下午跑时分时仍有早盘（不是从 10:00 之后才开始）", `首根 ${firstHM}`);
   }
 }
-ok((m1x.body.intraday?.supports ?? []).every((l) => Number(l.price) > 0 && Number(l.distPct) < 0),
-  "分时支撑：价格为正、距现价为负");
+// distPct 会四舍五入到 2 位：贴着现价的那条可能舍成 -0（Number(-0) < 0 为 false），所以用 ≤ 0
+ok((m1x.body.intraday?.supports ?? []).every((l) => Number(l.price) > 0 && Number(l.distPct) <= 0),
+  "分时支撑：价格为正、距现价不为正", JSON.stringify((m1x.body.intraday?.supports ?? []).map((l) => l.distPct)));
 ok([...(m1x.body.intraday?.supports ?? [])].every((l, i, arr) => i === 0 || arr[i - 1].distPct >= l.distPct),
   "分时支撑按离现价由近到远排（先看最近那条）");
 

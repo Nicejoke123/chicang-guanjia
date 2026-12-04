@@ -163,10 +163,17 @@ export default function App() {
   // 找机会页点「看盘 →」时带来的代码：先存这儿，再切到看盘页；Watch 只在挂载时读 initialCode。
   // 离开看盘页就清空，否则下次直接点「看盘」会被上一次的跳转代码抢走（看盘页自己也记着 watch:code）。
   const [watchCode, setWatchCode] = useState<string | null>(null);
+  // 从哪个页面点进来的（热点 / 找机会 …）：只在「带代码跳进去」时记，用来在看盘页显示「← 返回 xxx」。
+  // 从侧栏直接点「看盘」不算跳转，不给返回按钮。用 ref 传值是因为 setTab 会先于 state 更新读到它。
+  const [watchFrom, setWatchFrom] = useState<TabId | null>(null);
+  const watchFromRef = useRef<TabId | null>(null);
   const rememberScroll = useScrollMemory(tab);
   const setTab = useCallback((id: TabId) => {
     rememberScroll(); // 先把当前滚动位置存进「旧 Tab」名下，再切内容
     if (id !== "watch") setWatchCode(null);
+    // 进看盘：只有「别的页面带着代码跳过来」才有返回目标；其它情况一律清空（侧栏直接进 = 不需要返回）
+    setWatchFrom(id === "watch" ? watchFromRef.current : null);
+    if (id !== "watch") watchFromRef.current = null;
     setTabState(id);
     try {
       localStorage.setItem(TAB_KEY, id);
@@ -174,6 +181,13 @@ export default function App() {
     const next = `#/${id}`;
     if (window.location.hash !== next) window.history.replaceState(null, "", next);
   }, [rememberScroll]);
+
+  /** 从某个页面点「看盘」跳过去：记住来源页，看盘页据此显示「← 返回 xxx」 */
+  const gotoWatch = useCallback((code: string, from: TabId) => {
+    watchFromRef.current = from;
+    setWatchCode(code);
+    setTab("watch");
+  }, [setTab]);
 
   // 地址栏反过来也能驱动 Tab：用户手改 URL 或用浏览器的前进/后退时同步过来
   // （自己用 replaceState 写 hash 不会触发 hashchange，所以不会自激）
@@ -392,13 +406,15 @@ export default function App() {
         ) : tab === "market" ? (
           <Market />
         ) : tab === "hot" ? (
-          <Hot onGotoWatch={(code) => { setWatchCode(code); setTab("watch"); }} />
+          <Hot onGotoWatch={(code) => gotoWatch(code, "hot")} />
         ) : tab === "watch" ? (
           <Watch userId={user.id} notify={notify} positions={annotatedPositions} onChanged={onChanged}
-            initialCode={watchCode ?? undefined} />
+            initialCode={watchCode ?? undefined}
+            backLabel={watchFrom ? TABS.find((t) => t.id === watchFrom)?.label : undefined}
+            onBack={watchFrom ? () => { watchFromRef.current = null; setTab(watchFrom); } : undefined} />
         ) : tab === "opps" ? (
           <Opportunities userId={user.id}
-            onGotoWatch={(code) => { setWatchCode(code); setTab("watch"); }}
+            onGotoWatch={(code) => gotoWatch(code, "opps")}
             onGotoPositions={() => setTab("positions")} />
         ) : tab === "today" ? (
           <Today userId={user.id} />

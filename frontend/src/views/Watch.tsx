@@ -602,8 +602,12 @@ function SignalsCard({ sig, notifyOn, onToggleNotify, code }: {
   );
 }
 
-export default function Watch({ initialCode, userId, notify, positions, onChanged }: {
+export default function Watch({ initialCode, userId, notify, positions, onChanged, onBack, backLabel }: {
   initialCode?: string;
+  /** 从别的页面跳进来时回到那一页（侧栏直接进看盘则没有） */
+  onBack?: () => void;
+  /** 来源页名字，如「找机会」「热点」 */
+  backLabel?: string;
   userId?: string;
   notify?: (m: string, k?: "ok" | "err") => void;
   /** 持仓（做 T 助手要知道有没有底仓、有多少） */
@@ -911,6 +915,13 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
     <div className="space-y-3">
       {/* 搜索 + 刷新 */}
       <div className="card-lift anim-rise rounded-xl border border-border bg-card p-3 lg:p-4">
+        {onBack && (
+          // 从热点/找机会点「看盘」进来的：给一条回去的路（浏览器后退在 SPA 里不可靠）
+          <button type="button" onClick={onBack}
+            className="mb-2 inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground">
+            <span aria-hidden="true">←</span>返回{backLabel ? `「${backLabel}」` : "上一页"}
+          </button>
+        )}
         <div className="flex items-center gap-2">
           <div className="relative min-w-0 flex-1">
             <input
