@@ -1011,6 +1011,61 @@ export type OpportunityOtcMetrics = {
   upDays: number | null;
 };
 
+// ---- 热点：全局突发快讯 + 它关联的个股/概念「今天涨了多少」----
+// 口径：这里只把消息和涨跌并排放，让用户自己看；后端不判断「是不是利好」。
+export type HotStock = { code: string; name: string; price: number | null; pct: number | null };
+
+export type HotItem = {
+  id: string;
+  /** 快讯标题 */
+  title: string;
+  /** 摘要，可能为空串 */
+  digest: string;
+  /** 原文链接（同花顺） */
+  url: string;
+  /** "2026-12-04 10:23" */
+  ts: string;
+  /** "同花顺快讯" */
+  source: string;
+  /** 关联个股（已带今日涨跌），最多 6 条 */
+  stocks: HotStock[];
+  /** 关联概念/板块名，最多 4 条 */
+  fields: { name: string }[];
+  /** 关联个股今日平均涨幅（没有关联个股就是 null） */
+  avgPct: number | null;
+  upCount: number;
+  downCount: number;
+  /** avgPct >= 3：只是「跟涨明显」的标记，不是「利好」 */
+  hot: boolean;
+};
+
+export type HotTheme = {
+  name: string;
+  /** 今天被几条消息提到 */
+  count: number;
+  /** 关联个股平均涨幅 */
+  avgPct: number | null;
+  /** 里面涨最猛的那只 */
+  topName: string | null;
+  topCode: string | null;
+  topPct: number | null;
+};
+
+export type HotPayload = {
+  ok: boolean;
+  /** "2026-12-04 10:25:03" */
+  as_of: string;
+  cached: boolean;
+  /** 按时间倒序，最多 40 条 */
+  items: HotItem[];
+  /** 关联个股平均涨幅最高的 6 条（「今天真涨了的消息」） */
+  movers: HotItem[];
+  /** 被消息反复提到的概念，按 count 倒序，最多 12 个 */
+  themes: HotTheme[];
+  /** 口径，必须原样显示 */
+  note: string;
+};
+
 // ---- 消息面：近 30 天公告标题的关键词命中（利好词 / 风险词）----
 // 口径：只数关键词，不是程序读懂了公告，也不是「利好就会涨」。
 export type OpportunityNewsTone = "good" | "bad" | "neutral" | "none";

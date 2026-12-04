@@ -6,6 +6,7 @@ import type { DashboardData, UserInfo } from "./types";
 import Entry from "./views/Entry";
 import Dashboard from "./views/Dashboard";
 import Market from "./views/Market";
+import Hot from "./views/Hot";
 import Watch from "./views/Watch";
 import Opportunities from "./views/Opportunities";
 import Today from "./views/Today";
@@ -16,6 +17,7 @@ const USER_KEY = "cc_user";
 const TABS = [
   { id: "dash", label: "总览" },
   { id: "market", label: "市场" },
+  { id: "hot", label: "热点" },
   { id: "watch", label: "看盘" },
   { id: "opps", label: "找机会" },
   { id: "today", label: "今日" },
@@ -389,6 +391,8 @@ export default function App() {
             onManualRefresh={() => refreshAll()} />
         ) : tab === "market" ? (
           <Market />
+        ) : tab === "hot" ? (
+          <Hot onGotoWatch={(code) => { setWatchCode(code); setTab("watch"); }} />
         ) : tab === "watch" ? (
           <Watch userId={user.id} notify={notify} positions={annotatedPositions} onChanged={onChanged}
             initialCode={watchCode ?? undefined} />

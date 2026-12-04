@@ -32,6 +32,7 @@ import {
   otcBoardActionLabel, otcFundActionLabel, otcBoardSellState,
 } from "./opps.mjs";
 import { buildNewsDigest, fetchAnnouncementList, capGradeByNews, NEWS_NOTE } from "./news.mjs";
+import { fetchFlashNews, fetchSinaFlash, buildHotPayload, HOT_NOTE } from "./hot.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -1800,6 +1801,40 @@ async function attachNews(supabase, items = []) {
   return items;
 }
 
+// ---------- M31 热点：全局突发消息 → 关联个股/概念 → 今天的涨跌 ----------
+// 用户要的是「一个板块专门放突发利好，消息是全局推送」。这里只做三件事实（消息来源、关联标的、此刻涨跌），
+// 不判断利好利空；3 分钟缓存，因为快讯本身几分钟就换一批。
+const HOT_TTL_MS = 3 * 60 * 1000;
+let hotCache = { at: 0, payload: null };
+
+async function hotPayload() {
+  if (hotCache.payload && Date.now() - hotCache.at < HOT_TTL_MS) {
+    return { ...hotCache.payload, cached: true };
+  }
+  let news = [];
+  let source = "同花顺快讯";
+  try {
+    news = await fetchFlashNews({ pages: 4, pageSize: 60 }); // 4 页 ≈ 从昨晚 19:00 到现在
+  } catch {
+    // 同花顺挂了退新浪 7x24：能看消息，但没有关联个股，页面会只剩标题
+    news = await fetchSinaFlash({ pageSize: 40 });
+    source = "新浪 7x24";
+  }
+  const codes = [...new Set(news.flatMap((n) => n.stocks.map((s) => s.code)))];
+  const quotes = codes.length ? await fetchRealtimeByCodes(codes).catch(() => ({})) : {};
+  const built = buildHotPayload({ news, quoteOf: (code) => quotes?.[code] ?? null });
+  const payload = {
+    ok: true,
+    as_of: cnStamp(),
+    cached: false,
+    source,
+    ...built,
+    note: HOT_NOTE,
+  };
+  hotCache = { at: Date.now(), payload };
+  return payload;
+}
+
 async function opportunitiesPayload(supabase, { scope = "pool", uid = null } = {}) {
   const mk = marketState();
   const ttl = mk.isOpen ? OPP_TTL_OPEN : OPP_TTL_CLOSED;
@@ -2212,6 +2247,16 @@ async function route(action, method, request, supabase, url) {
         return json({ ok: true, results: watchPresetHits(q) });
       }
     }
+    if (action === "hot") {
+      // 全局消息，不依赖用户，所以不需要 user_id
+      try {
+        return json(await hotPayload());
+      } catch (e) {
+        console.error("hot_failed", e?.message ?? e);
+        return json({ ok: false, error: "hot_unavailable" }, 503);
+      }
+    }
+
     const uid = url.searchParams.get("user_id");
     if (!UUID_RE.test(uid ?? "")) return json({ error: "invalid_user_id", ok: false }, 400);
     if (action === "yjb_qr_state") {
