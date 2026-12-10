@@ -1199,6 +1199,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
                 ? { price: intraday.prevClose, label: "前收" } : null}
               height={340} decimals={decimals} lineMode={isFund || isIntraday} volume={isIntraday}
               slots={isIntraday ? intraday?.slots : undefined}
+              series={isIntraday ? (intraday?.closes ?? null) : null}
               ticks={isIntraday ? intraday?.ticks : undefined}
               tpoints={tp ? { low: tp.low.price, high: tp.high.price } : null}
               markers={markers} costLine={costLine} resetKey={`${code}|${scale}`} />
@@ -1257,6 +1258,9 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
           )}
           {isFund && <span>净值日线 · 场外基金没有分钟行情</span>}
           <span>共 {kd.length} 根 · 源 {data?.sources?.candle ?? "--"}{data?.sources?.m1 ? ` / ${data.sources.m1}` : ""}</span>
+          {isIntraday && (intraday?.filled ?? 0) > 0 && (
+            <span>· 没成交的 {intraday?.filled} 分钟按前一笔价连起来</span>
+          )}
         </div>
         {myTrades.length > 0 && markers.length === 0 && (
           <p className="mt-1 text-[10px] text-muted-foreground">

@@ -21,6 +21,7 @@ import {
 import {
   buildForecast, buildTPoints, buildWatchSignals, buildTGuard, classifyCode,
   supportResistance, intradayLevels, intradaySlots, INDEX_PRESETS, SECTOR_PROXIES, buildReview, TPIN_CONFIG, cnTimeStamp,
+  fillIntradayCloses,
 } from "./watch.mjs";
 import {
   yjbQrCreate, yjbQrState, yjbAccounts, yjbHoldings, mapYjbHoldings, diffYjbHolding,
@@ -232,7 +233,11 @@ async function watchPayload(supabase, code, scale) {
       if (!lv) return null;
       // 固定一天的坐标轴：240 个分钟槽 + 该打刻度的整半点（前端据此画轴，不再按根数均分）
       const { slots, ticks } = intradaySlots();
-      return { ...lv, slots, ticks };
+      if (scale !== 1) return { ...lv, slots, ticks };
+      // 分时线单独给一份「补齐过的收盘价」：冷门 ETF（如 sh589490）有些分钟没成交，
+      // 不补的话折线在空槽处断开，看着就是一截一截的（M35）
+      const fill = fillIntradayCloses({ bars, slots });
+      return { ...lv, slots, ticks, closes: fill.closes, filled: fill.filled, realBars: fill.realBars };
     })(),
     forecast,
     tpoints,

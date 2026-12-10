@@ -672,6 +672,16 @@ export type WatchIntraday = {
   slots?: string[];
   /** 时间轴要打的 10 个刻度（09:31 10:00 … 15:00；13:00 落在午休那道缝上） */
   ticks?: string[];
+  /**
+   * 分时折线用的连续收盘价（长度 = slots，还没走到的分钟是 null）。
+   * 冷门标的有些分钟没成交、接口不给那根 bar，直接按 bar 画会断成一截一截的；
+   * 后端把空槽用前一笔收盘价补齐了，`filled` 就是补了几根。只补价格，不改成交量和 K 线。
+   */
+  closes?: (number | null)[] | null;
+  /** 补了几根（没成交的分钟数），页面脚注用它说明「为什么这条线是连着的」 */
+  filled?: number;
+  /** 当天真正有成交的分钟 bar 数 */
+  realBars?: number;
 };
 
 export type WatchVote = {

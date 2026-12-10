@@ -241,6 +241,60 @@ export function intradaySlots() {
 }
 
 /**
+ * 分时的连续收盘价（M35）。
+ *
+ * 用户 2026-12-10 贴的是 sh589490（科创成长ETF华夏，0.6 元的冷门 ETF）：「分时图跟啥似的，咋不连续呢」。
+ * 原因不是画错了，是**这种标的有些分钟根本没有成交**，行情接口就不返回那一根 ——
+ * 240 个分钟槽里它当天只有 132 根有 bar，剩下的槽是空的，折线在这些空槽处断开，
+ * 画出来就是一截一截的。
+ *
+ * 这里按券商分时的通行口径补齐：空槽用「前一笔收盘价」连起来（价格没变），
+ * - 只补第一根之后、最后一根之前，**不往未来延伸**（收盘后右半段仍然是空的）；
+ * - 只给收盘价序列，不动 K 线本身和成交量 —— 不假装这段有成交；
+ * - 不同交易日的 bar 会被丢掉（1 分钟接口会多给前一交易日的尾巴）。
+ */
+export function fillIntradayCloses({ bars = [], slots = [] } = {}) {
+  const n = Array.isArray(slots) ? slots.length : 0;
+  const closes = new Array(n).fill(null);
+  if (!n) return { closes, filled: 0, realBars: 0, firstIdx: null, lastIdx: null };
+  const hmOf = (t) => {
+    const raw = String(t ?? "");
+    const hm = raw.length > 5 ? raw.slice(11, 16) : raw.slice(0, 5);
+    return /^\d{2}:\d{2}$/.test(hm) ? Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5)) : null;
+  };
+  const slotOf = (t) => {
+    const m = hmOf(t);
+    if (m == null) return null;
+    if (m >= 571 && m <= 690) return m - 571;          // 09:31–11:30
+    if (m >= 781 && m <= 900) return m - 781 + 120;    // 13:01–15:00
+    return null;
+  };
+  const list = (Array.isArray(bars) ? bars : []).filter((b) => b && Number.isFinite(b.close) && slotOf(b.t) != null);
+  if (!list.length) return { closes, filled: 0, realBars: 0, firstIdx: null, lastIdx: null };
+  // 只认最后一个交易日：跨日的 bar 会填进同样的槽位，把当天的分时画花。
+  // 取「最大的那一天」而不是最后一根那天 —— 上游 bar 顺序不保证严格递增。
+  const day = list.map((b) => String(b.t ?? "").slice(0, 10)).sort().pop();
+  let realBars = 0;
+  let firstIdx = null;
+  let lastIdx = null;
+  for (const b of list) {
+    if (String(b.t ?? "").slice(0, 10) !== day) continue;
+    const i = slotOf(b.t);
+    closes[i] = Number(b.close);
+    realBars += 1;
+    if (firstIdx == null) firstIdx = i;
+    lastIdx = i;
+  }
+  let filled = 0;
+  for (let i = firstIdx + 1; i <= lastIdx; i++) {
+    if (closes[i] != null) continue;
+    closes[i] = closes[i - 1];
+    filled += 1;
+  }
+  return { closes, filled, realBars, firstIdx, lastIdx, day };
+}
+
+/**
  * 分时图上的压力/支撑（只服务「分时」这一档，日 K 不用）。
  *
  * 候选只有四类，全部来自当天看得见的东西，不预测、不算命：

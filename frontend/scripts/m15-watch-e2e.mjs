@@ -7,7 +7,7 @@ import {
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
   buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
   buildSwingRead, SWING_READ_NOTE, intradayLevels, intradaySlots, horizonsForScale,
-  TPIN_CONFIG, cnTimeStamp, tPointTouches,
+  TPIN_CONFIG, cnTimeStamp, tPointTouches, fillIntradayCloses,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -1002,6 +1002,58 @@ ok(Number(segBody.pin.seg.low) === Number(segBody.low?.price) && Number(segBody.
 ok("hitLowAt" in segBody.pin.seg && "hitHighAt" in segBody.pin.seg, "HTTP：seg 明确给出两侧触及（null 表示没到）");
 ok(segBody.pin.prev === null || (segBody.pin.prev && typeof segBody.pin.prev.at === "string"),
   "HTTP：prev 要么 null，要么是被保留的上一档", JSON.stringify(segBody?.pin?.prev).slice(0, 80));
+
+
+// ============ 37) M35：分时线要连续（冷门标的的空白分钟用前一笔价补齐）============
+// 用户 2026-12-10：「sh589490 这个的分时图，跟啥似的，咋不连续呢」——那只 ETF 当天只有 100 多根有成交的分钟
+const fillSlots = intradaySlots().slots;
+ok(fillSlots.length === 240 && fillSlots[0] === "09:31" && fillSlots[120] === "13:01" && fillSlots[239] === "15:00",
+  "分时槽：240 格，09:31 起、13:01 跨午休、15:00 收", `${fillSlots.length}/${fillSlots[0]}/${fillSlots[120]}/${fillSlots[239]}`);
+const thinBars = [
+  { t: "2026-12-10 09:31", close: 0.66 },
+  { t: "2026-12-10 09:35", close: 0.665 },
+  { t: "2026-12-10 09:36", close: 0.664 },
+  { t: "2026-12-10 13:05", close: 0.67 },
+];
+const thin = fillIntradayCloses({ bars: thinBars, slots: fillSlots });
+ok(thin.realBars === 4 && thin.filled === 121, "分时补齐：4 根真 bar、中间 121 个空槽被补上",
+  `real=${thin.realBars} filled=${thin.filled}`);
+ok(thin.closes.length === 240, "分时补齐：闭合序列长度 = 槽数（前端按槽位画）", String(thin.closes.length));
+ok(thin.closes[0] === 0.66 && thin.closes[1] === 0.66 && thin.closes[2] === 0.66,
+  "分时补齐：空槽沿用前一笔收盘价（不是 0、不是 null）", String(thin.closes.slice(0, 3)));
+ok(thin.closes[4] === 0.665 && thin.closes[5] === 0.664, "分时补齐：真 bar 的价格不被覆盖",
+  `${thin.closes[4]}/${thin.closes[5]}`);
+ok(thin.closes[124] === 0.67 && thin.closes[125] === null,
+  "分时补齐：不往未来延伸（最后一根之后仍是空）", `${thin.closes[124]}/${thin.closes[125]}`);
+ok(thin.closes[120] === 0.664, "分时补齐：跨午休也连着（11:30 的价接到 13:01）", String(thin.closes[120]));
+const holes = thin.closes.slice(thin.firstIdx, thin.lastIdx + 1).filter((v) => v == null).length;
+ok(holes === 0, "分时补齐：首尾之间一个洞都没有", String(holes));
+const crossDay = fillIntradayCloses({ bars: [...thinBars, { t: "2026-12-09 14:00", close: 9.9 }], slots: fillSlots });
+ok(crossDay.closes.every((v) => v !== 9.9) && crossDay.realBars === 4, "分时补齐：前一天的 bar 丢掉，不混进今天",
+  `real=${crossDay.realBars}`);
+const noBars = fillIntradayCloses({ bars: [], slots: fillSlots });
+ok(noBars.filled === 0 && noBars.realBars === 0 && noBars.closes.every((v) => v === null),
+  "分时补齐：没有 bar 时不编数据（全 null）");
+const fullBars = fillSlots.map((hm, i) => ({ t: `2026-12-10 ${hm}`, close: 1 + i / 1000 }));
+const full = fillIntradayCloses({ bars: fullBars, slots: fillSlots });
+ok(full.filled === 0 && full.realBars === 240, "分时补齐：本来就满的标的（茅台这种）一根都不补",
+  `filled=${full.filled} real=${full.realBars}`);
+
+// HTTP：字段真的上了接口
+const thinHTTP = await get("watch", { code: "sh589490", scale: "1" });
+const ti = thinHTTP.body.intraday ?? {};
+const tiCloses = ti.closes ?? [];
+ok(Array.isArray(tiCloses) && tiCloses.length === (ti.slots ?? []).length && tiCloses.length === 240,
+  "HTTP：intraday.closes 与 slots 对齐（240 格）", `${tiCloses.length}/${(ti.slots ?? []).length}`);
+const tiNN = tiCloses.map((v, i) => (v == null ? -1 : i)).filter((i) => i >= 0);
+const tiHoles = tiCloses.slice(tiNN[0], tiNN[tiNN.length - 1] + 1).filter((v) => v == null).length;
+ok(tiNN.length > 0 && tiHoles === 0, "HTTP：分时线首尾之间没有空洞（这就是「连续」的意思）",
+  `首尾 ${tiNN[0]}..${tiNN[tiNN.length - 1]} 洞 ${tiHoles}`);
+ok(Number.isFinite(ti.realBars) && ti.realBars > 0 && Number.isFinite(ti.filled) && ti.filled >= 0,
+  "HTTP：realBars / filled 都给出来（脚注说明补了几根）", `real=${ti.realBars} filled=${ti.filled}`);
+const maotaiHTTP = await get("watch", { code: "sh600519", scale: "1" });
+ok((maotaiHTTP.body.intraday?.filled ?? 0) === 0, "HTTP：流动性好的票 filled = 0（没动它的图）",
+  String(maotaiHTTP.body.intraday?.filled));
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

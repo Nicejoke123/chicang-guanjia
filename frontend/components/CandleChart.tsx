@@ -40,6 +40,12 @@ type Props = {
   slots?: string[];
   /** 分时时间轴刻度（「HH:MM」，允许 13:00 这种没有 bar 的钟点，落在午休那道缝上） */
   ticks?: string[];
+  /**
+   * 分时折线专用的连续收盘价（长度 = slots 长度，没走到的分钟为 null）。
+   * 冷门标的有些分钟没成交、接口不给那根 bar，直接按 bar 画会断成一截一截；
+   * 后端已经把空槽用前一笔收盘价补齐，这里优先用它，没有就退回按 bar 画。
+   */
+  series?: (number | null)[] | null;
   /** 换标的 / 换周期时清掉缩放（如 "sh600519|1"） */
   resetKey?: string;
 };
@@ -74,7 +80,7 @@ const fmtVol = (v: number | null | undefined) => {
 export function CandleChart({
   bars, ma, supports = [], resistances = [], vwap, height = 320, decimals = 2,
   lineMode = false, tpoints = null, markers = [], costLine = null, baseline = null, volume,
-  slots, ticks, resetKey,
+  slots, ticks, series = null, resetKey,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
@@ -249,12 +255,14 @@ export function CandleChart({
       return { n: n2, d };
     });
 
-    // 折线模式的净值曲线
+    // 折线模式的净值曲线 / 分时线
+    // 分时优先用后端补齐过的连续序列（没成交的分钟 = 前一笔价），否则冷门标的会断成好几截
+    const lineSrc = slotMode && Array.isArray(series) && series.length === n ? series : null;
     let navPath = "";
     if (lineMode) {
       let open = false;
       for (let i = 0; i < n; i++) {
-        const v = vb[i]?.close;
+        const v = lineSrc ? lineSrc[i] : vb[i]?.close;
         if (v == null || !Number.isFinite(v)) { open = false; continue; }
         navPath += `${open ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
         open = true;
@@ -408,7 +416,7 @@ export function CandleChart({
       maPaths, navPath, gridTicks, timeIdx, labels, timeX, shownSupports, shownResistances, shownVwap,
       resLabels, supLabels, shownTpLow, shownTpHigh, shownCost, guardLow, guardHigh, guardCost,
       shownBase, guardBase, showVol, tpTouch };
-  }, [vb, vma, vmarkers, supports, resistances, vwap, width, height, lineMode, showVol, basePrice,
+  }, [vb, vma, vmarkers, supports, resistances, vwap, width, height, lineMode, showVol, basePrice, series,
     tpLow, tpHigh, cost, start, ticks, slotMode]);
 
   // 缩放：锚定光标所在的 K 线（不传 clientX 就锚在右端）
