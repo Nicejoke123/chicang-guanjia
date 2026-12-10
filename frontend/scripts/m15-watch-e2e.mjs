@@ -7,7 +7,7 @@ import {
   supportResistance, buildForecast, buildTPoints, buildSwingLine, SWING_CONFIG, classifyCode,
   buildWatchSignals, WATCH_SIGNAL_CONFIG, buildTGuard, T_GUARD_CONFIG,
   buildSwingRead, SWING_READ_NOTE, intradayLevels, intradaySlots, horizonsForScale,
-  TPIN_CONFIG, cnTimeStamp,
+  TPIN_CONFIG, cnTimeStamp, tPointTouches,
 } from "../../functions/watch.mjs";
 
 const B = process.env.BASE ?? "http://127.0.0.1:8011/functions/v1/app";
@@ -918,6 +918,90 @@ ok(w1.tpoints?.low?.price === w2.tpoints?.low?.price, "HTTP：连续两次刷新
 ok(Array.isArray(w2.tpoints?.pin?.history), "HTTP：pin.history 是数组");
 ok(w2.tpoints?.pin?.date === new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
   "HTTP：pin.date 是北京时间今天", String(w2.tpoints?.pin?.date));
+
+
+// ============ 36) M34：分档触及（「重算也保留上一档，触及按每档自己的生效期算」）============
+// 用户 2026-12-10：「虽然价格重新计算了，但是最好还是保留上一次的结果，重新设定有没有触及到上下点」
+const segBars = [
+  { t: "2026-12-10 09:35", high: 103, low: 101.5 },
+  { t: "2026-12-10 11:10", high: 102, low: 101.0 },
+  { t: "2026-12-10 11:22", high: 101.2, low: 99.8 },  // 跌破 100
+  { t: "2026-12-10 11:40", high: 104.5, low: 100.4 }, // 摸到 104
+];
+const touchSeg = tPointTouches({ bars: segBars, from: "2026-12-10 11:10", low: 100, high: 104 });
+ok(touchSeg.ok && touchSeg.bars === 3, "分档触及：只看起算之后的 K 线（11:10 起 3 根）", String(touchSeg.bars));
+ok(touchSeg.lowTouchedAt === "2026-12-10 11:22", "分档触及：低吸第一次触及的时间", String(touchSeg.lowTouchedAt));
+ok(touchSeg.highTouchedAt === "2026-12-10 11:40", "分档触及：高抛第一次触及的时间", String(touchSeg.highTouchedAt));
+ok(touchSeg.lowSeen === 99.8 && touchSeg.highSeen === 104.5, "分档触及：起算后的最低/最高",
+  `${touchSeg.lowSeen}/${touchSeg.highSeen}`);
+const touchBefore = tPointTouches({ bars: segBars, from: "2026-12-10 11:10", low: 99, high: 105 });
+ok(touchBefore.lowTouchedAt === null && touchBefore.highTouchedAt === null, "分档触及：没到就是 null（不是 0 不是 false）");
+const touchEarly = tPointTouches({ bars: segBars, from: "2026-12-10 09:35", to: "2026-12-10 10:00", low: 99, high: 105 });
+ok(touchEarly.bars === 1 && touchEarly.lowTouchedAt === null, "分档触及：区间上界也生效（只统计窗口内）",
+  `${touchEarly.bars}/${touchEarly.lowTouchedAt}`);
+ok(tPointTouches({ bars: [], from: null, low: 1, high: 2 }).ok === false, "分档触及：没有 K 线时 ok=false");
+
+// 起算之前的低点不能算「这一档已触及」
+const SEG_ARGS = {
+  m5Bars: segBars, price: 100.5, atr: 0.6, kind: "stock", scale: 5, dayKey: "2026-12-10",
+  supports: [{ price: 100, hits: 3, tags: ["分钟前低"] }],
+  resistances: [{ price: 104, hits: 2, tags: ["分钟前高"] }],
+};
+const segPin = { date: "2026-12-10", at: "2026-12-10 11:10:03", low: 100, high: 104, breaks: 0, revisions: [],
+  seg: { at: "2026-12-10 11:10", low: 100, high: 104, hitLowAt: null, hitHighAt: null } };
+const segTp = buildTPoints({ ...SEG_ARGS, pin: segPin, now: Date.UTC(2026, 11, 10, 3, 45) });
+ok(segTp.pin.seg?.at === "2026-12-10 11:10", "分档触及：seg 起算时间是这一档的锁定时间", String(segTp.pin.seg?.at));
+ok(segTp.pin.seg?.hitLowAt === "2026-12-10 11:22", "分档触及：锁定价 100 在 11:22 才被跌破（旧档的 09:35 不算）",
+  String(segTp.pin.seg?.hitLowAt));
+ok(segTp.pin.seg?.hitHighAt === "2026-12-10 11:40", "分档触及：高抛 104 在 11:40 被摸到",
+  String(segTp.pin.seg?.hitHighAt));
+ok(/这一档从 11:10 起算/.test(String(segTp.advice)) && /已触及/.test(String(segTp.advice)),
+  "分档触及：建议里写明「这一档从几点起算、触及没有」", String(segTp.advice).slice(-70));
+
+// 存下来的触及时间优先：即使现在翻不到那根 K 线，也不能把「已触及」抹掉
+const keepTp = buildTPoints({ ...SEG_ARGS, m5Bars: [], pin: { ...segPin, seg: { ...segPin.seg, hitLowAt: "2026-12-10 11:22" } },
+  now: Date.UTC(2026, 11, 10, 3, 45) });
+ok(keepTp.pin.seg?.hitLowAt === "2026-12-10 11:22", "分档触及：已记录的触及时间不会因为取不到 K 线而丢",
+  String(keepTp.pin.seg?.hitLowAt));
+
+// 重算之后：上一档的结果保留在 pin.prev（含它自己的触及情况）
+const revBar = { t: "2026-12-10 11:40", high: 104.5, low: 100.4 };
+const prevSeg = { at: "2026-12-10 09:35", low: 101, high: 103, hitLowAt: "2026-12-10 10:02", hitHighAt: null,
+  lowSeen: 100.2, highSeen: 103.4 };
+const revisedPin = {
+  date: "2026-12-10", at: "2026-12-10 09:35:02", low: 101, high: 103, breaks: 0,
+  seg: prevSeg,
+  revisions: [{ at: "2026-12-10 11:38:11", reason: "价格跌破低吸档 101.00（现价 100.40），下方支撑重算",
+    from: { low: 101, high: 103 }, to: { low: 100, high: 104 }, seg: { ...prevSeg } }],
+};
+const afterRev = buildTPoints({ ...SEG_ARGS, m5Bars: [revBar], price: 100.3, pin: revisedPin, now: Date.UTC(2026, 11, 10, 3, 45) });
+ok(afterRev.pin.prev?.low === 101 && afterRev.pin.prev?.high === 103, "上一档保留：旧的低吸/高抛都在",
+  `${afterRev.pin.prev?.low}/${afterRev.pin.prev?.high}`);
+ok(afterRev.pin.prev?.hitLowAt === "2026-12-10 10:02" && afterRev.pin.prev?.hitHighAt === null,
+  "上一档保留：旧档自己的触及情况一起留下来（低吸触及、高抛没到）",
+  `${afterRev.pin.prev?.hitLowAt}/${afterRev.pin.prev?.hitHighAt}`);
+ok(/跌破低吸档/.test(String(afterRev.pin.prev?.reason)), "上一档保留：为什么重算也留着", String(afterRev.pin.prev?.reason).slice(0, 40));
+ok(afterRev.pin.status === "new" || afterRev.pin.status === "revised" || afterRev.pin.status === "locked",
+  "上一档保留：状态仍是三选一", afterRev.pin.status);
+ok(afterRev.pin.seg && afterRev.pin.seg.at !== afterRev.pin.prev.at, "上一档保留：新一档的起算时间与旧档不同",
+  `${afterRev.pin.seg?.at} vs ${afterRev.pin.prev.at}`);
+// 没有 prev（今天还没重算过）→ 字段为 null，页面不渲染那块
+ok(fresh.pin.prev === null || fresh.pin.prev === undefined, "上一档保留：没重算过时 prev 是 null", JSON.stringify(fresh.pin.prev));
+// 今天第一次锁定也要有 seg（页面要显示「这一档从 HH:mm 起算」）
+ok(fresh.pin.seg && typeof fresh.pin.seg.at === "string" && fresh.pin.seg.hitLowAt === null,
+  "分档触及：首次锁定就有 seg，且尚未触及", JSON.stringify(fresh.pin.seg));
+
+// HTTP：线上 watch 也带 seg（老 pin 也会补上）
+const uidSeg = (await post("create_user", { name: `分档${Date.now()}` })).body.user.id;
+await get("watch", { code: "sh600519", scale: 5, user_id: uidSeg });
+const segBody = (await get("watch", { code: "sh600519", scale: 5, user_id: uidSeg })).body.tpoints;
+ok(segBody?.pin?.seg && typeof segBody.pin.seg.at === "string", "HTTP：tpoints.pin.seg 存在", JSON.stringify(segBody?.pin?.seg).slice(0, 120));
+ok(Number(segBody.pin.seg.low) === Number(segBody.low?.price) && Number(segBody.pin.seg.low) > 0,
+  "HTTP：seg 的低吸价就是当前生效的这一档（和 low.price 一致）",
+  `${segBody?.pin?.seg?.low} vs ${segBody?.low?.price}`);
+ok("hitLowAt" in segBody.pin.seg && "hitHighAt" in segBody.pin.seg, "HTTP：seg 明确给出两侧触及（null 表示没到）");
+ok(segBody.pin.prev === null || (segBody.pin.prev && typeof segBody.pin.prev.at === "string"),
+  "HTTP：prev 要么 null，要么是被保留的上一档", JSON.stringify(segBody?.pin?.prev).slice(0, 80));
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

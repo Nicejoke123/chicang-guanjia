@@ -102,17 +102,39 @@ const decimalsOf = (v: number, base: number) => {
   return Math.min(4, Math.max(base, d));
 };
 
+// 时间戳三种写法都认：ISO「2026-12-04T09:35:00+08:00」/「2026-12-04 09:35:12」/ 已经是「09:35」
+const hhmm = (t: string | null | undefined) => {
+  if (!t) return "";
+  const s = String(t);
+  const i = s.includes("T") ? s.indexOf("T") : s.indexOf(" ");
+  const clock = i >= 0 ? s.slice(i + 1, i + 6) : s.slice(0, 5);
+  return /^\d{2}:\d{2}$/.test(clock) ? clock : "";
+};
+
 const T_STATE_TEXT: Record<string, string> = {
   touched: "今日已触及",
   near: "临近",
   wait: "等价格过来",
 };
 
-function TPointBox({ p, side, decimals, paused = false }: {
+function TPointBox({ p, side, decimals, paused = false, segHit, segAt }: {
   p: WatchTPoint; side: "low" | "high"; decimals: number; paused?: boolean;
+  /** 这一档生效期内第一次触及的时间（null = 这一档还没到）；undefined = 没有 pin，走老逻辑 */
+  segHit?: string | null;
+  /** 这一档起算时间 HH:mm（有 pin.seg 才传） */
+  segAt?: string;
 }) {
   const isLow = side === "low";
   const tone = isLow ? "text-down" : "text-up";
+  // 有 pin.seg 就按「这一档自己的生效期」说触及；没有就完全保持原来的 p.state 文案
+  const segMode = segAt !== undefined;
+  const segBadge = !segMode ? null : segHit ? `${hhmm(segHit)} 已触及` : "这一档还没到";
+  const badgeCls = paused
+    ? "bg-red-500/10 text-red-500"
+    : segMode
+      ? (segHit ? `${tone}` : "bg-secondary text-muted-foreground")
+      : p.state === "wait" ? "bg-secondary text-muted-foreground" : `${tone}`;
+  const badgeText = paused ? "低吸已暂停" : (segBadge ?? T_STATE_TEXT[p.state] ?? p.state);
   const ring = paused
     ? "border-border bg-secondary/20 opacity-60"
     : p.state === "touched"
@@ -126,11 +148,7 @@ function TPointBox({ p, side, decimals, paused = false }: {
         <span className="text-[11px] font-medium text-muted-foreground">
           {isLow ? "低吸（接回来）" : "高抛（先还一手）"}
         </span>
-        <span className={`rounded px-1.5 py-0.5 text-[10px] ${
-          paused ? "bg-red-500/10 text-red-500" : p.state === "wait" ? "bg-secondary text-muted-foreground" : `${tone}`
-        }`}>
-          {paused ? "低吸已暂停" : (T_STATE_TEXT[p.state] ?? p.state)}
-        </span>
+        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${badgeCls}`}>{badgeText}</span>
       </div>
       <div className="mt-0.5 flex items-baseline gap-1.5">
         <span className={`num text-xl font-semibold ${tone}`}>{nf(p.price, decimals)}</span>
@@ -141,6 +159,12 @@ function TPointBox({ p, side, decimals, paused = false }: {
       <div className="num mt-0.5 text-[10px] text-muted-foreground">
         距现价 {p.distPct > 0 ? "+" : ""}{p.distPct.toFixed(2)}%{p.hits > 1 ? ` · ${p.hits} 次触及` : ""}
       </div>
+      {/* 两个事实都写出来：今天早些时候确实摸到过，但那一档是后来才起算的 */}
+      {segMode && !segHit && p.state === "touched" && (
+        <div className="mt-0.5 text-[10px] leading-snug text-muted-foreground">
+          今天早些时候摸到过（这一档 {segAt} 才起算）
+        </div>
+      )}
       {p.basis && <div className="mt-1 text-[10px] leading-snug text-muted-foreground">{p.basis}</div>}
       {paused && <div className="mt-1 text-[10px] leading-snug text-muted-foreground">这个价位先别买 —— 见上方「今天为什么暂停低吸」</div>}
     </div>
@@ -194,14 +218,9 @@ function TPointsCard({ tp, price, decimals, guard }: {
   }
   // 档位锚定：pin 缺失（老缓存回包 / 场外基金）就三行提示都不渲染，其它保持原样
   const pin = tp.pin ?? null;
-  // 时间戳三种写法都认：ISO「2026-12-04T09:35:00+08:00」/「2026-12-04 09:35:12」/ 已经是「09:35」
-  const hhmm = (t: string | null | undefined) => {
-    if (!t) return "";
-    const s = String(t);
-    const i = s.includes("T") ? s.indexOf("T") : s.indexOf(" ");
-    const clock = i >= 0 ? s.slice(i + 1, i + 6) : s.slice(0, 5);
-    return /^\d{2}:\d{2}$/.test(clock) ? clock : "";
-  };
+  // 当前这一档（从锁定/重算那一刻起算）：触及只看它生效之后的走势
+  const seg = pin?.seg ?? null;
+  const segAt = seg ? hhmm(seg.at) : "";
   // 重算留痕：一条一行小字，形如「09:35 低吸 1492.44 → 10:02 1466.50」（只列低吸这一侧）
   const pinRevised = (() => {
     if (!pin || pin.status !== "revised" || !pin.revision) return null;
@@ -269,12 +288,53 @@ function TPointsCard({ tp, price, decimals, guard }: {
           {pin.status === "new" && (
             <p className="text-[11px] text-muted-foreground">今天档位刚锁定（随时刷新都不会再往下挪）</p>
           )}
+          {/* 起算口径：这一档的「触及」只算它生效之后的走势（status=new 时上面那句已经说了，不重复） */}
+          {segAt && pin.status !== "new" && (
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              这一档从 {segAt} 起算，触及只算起算之后的走势
+            </p>
+          )}
+          {/* 上一档（被重算替换掉的）：价位和「最后有没有被摸到」都留着，能回看 */}
+          {pin.prev && (
+            <div className="rounded-lg border border-border bg-secondary/30 p-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                <span>
+                  上一档（<span className="num">{hhmm(pin.prev.at) || "--"}</span>
+                  {hhmm(pin.prev.revisedAt) ? (
+                    <>–<span className="num">{hhmm(pin.prev.revisedAt)}</span>）</>
+                  ) : " 起）"}
+                </span>
+                <span className="text-[10px]">已重算</span>
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[11px]">
+                <span className="whitespace-nowrap">
+                  <span className="text-muted-foreground">低吸 </span>
+                  <span className="num">{nf(pin.prev.low, decimals)}</span>
+                  <span className="text-muted-foreground">
+                    {" · "}{pin.prev.hitLowAt ? `${hhmm(pin.prev.hitLowAt)} 触及` : "没到"}
+                  </span>
+                </span>
+                <span className="whitespace-nowrap">
+                  <span className="text-muted-foreground">高抛 </span>
+                  <span className="num">{nf(pin.prev.high, decimals)}</span>
+                  <span className="text-muted-foreground">
+                    {" · "}{pin.prev.hitHighAt ? `${hhmm(pin.prev.hitHighAt)} 触及` : "没到"}
+                  </span>
+                </span>
+              </div>
+              <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground line-clamp-2">
+                重算原因：{pin.prev.reason}
+              </p>
+            </div>
+          )}
         </div>
       )}
 
       <div className="grid gap-2 sm:grid-cols-2">
-        <TPointBox p={tp.low} side="low" decimals={decimals} paused={guard?.buyAllowed === false} />
-        <TPointBox p={tp.high} side="high" decimals={decimals} />
+        <TPointBox p={tp.low} side="low" decimals={decimals} paused={guard?.buyAllowed === false}
+          segAt={segAt || undefined} segHit={seg ? seg.hitLowAt ?? null : undefined} />
+        <TPointBox p={tp.high} side="high" decimals={decimals}
+          segAt={segAt || undefined} segHit={seg ? seg.hitHighAt ?? null : undefined} />
       </div>
 
       {/* 价差条：低吸 —— 现价 —— 高抛 */}

@@ -1210,6 +1210,43 @@ export function cnTimeStamp(now = Date.now()) {
   return d.toISOString().slice(0, 19).replace("T", " ");
 }
 
+/**
+ * 一段区间内「有没有触及上下点」的判定（M34）。
+ * 用户 2026-12-10：「价格重新计算了，但是最好还是保留上一次的结果，重新设定有没有触及到上下点」
+ * —— 关键在于：某一档 T 点只在它**存在的那段时间**里才谈得上被触及。
+ * 11:03 才锁出来的低吸档，不能拿 09:35 的低点说它「已触及」。
+ * bars: [{t:"2026-12-04 10:35", high, low}]，t 用北京时间字符串，直接按字符串比较（同格式可比）。
+ */
+export function tPointTouches({ bars = [], from = null, to = null, low = null, high = null } = {}) {
+  const fromKey = from ? String(from).slice(0, 16) : null;
+  const toKey = to ? String(to).slice(0, 16) : null;
+  const lo = Number(low);
+  const hi = Number(high);
+  let lowTouchedAt = null;
+  let highTouchedAt = null;
+  let lowSeen = null;
+  let highSeen = null;
+  let n = 0;
+  for (const b of bars) {
+    const t = String(b?.t ?? "").slice(0, 16);
+    if (!t) continue;
+    if (fromKey && t < fromKey) continue;
+    if (toKey && t > toKey) continue;
+    const bl = Number(b?.low);
+    const bh = Number(b?.high);
+    if (Number.isFinite(bl)) {
+      lowSeen = lowSeen == null ? bl : Math.min(lowSeen, bl);
+      if (lowTouchedAt == null && Number.isFinite(lo) && bl <= lo) lowTouchedAt = t;
+    }
+    if (Number.isFinite(bh)) {
+      highSeen = highSeen == null ? bh : Math.max(highSeen, bh);
+      if (highTouchedAt == null && Number.isFinite(hi) && bh >= hi) highTouchedAt = t;
+    }
+    n += 1;
+  }
+  return { ok: n > 0, bars: n, lowTouchedAt, highTouchedAt, lowSeen, highSeen };
+}
+
 export const TPIN_CONFIG = {
   breakPct: 0.3,      // 现价跌破低吸档 0.3%（或突破高抛档 0.3%）才算失效
   maxRevisions: 20,   // 一天最多留 20 条修订记录
@@ -1323,6 +1360,39 @@ export function buildTPoints({
     history: Array.isArray(pin?.revisions) ? pin.revisions.slice(-3) : [],
   };
 
+  // 档位生效期内的触及（M34）：只看「这一档锁定/重算之后」的 5 分钟 K 线，
+  // 加上现价本身（现价穿过去也算，因为 K 线还没收）。
+  {
+    const nowKey = cnTimeStamp(now ?? Date.now()).slice(0, 16);
+    // 今天刚锁定 → 这一档从锁定时刻起算；沿用 → 用存下来的起点；刚重算 → 从现在起算
+    const segAt = !pinValid
+      ? String(pinInfo.lockedAt ?? nowKey).slice(0, 16)
+      : (broken ? nowKey : String(pin?.seg?.at ?? pin?.at ?? "").slice(0, 16));
+    const effLow = pinValid ? pinnedLow : low.price;
+    const effHigh = pinValid ? pinnedHigh : high.price;
+    const segTouch = tPointTouches({ bars: m5Bars, from: segAt, low: effLow, high: effHigh });
+    const stored = pinValid ? pin?.seg : null;
+    const hitLowAt = stored?.hitLowAt ?? segTouch.lowTouchedAt ?? (px <= effLow ? nowKey : null);
+    const hitHighAt = stored?.hitHighAt ?? segTouch.highTouchedAt ?? (px >= effHigh ? nowKey : null);
+    pinInfo.seg = {
+      at: segAt,
+      low: effLow,
+      high: effHigh,
+      hitLowAt: hitLowAt ?? null,
+      hitHighAt: hitHighAt ?? null,
+      lowSeen: segTouch.lowSeen,
+      highSeen: segTouch.highSeen,
+      bars: segTouch.bars,
+      // 边界写法，页面直接用
+      note: "这一档的价格触及只看它生效之后（锁定/重算时刻起）的走势",
+    };
+    // 上一次的结果保留下来：重算时 handler 会把「这一档」结算进 revisions[i].seg
+    const lastRev = Array.isArray(pin?.revisions) && pin.revisions.length ? pin.revisions[pin.revisions.length - 1] : null;
+    pinInfo.prev = lastRev?.seg
+      ? { ...lastRev.seg, reason: lastRev.reason ?? "", revisedAt: lastRev.at ?? null }
+      : null;
+  }
+
   const spreadPct = Math.max(0, ((high.price - low.price) / px) * 100);
   const ratio = cost > 0 ? spreadPct / (cost * 100) : 0;
   const grade = ratio >= 3 ? "good" : ratio >= 1.5 ? "ok" : "thin";
@@ -1401,6 +1471,14 @@ export function buildTPoints({
     advice += `（今天的档位是 ${String(pinInfo.lockedAt ?? "").slice(11, 16)} 锁定的，不随现价往下挪；价格真跌穿 ${money(pinInfo.revision ? pinInfo.revision.to.low : low.price)} 才会重算。）`;
   } else if (pinInfo.status === "revised" && pinInfo.revision) {
     advice += `（档位刚重算过：${pinInfo.revision.reason}。）`;
+  }
+  // 这一档生效之后的触及情况：只说「从几点起算、有没有摸到」，不改买卖口径
+  if (pinInfo.seg) {
+    const hm = (v) => String(v ?? "").slice(11, 16);
+    const parts = [];
+    parts.push(pinInfo.seg.hitLowAt ? `低吸 ${hm(pinInfo.seg.hitLowAt)} 已触及` : "低吸还没到");
+    parts.push(pinInfo.seg.hitHighAt ? `高抛 ${hm(pinInfo.seg.hitHighAt)} 已触及` : "高抛还没到");
+    advice += `（这一档从 ${hm(pinInfo.seg.at)} 起算：${parts.join("、")}。）`;
   }
 
   return {

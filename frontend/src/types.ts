@@ -721,6 +721,38 @@ export type WatchTPoint = {
  * 口径：开盘后第一次把低吸档算出来就锁定，**价位不随现价漂移**（以前每 15 秒跟着现价重算，
  * 价格越跌低吸档越低、永远买不到）；只有价格真走穿档位才重算一次，每次重算都留痕。
  */
+/**
+ * 一「档」T 点：从锁定 / 重算的那一刻起算的一段生效期。
+ * 口径：触及只看这一档生效之后（`at` 之后）的走势 —— 11:03 才锁出来的低吸档，
+ * 不能用 09:35 的低点说它「已触及」。
+ */
+export type WatchTPointsPinSeg = {
+  /** 这一档起算时间（北京时间，如 "2026-12-10 11:10"） */
+  at: string;
+  /** 这一档的低吸价 */
+  low: number;
+  /** 这一档的高抛价 */
+  high: number;
+  /** 起算之后第一次触及低吸的时间，没到就是 null */
+  hitLowAt: string | null;
+  hitHighAt: string | null;
+  /** 起算之后出现过的最低价 / 最高价 */
+  lowSeen: number | null;
+  highSeen: number | null;
+  /** 用了几根 5 分钟 K 线（0 = 刚锁定还没 K 线，用现价判） */
+  bars: number;
+  /** 口径说明，如「这一档的价格触及只看它生效之后（锁定/重算时刻起）的走势」 */
+  note: string;
+};
+
+/** 被重算替换掉的上一档（保留下来回看，最多一档） */
+export type WatchTPointsPinPrev = WatchTPointsPinSeg & {
+  /** 为什么重算，如「价格跌破低吸档 1517.05（现价 1512.30）…」 */
+  reason: string;
+  /** 重算发生的时刻，可能为 null */
+  revisedAt: string | null;
+};
+
 export type WatchTPointsPin = {
   /** new = 今天刚锁定；locked = 沿用锁定档位；revised = 这一次刚重算 */
   status: "new" | "locked" | "revised";
@@ -738,6 +770,10 @@ export type WatchTPointsPin = {
   } | null;
   /** breaks >= 3：单边下跌，做 T 的环境不成立 */
   giveUp: boolean;
+  /** 当前这一档（从锁定/重算起算）：触及只看它生效之后的走势 */
+  seg?: WatchTPointsPinSeg | null;
+  /** 上一档（今天重算过之后才有，最多一档）：价位和「最后有没有被摸到」都留着 */
+  prev?: WatchTPointsPinPrev | null;
   /** 最近 3 次重算留痕（日期时间倒序或正序都容错，页面会自己排一次） */
   history: Array<{
     at: string;

@@ -145,22 +145,47 @@ async function watchPayload(supabase, code, scale) {
   // 落库：今天第一次锁定 / 档位刚失效重算（其余情况一个字都不写，避免 15 秒一次打库）
   try {
     const info = tpoints?.pin;
+    const segOf = (s) => (s ? {
+      at: s.at ?? null, low: s.low ?? null, high: s.high ?? null,
+      hitLowAt: s.hitLowAt ?? null, hitHighAt: s.hitHighAt ?? null,
+      lowSeen: s.lowSeen ?? null, highSeen: s.highSeen ?? null,
+    } : null);
     if (tpoints?.ok && info?.status === "new") {
       await setRunState(supabase, tpinKey, {
         date: p.today, at: info.lockedAt, low: tpoints.low.price, high: tpoints.high.price,
         breaks: 0, revisions: [],
+        seg: segOf({ ...info.seg, at: info.lockedAt, low: tpoints.low.price, high: tpoints.high.price }),
       });
     } else if (tpoints?.ok && info?.status === "revised" && tpin) {
+      // 上一次的结果保留：把「旧的那一档」连同它在生效期内有没有被触及，一起结算进 revisions
+      const oldSeg = tpin.seg
+        ? { ...segOf(tpin.seg), low: info.revision?.from?.low ?? tpin.seg.low, high: info.revision?.from?.high ?? tpin.seg.high }
+        : null;
       const revisions = [...(Array.isArray(tpin.revisions) ? tpin.revisions : []), {
         at: cnTimeStamp(),
         reason: info.revision?.reason ?? "",
         from: info.revision?.from ?? null,
         to: { low: tpoints.low.price, high: tpoints.high.price },
+        seg: oldSeg,
       }].slice(-TPIN_CONFIG.maxRevisions);
       await setRunState(supabase, tpinKey, {
         date: p.today, at: tpin.at ?? info.lockedAt, low: tpoints.low.price, high: tpoints.high.price,
         breaks: info.breaks, revisions,
+        seg: segOf({ ...info.seg, at: info.seg?.at ?? cnTimeStamp(), low: tpoints.low.price, high: tpoints.high.price }),
       });
+    } else if (tpoints?.ok && info?.seg) {
+      // 档位没变，但「这一档有没有被触及」第一次有了结果 → 回写一次（之后不再写，除非又变了）
+      const before = tpin?.seg ?? null;
+      const changed = !before
+        || Boolean(info.seg.hitLowAt && before.hitLowAt !== info.seg.hitLowAt)
+        || Boolean(info.seg.hitHighAt && before.hitHighAt !== info.seg.hitHighAt);
+      if (changed) {
+        await setRunState(supabase, tpinKey, {
+          ...tpin,
+          date: p.today, low: tpoints.low.price, high: tpoints.high.price,
+          seg: segOf({ ...info.seg, low: tpoints.low.price, high: tpoints.high.price }),
+        });
+      }
     }
   } catch { /* 锚定写不进去不影响看盘 */ }
   const signals = buildWatchSignals({

@@ -80,12 +80,14 @@ ok(cleanAnnTitle("关于回购公司股份的公告") === "关于回购公司股
 ok(NEWS_GOOD_WORDS.includes("回购") && NEWS_BAD_WORDS.includes("减持") && NEWS_GOOD_WORDS.length > 10,
   "消息面：两组关键词都在（利好/风险各一表）");
 
+// 日期用「相对今天」算：写死日期的话，跑的日子一变就掉出 30 天窗口（2026-12-10 就踩过：11-10 那条刚好过期）
+const daysAgo = (n) => new Date(Date.now() - n * 24 * 3600 * 1000).toISOString().slice(0, 10);
 const digestMix = buildNewsDigest({
   code: "sh600519", name: "贵州茅台",
   list: [
-    { title: "贵州茅台:关于回购公司股份的进展公告", date: "2026-11-28" },
-    { title: "贵州茅台:关于股东减持计划的公告", date: "2026-11-20" },
-    { title: "贵州茅台:董事会决议公告", date: "2026-11-10" },
+    { title: "贵州茅台:关于回购公司股份的进展公告", date: daysAgo(2) },
+    { title: "贵州茅台:关于股东减持计划的公告", date: daysAgo(9) },
+    { title: "贵州茅台:董事会决议公告", date: daysAgo(20) },
   ],
 });
 ok(digestMix.ok === true && digestMix.total === 3, "消息面：汇总条数", String(digestMix.total));
@@ -106,10 +108,10 @@ const digestEmpty = buildNewsDigest({ list: [] });
 ok(digestEmpty.ok === false && digestEmpty.tone === "none" && digestEmpty.toneLabel === "无公告",
   "消息面：查不到公告时 ok:false 且明确写「无公告」（不硬凑）");
 const digestMany = buildNewsDigest({
-  list: Array.from({ length: 20 }, (_, i) => ({ title: `关于回购公司股份的公告（${i}）`, date: `2026-11-${String(28 - (i % 20)).padStart(2, "0")}` })),
+  list: Array.from({ length: 20 }, (_, i) => ({ title: `关于回购公司股份的公告（${i}）`, date: daysAgo(i % 20) })),
 });
 ok(digestMany.items.length <= 8, "消息面：条目最多 8 条", String(digestMany.items.length));
-const digestGoodOnly = buildNewsDigest({ list: [{ title: "关于回购公司股份的公告", date: "2026-11-28" }] });
+const digestGoodOnly = buildNewsDigest({ list: [{ title: "关于回购公司股份的公告", date: daysAgo(3) }] });
 ok(digestGoodOnly.tone === "good" && digestGoodOnly.toneLabel === "偏利好" && digestGoodOnly.gradeNote === null,
   "消息面：只有利好时不降级");
 
