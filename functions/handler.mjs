@@ -34,6 +34,7 @@ import {
 } from "./opps.mjs";
 import { buildNewsDigest, fetchAnnouncementList, capGradeByNews, NEWS_NOTE } from "./news.mjs";
 import { fetchFlashNews, fetchSinaFlash, buildHotPayload, HOT_NOTE } from "./hot.mjs";
+import { buildTodayAlerts, TODAY_ALERT_NOTE } from "./alerts.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -1001,6 +1002,98 @@ async function regenerateAdvices(supabase, userId, realtime, { today, minutes })
 }
 
 const lastSnapshotPrice = (history) => (history.length ? history[history.length - 1].close : null);
+
+// ---------- M36 总览 · 今日提醒 ----------
+// 用户 2026-12-22：「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」。
+// 覆盖：持仓里的场内标的 + 自选里的场内标的（自选可能含场外基金，跳过）。
+// 数据：1 次腾讯实时（批量，含量比）+ 每只 1 次日线（10 分钟缓存）；整体 60 秒缓存（盘中）/ 10 分钟（收盘后）。
+// 只在「今天有行情」时给提醒：休市、未开盘返回空（不拿昨天的数据充今天）。
+const ALERT_TTL_OPEN = 60 * 1000;
+const ALERT_TTL_CLOSED = 10 * 60 * 1000;
+const ALERT_BARS_TTL = 10 * 60 * 1000;
+const ALERT_MAX_CODES = 24;
+const alertCache = new Map();
+const alertBarsCache = new Map();
+
+function alertSession(p) {
+  if (!isTradingDay(p)) return { key: "holiday", label: "休市" };
+  const m = p.minutes;
+  if (m < 9 * 60 + 15) return { key: "pre", label: "未开盘" };
+  if (m <= 11 * 60 + 35 || (m >= 12 * 60 + 55 && m <= 15 * 60 + 5)) return { key: "open", label: "盘中" };
+  if (m > 11 * 60 + 35 && m < 12 * 60 + 55) return { key: "lunch", label: "午间休市" };
+  return { key: "closed", label: "已收盘" };
+}
+
+async function alertDailyBars(code) {
+  const hit = alertBarsCache.get(code);
+  if (hit && Date.now() - hit.at < ALERT_BARS_TTL) return hit.bars;
+  try {
+    const bars = await fetchKlineHistory(code, 60);
+    alertBarsCache.set(code, { at: Date.now(), bars });
+    if (alertBarsCache.size > 200) alertBarsCache.delete(alertBarsCache.keys().next().value);
+    return bars;
+  } catch {
+    return hit?.bars ?? []; // 拉不到就用旧缓存；没有就让「突破类」缺席，量能类照常
+  }
+}
+
+async function todayAlertsPayload({ uid, positions = [], watchlist = [], now = Date.now() }) {
+  const p = cnParts(new Date(now));
+  const sess = alertSession(p);
+  const norm = (c) => String(c ?? "").trim().toLowerCase();
+  const heldCodes = [...new Set(positions.map((x) => norm(x.code)).filter(isExchangeCode))];
+  const watchCodes = [...new Set(watchlist.map((w) => norm(typeof w === "string" ? w : w?.code)).filter(isExchangeCode))];
+  const names = {};
+  for (const x of positions) if (isExchangeCode(norm(x.code)) && x.name) names[norm(x.code)] = x.name;
+  for (const w of watchlist) { const c = norm(w?.code); if (isExchangeCode(c) && w?.name) names[c] = w.name; }
+  const heldSet = new Set(heldCodes);
+  const codes = [...new Set([...heldCodes, ...watchCodes])].slice(0, ALERT_MAX_CODES);
+  const skipped = {
+    funds: positions.filter((x) => x.asset_type === "fund" && !isExchangeCode(norm(x.code))).length,
+    gold: positions.filter((x) => x.asset_type === "gold").length,
+    watch_funds: watchlist.filter((w) => isFundCode(norm(typeof w === "string" ? w : w?.code))).length,
+  };
+  const cover = {
+    codes: codes.length,
+    held: codes.filter((c) => heldSet.has(c)).length,
+    watchOnly: codes.filter((c) => !heldSet.has(c)).length,
+  };
+  const drop = [];
+  if (skipped.funds) drop.push(`场外基金 ${skipped.funds} 只`);
+  if (skipped.watch_funds) drop.push(`自选里的场外基金 ${skipped.watch_funds} 只`);
+  if (skipped.gold) drop.push(`积存金 ${skipped.gold} 只`);
+  const scopeNote = `覆盖 ${cover.codes} 只场内标的（持仓 ${cover.held} · 自选 ${cover.watchOnly}）`
+    + (drop.length ? `；${drop.join("、")}没有盘中量能，不在提醒范围` : "");
+  const empty = {
+    ok: true, date: p.today, as_of: cnStamp(new Date(now)), session: sess.key, session_label: sess.label,
+    alerts: [], total: 0, omitted: 0, covered: cover, quiet: 0, stale: 0,
+    skipped, scope_note: scopeNote, note: TODAY_ALERT_NOTE,
+  };
+  // 休市 / 还没开盘：今天没有行情，直接空（不拿昨天的数据充今天）
+  if (sess.key === "holiday" || sess.key === "pre") return empty;
+  if (!codes.length) return empty;
+
+  const ttl = sess.key === "open" || sess.key === "lunch" ? ALERT_TTL_OPEN : ALERT_TTL_CLOSED;
+  const key = `${uid}|${p.today}|${codes.join(",")}`;
+  const hit = alertCache.get(key);
+  if (hit && now - hit.at < ttl) return hit.payload;
+
+  let quotes = {};
+  try { quotes = await fetchTencentRealtime(codes); } catch { quotes = {}; }
+  const barsArr = await Promise.all(codes.map((c) => alertDailyBars(c)));
+  const rows = codes.map((code, i) => ({
+    code,
+    name: names[code] ?? quotes[code]?.name ?? code,
+    held: heldSet.has(code),
+    quote: quotes[code] ?? null,
+    bars: barsArr[i] ?? [],
+  }));
+  const built = buildTodayAlerts({ rows, today: p.today, now, session: sess.key, sessionLabel: sess.label });
+  const payload = { ...built, covered: cover, skipped, scope_note: scopeNote };
+  alertCache.set(key, { at: now, payload });
+  if (alertCache.size > 120) alertCache.delete(alertCache.keys().next().value);
+  return payload;
+}
 
 // ---------- dashboard payload ----------
 // 今日盈亏（券商口径，design 11 修订）：昨日持有份额按昨收，今日买入份额按买入价并扣
@@ -2418,11 +2511,20 @@ async function route(action, method, request, supabase, url) {
       for (const p of positions) {
         if (p.asset_type === "fund") feeCfgByPos[p.id] = feeConfig(dashSettings, p.overrides ?? {});
       }
+      // M36 今日提醒：持仓场内 + 自选，读今天的量价（量比 / 20 日新高新低）。失败不影响总览其它内容。
+      let todayAlerts = null;
+      try {
+        todayAlerts = await todayAlertsPayload({
+          uid, positions, watchlist: Array.isArray(dashSettings.watchlist) ? dashSettings.watchlist : [],
+        });
+      } catch (e) {
+        console.error("today_alerts_failed", e?.message ?? e);
+      }
       const marketBrief = await cachedMarketBrief(supabase);
       return json({
         ok: true, positions: view, total_value: Math.round(total * 100) / 100,
         day_pnl: Math.round(dayPnl * 100) / 100, advices, advice_date: latestAdviceDate,
-        market: marketBrief,
+        market: marketBrief, today_alerts: todayAlerts,
         snapshot_dates: latest, estimates,
         fee_defaults: dashSettings.fee ?? {}, fee_cfg_by_pos: feeCfgByPos,
         dca_plans: dcaRows.map((r) => ({ ...r, freq_label: dcaFreqLabel(r) })),

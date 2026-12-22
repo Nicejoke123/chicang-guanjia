@@ -56,6 +56,38 @@ export interface Advice {
   advice_date: string;
 }
 
+/** 总览「今日提醒」的一条量价提醒（M36） */
+export type TodayAlert = {
+  code: string;
+  name: string;
+  held: boolean;
+  key: string;
+  level: "alert" | "warn" | "good" | "info";
+  title: string;
+  detail: string;
+  price: number | null;
+  pct: number | null;
+  volumeRatio: number | null;
+};
+
+/** 总览「今日提醒」整块数据（M36）：按量比 + 现价 vs 前 20 个交易日高低点每日生成 */
+export type TodayAlerts = {
+  ok: boolean;
+  date: string;
+  as_of: string;
+  session: "open" | "lunch" | "closed" | "pre" | "holiday";
+  session_label: string;
+  alerts: TodayAlert[];
+  total: number;
+  omitted: number;
+  covered: { codes: number; held: number; watchOnly: number };
+  quiet: number;
+  stale: number;
+  skipped?: { funds?: number; gold?: number; watch_funds?: number };
+  scope_note?: string;
+  note: string;
+};
+
 export interface DashboardData {
   positions: PositionView[];
   total_value: number;
@@ -68,6 +100,7 @@ export interface DashboardData {
   market?: { regime: MarketRegime; as_of: string | null; at: string } | null;
   fee_defaults?: Partial<FeeCfg>;
   fee_cfg_by_pos?: Record<string, FeeCfg>;
+  today_alerts?: TodayAlerts | null;
 }
 
 export interface TradeRow {

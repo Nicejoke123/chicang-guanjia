@@ -402,7 +402,8 @@ export default function App() {
         ) : tab === "dash" ? (
           <Dashboard data={data} refreshing={refreshing}
             onAddPosition={() => { setTab("positions"); setAddSignal((n) => n + 1); }}
-            onManualRefresh={() => refreshAll()} />
+            onManualRefresh={() => refreshAll()}
+            onGotoWatch={(code) => gotoWatch(code, "dash")} />
         ) : tab === "market" ? (
           <Market />
         ) : tab === "hot" ? (

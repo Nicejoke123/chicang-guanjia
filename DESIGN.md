@@ -39,6 +39,7 @@
 | M13（2026-11-04） | 趋势市判定 + 建议闸门：空头/偏弱市场里补仓类建议降级限流；新「市场」页趋势市卡片 + 18 个板块趋势与拐点（§6.16） | 无 DDL；run_state 增 `mkt:v1`（快照 10 分钟）、`mkt:k:{code}`（21 码 K 线 40 分钟） |
 | M14（2026-11-25） | 行业宽度：申万一级 31 行业 × 全部成分股的当日涨跌结构（上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额）+ 全市场宽度分五档；18 个 ETF 板块挂行业宽度小标（§6.17） | 无 DDL；run_state 增 `mkt:bw:v1`（宽度快照 15 分钟 + 12 日历史） |
 | M19（2026-11-30） | 日 K 预测三档由 1/3/5 个交易日改为未来 1/2/3 天（`HORIZONS_DAILY` 改 d1/d2/d3 + aggregate 1/2/3，只动常量与文案）§6.23 | 无 DDL |
+| M36（2026-12-22） | **总览「今日提醒」**（用户「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」）：新增 `functions/alerts.mjs`（`priorRange` 前 20 日高低点·不含今天、`volState` 量比分档、`alertFor` 13 种提醒、`buildTodayAlerts` 汇总排序），`dashboard` 回包增 `today_alerts`，覆盖「持仓场内 ∪ 自选场内」，场外基金/积存金排除并说明；盘中 60s 缓存、休市/未开盘不拿昨天充今天(§6.40)；前端 `Dashboard.tsx` 新增区块 + 点击跳看盘（返回「总览」） | 无 DDL、无新接口；新增 `m-alerts` **100 条**断言，全套 **1348 条全过** |
 | M35（2026-12-10） | **分时线连续性**（用户「sh589490 分时图咋不连续」）：冷门 ETF 有些分钟没成交、接口不给那根 bar，折线在空槽断成几截。新增 `fillIntradayCloses()` 纯函数（空槽用前一笔价补、不往未来延伸、跨日丢弃），`intraday.closes/filled/realBars` 下发，`CandleChart` 新 prop `series` 优先画它，脚注写「没成交的 N 分钟按前一笔价连起来」(§6.39) | 无 DDL、无新接口；只补「线」不补 K 线（成交量/评分/T 点仍用真 bar）；`m15` 380→**396**，全套 **1248 条全过** |
 | M34（2026-12-10） | **分档触及 + 保留上一档**（用户「价格重新计算了，但最好保留上一次的结果，重新设定有没有触及到上下点」）：新增 `tPointTouches()` 纯函数，`pin.seg`（这一档生效期内的触及时刻/最低最高）与 `pin.prev`（重算时把旧档连同触及结算进 `revisions[i].seg`）；触及只算起算之后，已记录的触及不会因为取不到 K 线而丢；页面显示「上一档（09:35–11:38）：低吸 101.00 10:02 触及、高抛没到 · 因…重算」(§6.38) | 无 DDL（仍用 run_state）；只有新增/重算/首次触及才写库；`m15` 358→**380**，全套 **1232 条全过** |
 | M33（2026-12-04） | **看盘页加「返回」按钮**（用户「从别的页面链接到看盘里，能不能加个返回的按钮啊」）：`App.tsx` 记来源页 `watchFrom`/`watchFromRef` + `gotoWatch(code, from)`，侧栏直接进看盘不给返回；`Watch.tsx` `onBack`/`backLabel` 顶部「← 返回「找机会」」；纯前端、无接口改动(§6.37)；顺带修 `m15` 分时支撑断言的 `-0` 舍入假失败 | 无 DDL、无新接口；`tsc` 0 error；全套 **1210 条全过** |
@@ -1822,6 +1823,75 @@ M30 做的是**个股公告**（近 30 天公告标题命中利好/风险），�
 `m15` 顺手把「分时支撑距现价 < 0」的断言改成 `≤ 0`（`distPct` 四舍五入到 2 位，贴着现价的那条会舍成 `-0`，
 `Number(-0) < 0` 为 false，14:0x 跑时偶发假失败），全套 **1210 条全过**（下午场比上午多 1 条时段门控断言）。
 
+### 6.40 总览「今日提醒」：量能不够 / 放量突破 / 放量下跌 …（M36，2026-12-22 用户「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」）
+
+看盘页的「播报」要看单只票得点进去；总览上原来只有收盘后生成的「今日建议」，盘中没有任何「今天它怎么了」的提示。
+这次在总览（总资产 / 分布 之后、今日建议 之前）加一块**今日提醒**：盘中每 60 秒跟着 dashboard 回包一起刷新。
+
+**覆盖谁**：`持仓里的场内标的 ∪ 自选里的场内标的`（自选与持仓重复的只算一次，标「持仓」）。
+场外基金（按净值成交，没有盘中量能）和积存金（没有成交量口径）**不进提醒**，但会在角注里说清排除了几只
+（`skipped: { funds, gold, watch_funds }`）。覆盖只数上限 24 只。
+
+**读什么数据**（`functions/alerts.mjs`，纯函数；`functions/handler.mjs` 的 `todayAlertsPayload()` 负责取数/缓存）：
+- **量比**：腾讯实时行情 `volumeRatio`（已按已交易时间折算），当前每分钟成交量 ÷ 过去 5 个交易日平均每分钟成交量；
+  分档与看盘「播报」同一套：`<0.5` 明显萎缩 / `<0.7` 萎缩 / `>1.35` 放大 / `>2` 暴增 / 其余正常；
+- **20 日新高 / 新低**：`priorRange(bars, today, 20)` —— **今天之前** 20 个交易日的最高 / 最低。
+  腾讯日线盘中会带上今天那根（还没收完），必须按日期 `< today` 剔掉：否则「今天最高」永远不可能超过它，
+  「突破 20 日新高」永远不成立。前面不足 20 根（次新）→ 不做突破类提醒，量能类照常；
+- 现价、当日涨跌幅、当日最高/最低（用来判「冲高回落」「探底收回」）。
+
+**每只最多一条「最要紧的」**（`alertFor()`，按优先级取第一个命中，不刷屏）：
+
+| key | 条件 | level | 标题（示例） |
+| --- | --- | --- | --- |
+| `breakout_vol` | 现价 > 20 日高 且 量比 > 1.35 | good | 放量突破 20 日新高 0.765 |
+| `breakout_dry` | 现价 > 20 日高 且 量比 < 0.7 | warn | 缩量突破 20 日新高 0.765 |
+| `breakout` | 现价 > 20 日高（量能一般 / 缺失） | info | 站上 20 日新高 0.765 |
+| `breakout_fade` | 今日最高 > 20 日高 但 现价 ≤ 20 日高 | warn | 冲高回落：盘中摸到 20 日新高 0.765 |
+| `breakdown_vol` | 现价 < 20 日低 且 量比 > 1.35 | alert | 放量跌破 20 日新低 0.599 |
+| `breakdown` | 现价 < 20 日低 | alert | 跌破 20 日新低 0.599 |
+| `breakdown_recover` | 今日最低 < 20 日低 但 现价 ≥ 20 日低 | info | 探底收回：盘中跌破 20 日新低 0.599 |
+| `divergence_down` | 涨跌幅 ≤ −0.2% 且 量比 > 1.35 | alert | 放量下跌：抛压在释放 |
+| `divergence_up` | 涨跌幅 ≥ +0.2% 且 量比 < 0.7 | warn | 价涨量缩：上涨动能在衰减 |
+| `move_down` | 涨跌幅 ≤ −3% | warn | 今天跌了 3.50% |
+| `move_up` | 涨跌幅 ≥ +3% | info | 今天涨了 3.50% |
+| `vol_shrink` | 量比 < 0.7 | warn | 量能不够：量比 0.50 倍 |
+| `vol_expand` | 量比 > 1.35 | info | 放量：量比 1.80 倍 |
+
+- 「今天跌了 3.5%」的详情里带「前面 20 个交易日的最低价 X，现价还在它上方 Y%」；`move_up` 反向带 20 日高。
+- level 是**严重度**（alert 红 / warn 琥珀 / good 绿 / info 灰），和涨跌色（红涨绿跌）是两套，与看盘「播报」一致。
+- 汇总排序（`buildTodayAlerts()`）：`alert → warn → good → info`，同级按涨跌幅绝对值；`total / omitted` 说明截断。
+- 文案里没有「利好 / 推荐 / 抄底 / 必涨」；脚注固定写「只是事实提醒，不是买卖信号，也不构成投资建议」。
+
+**时间口径 / 不拿昨天充今天**（`handler.mjs` `alertSession()` + `alerts.mjs` `quoteIsToday()`）：
+- session：`pre`（交易日 9:15 前）/ `open`（9:15–11:35、12:55–15:05）/ `lunch`（11:35–12:55）/ `closed`（15:05 后）/ `holiday`（非交易日）。
+- `holiday` / `pre` → 直接返回空提醒（不拉数据，页面显示「今天休市」/「还没开盘」），**不拿昨天的行情当今天**；
+- 盘中/收盘后若某只票的 `quote.quoteTime` 不是今天（停牌等）→ 计入 `stale`，不参与提醒也不计入 `quiet`。
+- `alerts.length + quiet + stale === covered.codes`（盘中）。
+
+**缓存与成本**（`handler.mjs`）：
+- 1 次腾讯实时（`fetchTencentRealtime(codes)` 批量，含量比）+ 每只 1 次年线（`fetchKlineHistory(code, 60)`，**10 分钟**缓存 `alertBarsCache`）；
+- 整体 `alertCache`：**盘中 60 秒**（跟 dashboard 的 60 秒轮询同拍）、**收盘后 10 分钟**；key = `uid|date|codes`（自选/持仓一变立刻重算，不串用户）；
+- 本地实测：加完 4 只标的第一次 dashboard 0.78 s（含所有其它 dashboard 数据），命中缓存 0.2 s；整体失败只让 `today_alerts = null`，不影响总览其它内容。
+
+**前端**（`views/Dashboard.tsx` + `types.ts` + `App.tsx`）：
+- `DashboardData.today_alerts?: TodayAlerts | null`；为 null/缺失 → 整块不渲染；
+- 标题 `今日提醒` + 徽标 `盘中 14:19`（open/lunch 带 `as_of` 的 HH:mm，其余只显示 `session_label`），右侧 `scope_note`；
+- 四种状态：休市 / 未开盘 / 今天没异动（`alerts.length === 0`）/ 列表；`note` 脚注始终显示；
+- 列表默认 4 条，多了有「展开另外 N 条」；每条是一整行 `<button>`：严重度圆点 + 名称/代码/「持仓|自选」+ 标题 + 详情 + 右侧价格与涨跌幅；
+- 点一条 → `gotoWatch(code, "dash")` 进看盘（`watchFrom="dash"` → 看盘页显示「← 返回「总览」」，沿用 M33 的机制）。
+
+**边界 / 已知缺口**：
+- 量比在开盘头几分钟波动大（腾讯按已交易时间折算，9:30 刚过的那一两分钟样本很少），阈值不做额外过滤；
+- 20 日高低点用前复权日线、现价是不复权实时价，遇到刚除权的票可能差一点（与看盘 T 点/找机会同一口径）；
+- 只读量价，不含主力资金（资金要每只多打一次新浪接口；要的话以后可加）；
+- 提醒是「今天发生了什么」的规则读数，不预测、不排序「哪只更值得买」。
+
+**验证**：新增 `frontend/scripts/m-alerts-e2e.mjs` **100 条**（纯函数：时间/价格格式、量比分档 5 档边界、20 日区间不含今天/窗口/不足 20 根为 null、
+`quoteIsToday`、13 种提醒的 key+level+标题文案、优先级、空值/缺量比/无历史退化、去重/排序/截断/stale/quiet/covered；
+HTTP：空用户、加仓+自选后的覆盖与跳过计数、scope_note、字段齐全与排序、60 秒缓存 as_of 相同、清空自选后覆盖回落）。
+全套 **1348 条全过**（1248 + 100）。真机截图：总览「今日提醒」两块（放量下跌 + 今天跌了 3.05%），点进去看盘带「← 返回「总览」」。
+
 ## 7. 存储层（mysql-supabase.mjs）
 
 - 仅实现 handler 用到的链式子集：`from().select/insert/update/delete + eq/in/order/limit/single/maybeSingle`，thenable 返回 `{data, error}`（supabase-js 语义）。
@@ -2075,6 +2145,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 宽基资金流（M11） | `functions/quotes.mjs` `BROAD_ETF_FAMILIES`/`fetchSseEtfShareMap()`；`functions/handler.mjs` `broadEtfFlow()`（§6.14） |
 | 趋势市判定与建议闸门（M13） | `functions/regime.mjs`（`trendOf/marketRegime/turningPoint/sectorTrend/gateAdvices` + `INDEX_UNIVERSE/SECTOR_UNIVERSE/GATE_CONFIG`，纯函数）；`functions/handler.mjs` `marketSnapshot()/cachedMarketBrief()/cachedBars()`（§6.16） |
 | 行业宽度（M14） | `functions/breadth.mjs`（`INDUSTRY_UNIVERSE/SECTOR_INDUSTRY_MAP/statsOf/scoreOf/zoneOf/industryBreadth/marketBreadth/mergeIndustries/sectorBreadthMap/withHistory`，纯函数）；`functions/handler.mjs` `breadthSnapshot()`；`functions/quotes.mjs` `fetchSw1Constituents()/fetchTradingDate()`（§6.17） |
+| 总览今日提醒（M36） | `functions/alerts.mjs`（`TODAY_ALERT_CONFIG/priorRange/volState/alertFor/buildTodayAlerts`，纯函数）；`functions/handler.mjs` `todayAlertsPayload()/alertSession()/alertDailyBars()`；`frontend/src/views/Dashboard.tsx` 今日提醒区块（§6.40） |
 | 实时看盘（M15） | `functions/watch.mjs`（`HORIZONS/STRATEGY_WEIGHTS/INDEX_PRESETS/SECTOR_PROXIES/aggregateBars/emaSeries/macdSeries/atrSeries/bollingerSeries/swingPoints/supportResistance/buildForecast/SWING_CONFIG/buildSwingLine`，纯函数）；`functions/handler.mjs` `watchPayload()/watchPresetHits()/searchWatch()`；`functions/quotes.mjs` `fetchMinuteKline()/fetchMinuteKlineSina()/fetchMinuteKlineTencent()/searchSymbols()`（§6.18） |
 | 找机会（M20） | `functions/opps.mjs`（`OPP_TYPES/OPP_CONFIG/oppMetrics/gate*/evalOpportunity/buildOpportunities/buildEnv`，纯函数）；`functions/handler.mjs` `opportunitiesPayload()/oppCandidates()/cnStamp()`（§6.24） |
 | 三策略回测（M12 引擎，M20 复用） | `functions/signals.mjs`（STRATEGIES/SIGNAL_CONFIG/evaluateCode/backtestAll/backtestStrategy，纯函数）——页面已下线，只被找机会页的「历史胜率」调用（§6.15/§6.24） |
@@ -2089,6 +2160,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | M5 | 场外基金手续费：trades.fee/net_amount；成本含申购费；FIFO 赎回费 |
 | M4 | 定投 dca_plans；trades.source；盘中估算 |
 | M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
+| 2026-12-22 · M36 总览「今日提醒」 | 用户「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」。总览原来只有收盘后的「今日建议」，盘中没有任何「今天它怎么了」的提示。新增 `functions/alerts.mjs`：量比（腾讯，已按交易时间折算）+ 现价 vs **今天之前** 20 个交易日高低点 → 每只最多一条最要紧的提醒（放量突破/缩量突破/冲高回落/放量跌破新低/放量下跌/价涨量缩/量能不够/放量/涨跌≥3%…）；覆盖持仓场内 ∪ 自选场内，场外基金与积存金不进提醒但角注写明。`dashboard` 回包加 `today_alerts`（盘中 60s 缓存，休市/未开盘不拿昨天充今天）；前端总览加区块，点一条跳看盘带「← 返回「总览」」。新增 `m-alerts` 100 条，全套 **1348 条全过** |
 | 2026-12-10 · M35 分时线连续（空白分钟用前一笔价补齐） | 用户「sh589490 这个的分时图，跟啥似的，咋不连续呢」。不是画错，是冷门 ETF 有些分钟根本没有成交，1 分钟接口就不返回那根 bar，240 个槽空着 107 个，折线在这些空槽断成好几截。后端新增 `fillIntradayCloses()`（空槽补前一笔收盘价、只在首尾之间补、不往未来延伸、跨日丢弃），下发给前端 `intraday.closes`；`CandleChart` 加 `series` 优先画它，脚注说明补了几分钟。**只补线不补 K 线**：成交量柱、方向评分、T 点仍走真 bar。`m15` 380→**396**，全套 **1248 条全过** |
 | 2026-12-10 · M34 分档触及（重算保留上一档，触及只算生效期） | 用户「虽然价格重新计算了，但最好还是保留上一次的结果，重新设定有没有触及到上下点」。M32 只锁了价位：触及仍按整日高低点算（11:03 锁出来的档位，拿 09:35 的低点说「已触及」），重算后上一档也没结算。新增 `tPointTouches()`（窗口内首次触及时刻 + 窗口最低最高），`pin.seg` 记这一档的触及（起算时间三种来源、现价穿过即刻记、写库后不丢），`pin.prev` 在重算时把旧档连同触及与原因一起保留。`m15` 358→**380**，全套 **1232 条全过** |
 | 2026-12-04 · M33 看盘页返回按钮 | 用户「从别的页面链接到看盘里，能不能加个返回的按钮啊」。SPA 用 `replaceState` 写 hash 没有历史条目，浏览器后退回不去。改成 App 记住「从哪个 Tab 带着代码跳进来」（`watchFrom` + ref，侧栏直接进不记），看盘页顶部渲染「← 返回「找机会」」；点返回 `setTab(来源页)`，滚动位置记忆让视野也回到原处。顺带把 `m15` 的分时支撑断言 `<0` 改成 `≤0`（`distPct` 舍入到 2 位会出现 `-0`，`Number(-0)<0` 为 false，下午跑偶发假失败）。全套 **1210 条全过** |

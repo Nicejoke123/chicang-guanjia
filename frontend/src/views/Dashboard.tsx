@@ -10,24 +10,36 @@ import {
   AdviceCard, EmptyHint, PositionRow, TYPE_COLORS, TYPE_LABELS,
   annotatePositions, dcaMonthly, fmtMoney, fmtNum, fmtPct, groupAdvicesByType, groupAndSortAdvices, pnlCls,
 } from "../shared";
-import type { DashboardData, HoldingsResp, PositionView } from "../types";
+import type { DashboardData, HoldingsResp, PositionView, TodayAlert } from "../types";
 
 const ADVICE_PREVIEW = 3;
 const POS_PREVIEW = 8;
+const ALERT_PREVIEW = 4;
+
+// 与看盘页 LEVEL_STYLE 一致：提醒按严重度上色（红=风险、琥珀=注意、绿=偏正面、灰=中性），
+// 与涨跌色（红涨绿跌，pnlCls）分开，避免「放量下跌」的提示被读成上涨。
+const ALERT_LEVEL_STYLE: Record<TodayAlert["level"], { dot: string; text: string }> = {
+  alert: { dot: "bg-red-500", text: "text-red-500" },
+  warn: { dot: "bg-amber-500", text: "text-amber-600" },
+  good: { dot: "bg-emerald-500", text: "text-emerald-600" },
+  info: { dot: "bg-muted-foreground/50", text: "text-muted-foreground" },
+};
 
 export default function Dashboard({
-  data, onAddPosition, onManualRefresh, refreshing,
+  data, onAddPosition, onManualRefresh, refreshing, onGotoWatch,
 }: {
   data: DashboardData;
   onAddPosition: () => void;
   onManualRefresh: () => void;
   refreshing: boolean;
+  onGotoWatch?: (code: string) => void;
 }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const [adviceMode, setAdviceMode] = useState<"type" | "action">("type");
   const [adviceTab, setAdviceTab] = useState<string | null>(null);
   const [adviceExpanded, setAdviceExpanded] = useState(false);
   const [posExpanded, setPosExpanded] = useState(false);
+  const [alertExpanded, setAlertExpanded] = useState(false);
   const annotated = useMemo(() => annotatePositions(data), [data]);
   const position = openId ? annotated.find((p) => p.id === openId) ?? null : null;
   const positionsSorted = useMemo(
@@ -54,6 +66,14 @@ export default function Dashboard({
   }, [annotated]);
   const activeDca = (data.dca_plans ?? []).filter((p) => p.status === "active");
   const dcaMonthTotal = activeDca.reduce((s, p) => s + dcaMonthly(p), 0);
+  const todayAlerts = data.today_alerts;
+  const alertItems = todayAlerts?.alerts ?? [];
+  const visibleAlerts = alertExpanded ? alertItems : alertItems.slice(0, ALERT_PREVIEW);
+  const alertLive = todayAlerts?.session === "open" || todayAlerts?.session === "lunch";
+  const alertTime = todayAlerts?.as_of?.slice(11, 16) ?? "";
+  const alertBadge = todayAlerts
+    ? `${todayAlerts.session_label}${alertLive && alertTime ? ` ${alertTime}` : ""}`
+    : "";
 
   const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
   const adviceFresh = data.advice_date === today;
@@ -127,6 +147,80 @@ export default function Dashboard({
           月投入约 <span className="num text-primary">{fmtMoney(dcaMonthTotal)}</span>
           （支付宝实际扣款后由系统自动记入流水）
         </div>
+      )}
+
+      {todayAlerts && (
+        <section className="lg:col-span-2">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex flex-wrap items-center gap-2 text-sm font-medium">
+              今日提醒
+              <span className={`rounded px-1.5 py-0.5 text-[10px] ${
+                alertLive ? "bg-primary/10 text-primary" : "bg-secondary text-muted-foreground"
+              }`}>
+                {alertBadge}
+              </span>
+            </h2>
+            {todayAlerts.scope_note && (
+              <span className="text-[11px] text-muted-foreground">{todayAlerts.scope_note}</span>
+            )}
+          </div>
+          {todayAlerts.session === "holiday" ? (
+            <div className="rounded-lg border border-dashed border-border px-4 py-3 text-xs text-muted-foreground">
+              今天休市，没有盘中提醒。
+            </div>
+          ) : todayAlerts.session === "pre" ? (
+            <div className="rounded-lg border border-dashed border-border px-4 py-3 text-xs text-muted-foreground">
+              今天还没开盘，9:15 之后这里会有量价提醒。
+            </div>
+          ) : alertItems.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border px-4 py-3 text-xs text-muted-foreground">
+              今天覆盖的 <span className="num">{todayAlerts.covered.codes}</span> 只里暂时没有量能 / 突破 / 涨跌异动。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {visibleAlerts.map((a) => {
+                const s = ALERT_LEVEL_STYLE[a.level] ?? ALERT_LEVEL_STYLE.info;
+                return (
+                  <button
+                    key={`${a.code}-${a.key}`}
+                    type="button"
+                    onClick={() => onGotoWatch?.(a.code)}
+                    className="group flex w-full items-start gap-2 rounded-lg border border-border bg-card p-2.5 text-left transition-colors hover:border-primary/40 hover:bg-secondary/40"
+                  >
+                    <i className={`mt-1.5 size-1.5 shrink-0 rounded-full ${s.dot}`} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                        <span className="text-[11px] font-medium">{a.name}</span>
+                        <span className="text-[10px] text-muted-foreground">{a.code}</span>
+                        <span className={`rounded px-1 py-0.5 text-[9px] ${
+                          a.held ? "bg-primary/10 text-primary" : "bg-secondary text-muted-foreground"
+                        }`}>
+                          {a.held ? "持仓" : "自选"}
+                        </span>
+                      </div>
+                      <p className={`mt-0.5 text-xs font-medium ${s.text}`}>{a.title}</p>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{a.detail}</p>
+                    </div>
+                    <div className="shrink-0 text-right">
+                      <p className="num text-[11px] font-medium">
+                        {fmtNum(a.price, a.price != null && a.price < 10 ? 3 : 2)}
+                      </p>
+                      <p className={`num text-[11px] ${pnlCls(a.pct)}`}>{fmtPct(a.pct)}</p>
+                    </div>
+                    <span className="self-center text-muted-foreground/50 group-hover:text-primary" aria-hidden="true">→</span>
+                  </button>
+                );
+              })}
+              {alertItems.length > ALERT_PREVIEW && (
+                <Button size="sm" variant="ghost" className="w-full text-muted-foreground"
+                  onClick={() => setAlertExpanded((v) => !v)}>
+                  {alertExpanded ? "收起" : `展开另外 ${alertItems.length - ALERT_PREVIEW} 条`}
+                </Button>
+              )}
+            </div>
+          )}
+          <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">{todayAlerts.note}</p>
+        </section>
       )}
 
       <section className="lg:col-span-2">
