@@ -20,7 +20,7 @@ import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
 import type {
   PositionView, TGuard, WatchData, WatchHorizon, WatchReview, WatchReviewTone, WatchSearchResult,
-  WatchSignalAlert, WatchSignals, WatchTPoint, WatchTPoints, WatchlistEntry,
+  WatchShape, WatchSignalAlert, WatchSignals, WatchTPoint, WatchTPoints, WatchlistEntry,
 } from "../types";
 
 const SCALES = [
@@ -61,7 +61,7 @@ const SCALE_KEY = "watch:scale";
 const NOTIFY_KEY = "watch:alert-toast"; // 「播报提醒」开关（只是页面内提示，不推送）
 const CARD_TAB_KEY = "watch:card-tab"; // K 线下方几块内容记住上次看的那块
 
-type CardTabKey = "signal" | "review" | "forecast" | "tpoint";
+type CardTabKey = "signal" | "review" | "forecast" | "tpoint" | "shape";
 type CardTabMeta = { key: CardTabKey; label: string; badge: string | null; tone: string; show: boolean };
 
 const dirCls = (dir: string) =>
@@ -95,6 +95,11 @@ function ScoreBar({ score }: { score: number }) {
 
 const nf = (v: number | null | undefined, d: number) =>
   v == null ? "--" : v.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d });
+// 历史形态：带符号百分比 + 涨跌色（null / 缺数据一律 -- 灰）
+const signedPct = (v: number | null | undefined) =>
+  v == null ? "--" : `${v > 0 ? "+" : ""}${v.toFixed(2)}%`;
+const pctTone = (v: number | null | undefined) =>
+  v == null ? "text-muted-foreground" : v > 0 ? "text-up" : v < 0 ? "text-down" : "text-muted-foreground";
 // 区间端点可能比报价多一位（0.4277），小数位按数值本身的最大精度取
 const decimalsOf = (v: number, base: number) => {
   const s = String(v);
@@ -468,6 +473,158 @@ function ReviewCard({ review, decimals }: { review: WatchReview; decimals: numbe
   );
 }
 
+// ---- 历史形态（M37）----
+// 拿最近 20 个交易日的收盘走势，去日线历史里找相似的走法，再看它们后来怎么走。
+// 只是对历史相似段后续走势的统计，不代表这次会重演；文案与数字全部来自后端 shape。
+const SHAPE_HORIZONS: { key: "d5" | "d10" | "d20"; label: string }[] = [
+  { key: "d5", label: "之后 5 个交易日" },
+  { key: "d10", label: "之后 10 个交易日" },
+  { key: "d20", label: "之后 20 个交易日" },
+];
+
+// 手写小图：形态段实线（主色）+ 之后段虚线（琥珀）；refPath = 当前形态的淡灰底图。
+// 当前形态与匹配形态共用主 path 的 x 轴比例：refPath 末点（下标 len-1）正好叠在形态末点上，
+// 主 path 多出来的「之后」点只向右延伸；y 轴按 path + refPath 全体数值统一缩放。
+function ShapeSpark({ path, split = path.length, refPath = null, width = 120, height = 32 }: {
+  path: number[]; split?: number; refPath?: number[] | null; width?: number; height?: number;
+}) {
+  if (path.length < 2) return null;
+  const all = refPath && refPath.length > 1 ? [...path, ...refPath] : path;
+  let min = Math.min(...all);
+  let max = Math.max(...all);
+  if (max - min < 0.01) { min -= 1; max += 1; } else { min -= 1.5; max += 1.5; }
+  const x = (i: number) => (i / (path.length - 1)) * (width - 2) + 1;
+  const y = (v: number) => height - ((v - min) / (max - min)) * height;
+  const points = (arr: number[], from: number, to: number) =>
+    arr.slice(from, to).map((v, k) => `${x(from + k).toFixed(2)},${y(v).toFixed(2)}`).join(" ");
+  const shapeEnd = Math.min(Math.max(split, 1), path.length);
+  const shapePts = points(path, 0, shapeEnd);
+  const afterPts = path.length > shapeEnd ? points(path, shapeEnd - 1, path.length) : "";
+  const refPts = refPath && refPath.length > 1 ? points(refPath, 0, Math.min(refPath.length, path.length)) : "";
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} className="shrink-0" style={{ width, height }} aria-hidden="true">
+      <line x1={1} x2={width - 1} y1={y(100)} y2={y(100)} stroke="var(--border)" strokeDasharray="2 2" />
+      {refPts && (
+        <polyline points={refPts} fill="none" stroke="var(--muted-foreground)" strokeOpacity={0.35}
+          strokeWidth={1} strokeLinejoin="round" strokeLinecap="round" />
+      )}
+      <polyline points={shapePts} fill="none" stroke="var(--primary)" strokeWidth={1.4}
+        strokeLinejoin="round" strokeLinecap="round" />
+      {afterPts && (
+        <polyline points={afterPts} fill="none" stroke="#f59e0b" strokeWidth={1.4} strokeDasharray="3 2"
+          strokeLinejoin="round" strokeLinecap="round" />
+      )}
+    </svg>
+  );
+}
+
+function ShapeCard({ shape, scale }: { shape: WatchShape; scale: number }) {
+  const matches = shape.matches ?? [];
+  const summary = shape.summary;
+  return (
+    <div className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">历史形态 · 最近 20 个交易日像以前哪一段？</h3>
+        <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground">
+          按日线 · {shape.len} 个交易日
+        </span>
+      </div>
+      {scale !== 240 && (
+        <p className="mt-1 text-[10px] text-muted-foreground">这个页签固定按日线算，不随上面的分钟周期切换。</p>
+      )}
+
+      {shape.ok && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-secondary/30 px-2.5 py-2">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <span className="text-[10px] text-muted-foreground">当前形态</span>
+            <span className="num text-[11px]">{shape.from ?? "--"} → {shape.to ?? "--"}</span>
+            <span className="text-[11px] text-muted-foreground">
+              区间 <span className={`num font-medium ${pctTone(shape.returnPct)}`}>{signedPct(shape.returnPct)}</span>
+            </span>
+          </div>
+          {shape.path && shape.path.length > 1 && (
+            <ShapeSpark path={shape.path} width={140} height={36} />
+          )}
+        </div>
+      )}
+
+      {(!shape.ok || matches.length === 0) && (
+        <div className="mt-2 rounded-lg border border-dashed border-border px-4 py-3 text-xs text-muted-foreground">
+          {shape.reason ?? (shape.ok ? "没找到相似形态" : "样本不足")}
+        </div>
+      )}
+
+      {shape.ok && matches.length > 0 && (
+        <>
+          {summary && (
+            <>
+              <p className="mt-2 text-[10px] text-muted-foreground">
+                {summary.count} 段相似形态的后续表现（样本少，只能当参考）
+              </p>
+              <div className="mt-1.5 grid gap-2 sm:grid-cols-3">
+                {SHAPE_HORIZONS.map(({ key, label }) => {
+                  const h = summary[key];
+                  return (
+                    <div key={key} className="rounded-lg border border-border bg-secondary/30 px-2.5 py-2">
+                      <p className="text-[10px] text-muted-foreground">{label}</p>
+                      <div className="mt-0.5 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                        <span className="num text-[11px] font-medium">
+                          {h.up} 涨 {h.down} 跌{h.flat > 0 ? ` ${h.flat} 平` : ""}
+                        </span>
+                        <span className={`num text-[11px] font-medium ${pctTone(h.median)}`}>中位 {signedPct(h.median)}</span>
+                      </div>
+                      <p className="mt-0.5 text-[10px] text-muted-foreground">
+                        {h.n === 0 ? "—" : `最好 ${signedPct(h.best)} · 最差 ${signedPct(h.worst)}`}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          <ol className="mt-3 space-y-2">
+            {matches.map((m, i) => (
+              <li key={`${m.start}-${m.end}-${i}`} className="rounded-lg border border-border bg-secondary/20 p-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex min-w-[200px] flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="num text-[11px] text-muted-foreground">#{m.rank}</span>
+                    <span className="num text-xs font-medium">{m.start} → {m.end}</span>
+                    <span className="num text-[11px] font-medium">相似度 {m.corr.toFixed(2)}</span>
+                    <span className="rounded bg-primary/10 px-1 py-0.5 text-[9px] text-primary">{m.label}</span>
+                    <span className={`num text-[11px] ${pctTone(m.rangePct)}`}>区间 {signedPct(m.rangePct)}</span>
+                  </div>
+                  <ShapeSpark path={m.path} split={shape.len} refPath={shape.path ?? null} width={120} height={32} />
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px]">
+                  {([
+                    ["之后 5 日", m.fwd.d5],
+                    ["之后 10 日", m.fwd.d10],
+                    ["之后 20 日", m.fwd.d20],
+                  ] as const).map(([label, v]) => (
+                    <span key={label} className="text-muted-foreground">
+                      {label} <span className={`num font-medium ${pctTone(v)}`}>{signedPct(v)}</span>
+                    </span>
+                  ))}
+                  {(m.maxUp10 != null || m.maxDown10 != null) && (
+                    <span className="text-[10px] text-muted-foreground">
+                      后 10 日{m.maxUp10 != null ? `最高 ${signedPct(m.maxUp10)}` : ""}
+                      {m.maxUp10 != null && m.maxDown10 != null ? " / " : ""}
+                      {m.maxDown10 != null ? `最低 ${signedPct(m.maxDown10)}` : ""}
+                    </span>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+
+      <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">{shape.note}</p>
+    </div>
+  );
+}
+
 function HorizonCard({ h, decimals }: { h: WatchHorizon; decimals: number }) {
   const top = [...h.votes].sort((a, b) => Math.abs(b.score * b.weight) - Math.abs(a.score * a.weight)).slice(0, 3);
   return (
@@ -689,11 +846,11 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const [notifyOn, setNotifyOn] = useState<boolean>(() => {
     try { return localStorage.getItem(NOTIFY_KEY) !== "0"; } catch { return true; }
   });
-  // K 线下方几块内容（播报 / 复盘 / 方向评分 / T 点）收成 tab，一屏只显示一块
+  // K 线下方几块内容（播报 / 复盘 / 方向评分 / T 点 / 历史形态）收成 tab，一屏只显示一块
   const [cardTab, setCardTab] = useState<CardTabKey>(() => {
     try {
       const v = localStorage.getItem(CARD_TAB_KEY);
-      return v === "review" || v === "forecast" || v === "tpoint" ? v : "signal";
+      return v === "review" || v === "forecast" || v === "tpoint" || v === "shape" ? v : "signal";
     } catch { return "signal"; }
   });
   const pickTab = useCallback((k: CardTabKey) => {
@@ -960,6 +1117,12 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         : null,
       tone: data?.tpoints?.ok && data.tpoints.grade === "good" ? "bg-emerald-500/15 text-success" : "bg-secondary text-muted-foreground",
       show: !!data?.tpoints,
+    },
+    {
+      key: "shape", label: "历史形态",
+      badge: data?.shape ? (data.shape.ok && (data.shape.matches?.length ?? 0) > 0 ? `${data.shape.matches!.length} 段相似` : (data.shape.ok ? "没找到" : "样本不足")) : null,
+      tone: "bg-secondary text-muted-foreground",
+      show: !isFund && !!data?.shape,
     },
   ];
   const cardTabs = allTabs.filter((t) => t.show);
@@ -1269,7 +1432,7 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         )}
       </div>
 
-      {/* K 线下方几块内容收成 tab：播报 / 复盘 / 方向评分 / T 点 */}
+      {/* K 线下方几块内容收成 tab：播报 / 复盘 / 方向评分 / T 点 / 历史形态 */}
       {cardTabs.length > 1 && (
         <div className="anim-rise d2 flex flex-wrap items-center gap-1 rounded-xl border border-border bg-card p-1">
           {cardTabs.map((t) => (
@@ -1369,6 +1532,9 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         <TPointsCard
           tp={data?.tpoints ?? null} price={data?.quote?.price ?? null} decimals={decimals} guard={guard} />
       )}
+
+      {/* 历史形态：最近 20 个交易日收盘走势 vs 日线历史相似段（固定按日线，不随分钟周期切换） */}
+      {tab === "shape" && data?.shape && <ShapeCard shape={data.shape} scale={scale} />}
     </div>
   );
 }

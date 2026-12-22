@@ -35,6 +35,7 @@ import {
 import { buildNewsDigest, fetchAnnouncementList, capGradeByNews, NEWS_NOTE } from "./news.mjs";
 import { fetchFlashNews, fetchSinaFlash, buildHotPayload, HOT_NOTE } from "./hot.mjs";
 import { buildTodayAlerts, TODAY_ALERT_NOTE } from "./alerts.mjs";
+import { buildShapeMatch } from "./shape.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -103,7 +104,8 @@ async function watchPayload(supabase, code, scale) {
     scale === 240 ? Promise.resolve(null) : fetchMinuteKline(code, scale, scale === 1 ? 400 : 240).catch(() => null),
     fetchMinuteKline(code, 1, m1Count).catch(() => null),
     fetchMinuteKline(code, 5, 240).catch(() => null),
-    fetchKlineHistory(code, 240).catch(() => []),
+    // M37 历史形态要多点历史（500 根≈2 年）：日 K / 复盘 / 形态匹配共用这一份日线
+    fetchKlineHistory(code, 500).catch(() => []),
     fetchTencentRealtime([code, "sh000001"]).catch(() => ({})), // 多要一个上证：做 T 闸门要看大盘
     fetchMoneyFlow(code).catch(() => null), // 主力资金：指数没有该口径，返回 null
   ]);
@@ -190,6 +192,24 @@ async function watchPayload(supabase, code, scale) {
       }
     }
   } catch { /* 锚定写不进去不影响看盘 */ }
+  // M37 历史形态：最近 20 个交易日的收盘走势，在更长历史里找最像的几段（固定按日线，与上面选的分钟周期无关）
+  // 两个行情口径的坑，都在这里兜住（只影响形态，不动 dailyBars / 复盘 / 日 K）：
+  //  1) 盘中：日线最后一根是今天但还没收完 → 用同一交易日的实时价覆盖 close，当前形态跟着现价动；
+  //  2) 收盘后：腾讯日线会先把「今天」那根撤掉（等晚间结算，2026-12-22 15:20 实测 500 根只到 12-21），
+  //     而实时行情里今天的 OHLC 是全的 → 缺今天时用实时行情拼一根今天的 bar 补上，当前形态必须含今天。
+  const lastDailyDay = String(dailyBars[dailyBars.length - 1]?.t ?? "");
+  const qDigits = String(q?.quoteTime ?? "").replace(/[^0-9]/g, "");
+  const quoteDay = qDigits.length >= 8 ? `${qDigits.slice(0, 4)}-${qDigits.slice(4, 6)}-${qDigits.slice(6, 8)}` : "";
+  let shapeBars = dailyBars;
+  if (quoteDay && lastDailyDay && quoteDay > lastDailyDay && q
+    && [q.price, q.open, q.high, q.low].every((v) => Number.isFinite(v) && v > 0)) {
+    shapeBars = [...dailyBars, { t: quoteDay, open: q.open, close: q.price, high: q.high, low: q.low, volume: q.volume ?? null, amount: null }];
+  }
+  const shape = buildShapeMatch({
+    bars: shapeBars,
+    // 同一天：日线那根还没收完（盘中）→ 用实时价覆盖收盘价；日期对不上就不覆盖
+    price: quoteDay && quoteDay === lastDailyDay ? q?.price : null,
+  });
   const signals = buildWatchSignals({
     bars,
     quote: q,
@@ -245,6 +265,7 @@ async function watchPayload(supabase, code, scale) {
     signals,
     tguard: buildTGuard({ quote: q, signals, market: quotes?.["sh000001"] ?? null }),
     review: buildReview({ bars: dailyBars, quote: q, flow: moneyFlow, minuteBars: m5?.bars ?? null, scale, isFund: false }),
+    shape,
     sources: {
       candle: scale === 240 ? "daily" : (minute?.source ?? null),
       m1: m1?.source ?? null,

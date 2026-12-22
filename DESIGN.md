@@ -39,6 +39,7 @@
 | M13（2026-11-04） | 趋势市判定 + 建议闸门：空头/偏弱市场里补仓类建议降级限流；新「市场」页趋势市卡片 + 18 个板块趋势与拐点（§6.16） | 无 DDL；run_state 增 `mkt:v1`（快照 10 分钟）、`mkt:k:{code}`（21 码 K 线 40 分钟） |
 | M14（2026-11-25） | 行业宽度：申万一级 31 行业 × 全部成分股的当日涨跌结构（上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额）+ 全市场宽度分五档；18 个 ETF 板块挂行业宽度小标（§6.17） | 无 DDL；run_state 增 `mkt:bw:v1`（宽度快照 15 分钟 + 12 日历史） |
 | M19（2026-11-30） | 日 K 预测三档由 1/3/5 个交易日改为未来 1/2/3 天（`HORIZONS_DAILY` 改 d1/d2/d3 + aggregate 1/2/3，只动常量与文案）§6.23 | 无 DDL |
+| M37（2026-12-22） | **看盘「历史形态」页签**（用户「看盘下面加个功能，历史形态」）：新增 `functions/shape.mjs`（`pearson` / `similarityLabel` / `summarizeFwd` / `buildShapeMatch`，纯函数）—— 最近 20 个交易日收盘走势 vs 日线历史（500 根≈2 年）里最像的 6 段（corr ≥ 0.5、互不重叠、之后 20 日须已走完），给出每段之后 5/10/20 日与后 10 日最高/最低 + 汇总；`watch` 回包新增 `shape`（`watchPayload` 日线 240→500 根，无新接口/新上游请求）；前端 `Watch.tsx` 加第 5 个页签 `历史形态` + `ShapeCard`/`ShapeSpark`(手写 SVG) ( §6.41 ) | 无 DDL、无新接口；`m-shape` **79 条**，全套 **1426 条全过** |
 | M36（2026-12-22） | **总览「今日提醒」**（用户「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」）：新增 `functions/alerts.mjs`（`priorRange` 前 20 日高低点·不含今天、`volState` 量比分档、`alertFor` 13 种提醒、`buildTodayAlerts` 汇总排序），`dashboard` 回包增 `today_alerts`，覆盖「持仓场内 ∪ 自选场内」，场外基金/积存金排除并说明；盘中 60s 缓存、休市/未开盘不拿昨天充今天(§6.40)；前端 `Dashboard.tsx` 新增区块 + 点击跳看盘（返回「总览」） | 无 DDL、无新接口；新增 `m-alerts` **100 条**断言，全套 **1348 条全过** |
 | M35（2026-12-10） | **分时线连续性**（用户「sh589490 分时图咋不连续」）：冷门 ETF 有些分钟没成交、接口不给那根 bar，折线在空槽断成几截。新增 `fillIntradayCloses()` 纯函数（空槽用前一笔价补、不往未来延伸、跨日丢弃），`intraday.closes/filled/realBars` 下发，`CandleChart` 新 prop `series` 优先画它，脚注写「没成交的 N 分钟按前一笔价连起来」(§6.39) | 无 DDL、无新接口；只补「线」不补 K 线（成交量/评分/T 点仍用真 bar）；`m15` 380→**396**，全套 **1248 条全过** |
 | M34（2026-12-10） | **分档触及 + 保留上一档**（用户「价格重新计算了，但最好保留上一次的结果，重新设定有没有触及到上下点」）：新增 `tPointTouches()` 纯函数，`pin.seg`（这一档生效期内的触及时刻/最低最高）与 `pin.prev`（重算时把旧档连同触及结算进 `revisions[i].seg`）；触及只算起算之后，已记录的触及不会因为取不到 K 线而丢；页面显示「上一档（09:35–11:38）：低吸 101.00 10:02 触及、高抛没到 · 因…重算」(§6.38) | 无 DDL（仍用 run_state）；只有新增/重算/首次触及才写库；`m15` 358→**380**，全套 **1232 条全过** |
@@ -1892,6 +1893,61 @@ M30 做的是**个股公告**（近 30 天公告标题命中利好/风险），�
 HTTP：空用户、加仓+自选后的覆盖与跳过计数、scope_note、字段齐全与排序、60 秒缓存 as_of 相同、清空自选后覆盖回落）。
 全套 **1348 条全过**（1248 + 100）。真机截图：总览「今日提醒」两块（放量下跌 + 今天跌了 3.05%），点进去看盘带「← 返回「总览」」。
 
+### 6.41 看盘「历史形态」：最近 20 个交易日的走势，历史上像哪几段、后来怎么走（M37，2026-12-22 用户「看盘下面加个功能，历史形态」）
+
+看盘页 K 线下方的页签栏从 4 个变 5 个：**播报 / 复盘 / 方向评分 / T 点 / 历史形态**。
+回答一个问题：「现在这段走势，以前出现过类似的吗？那几次之后怎么走的？」
+
+**怎么算**（`functions/shape.mjs`，纯函数；`watchPayload` 里算好随 `shape` 字段回给前端）
+- **当前形态**：最近 `shapeLen = 20` 个交易日的**收盘价**曲线（归一化：末点 = 100）。**必须含今天**，这里有两个行情口径的坑
+  （`handler.mjs` 里只给 `shape` 兜，不动 `dailyBars` / 复盘 / 日 K）：
+  - 盘中：日线最后一根是今天但还没收完 → 若 `quote.quoteTime` 的日期 == 最后一根日线日期，用实时价覆盖它的 close；
+  - 收盘后：腾讯日线会先把「今天」那根撤掉等晚间结算（2026-12-22 15:20 实测 `fetchKlineHistory('sh600519',500)` 只到 12-21，
+    15:05 时还有 12-22）→ 缺今天时用实时行情的 `open/high/low/price` 拼一根今天的 bar 补上；
+  - 日期对不上（行情过期/停牌）就不用实时价。
+- **候选**：把历史上每一个 20 日窗口的收盘价和当前形态算**皮尔逊相关系数**（形状相似度：1 = 同形，0 = 无关；
+  只比形状，不看幅度、不看量能）。
+  - 窗口必须**在当前这段开始之前就结束**，而且它「之后 20 日」的走势要**完整落在历史里**
+    （`e <= curStart - 1 - 20`）—— 不拿「现在这段」当答案；
+  - 按 corr 从高到低贪心挑，选中的形态**连同它之后 20 根一起占位**，重叠的候选跳过（同一波行情不重复数）；
+  - `corr < minCorr(0.5)` 不要 → 没找到就明说最像的只有多少，不硬凑；
+  - 最多 `maxMatches = 6` 段。
+- **每段给出**：起止日期、`corr`（相似度 0–1，四舍五入 2 位）、`label`（≥0.85 很像 / ≥0.75 较像 / ≥0.65 有点像 / 其余 勉强）、
+  这段自身的区间涨跌 `rangePct`、**之后 5 / 10 / 20 个交易日**的涨跌 `fwd.d5/d10/d20`（结束日收盘 → N 根后收盘；不够 N 根 = null）、
+  之后 10 个交易日内收盘的最高 / 最低 `maxUp10/maxDown10`、`path`（20 个形态点 + 之后最多 10 个点，形态末点 = 100，之后从 100 继续）。
+- **汇总** `summary`：`count` + 每个 horizon 的 `{n, up, down, flat, median, best, worst}`（涨 / 跌 / 平家数、中位、最好、最差）。
+- **不解**：`minHistory = 60`（日线少于 60 根 → `ok:false` + reason，前端只显示原因）；`SHAPE_NOTE` 口径脚注。
+
+**取数**：`watchPayload` 的日线从 `fetchKlineHistory(code, 240)` 改成 **500 根（≈2 年）**（同一个上游请求，只是多要些数据；
+日 K / 复盘 / 方向评分 / T 点共用这份 `dailyBars`，都只取尾部窗口，不受影响）。`shape` 随 `watch` 回包一起给（15 秒缓存同 watch），
+**没有新增接口、没有新增上游请求**；一次匹配 400 多个窗口 × 20 个数，CPU 可忽略。场外基金（`fundWatchPayload`）**没有** `shape` 字段。
+
+**前端**（`views/Watch.tsx` 的 `ShapeCard` + `ShapeSpark`）：
+- 页签 `历史形态` 排在 T 点之后，徽标：`6 段相似` / `没找到` / `样本不足`；`!isFund && !!data.shape` 才显示；
+- 卡片标题「历史形态 · 最近 20 个交易日像以前哪一段？」，右上角 `按日线 · 20 个交易日`；
+  当上面选的不是日 K 时加一行灰字「这个页签固定按日线算，不随上面的分钟周期切换」；
+- 顶部「当前形态 from → to · 区间 ±x%」+ 20 点 sparkline；
+- 三格汇总：`之后 5/10/20 个交易日` → `N 涨 M 跌 · 中位 ±x%` + `最好 / 最差`；
+- 匹配列表：`#1 2025-01-27 → 2025-03-03`、`相似度 0.90 [很像]`、`区间 +3.91%`、`之后 5/10/20 日`、`后 10 日最高/最低`；
+  每条右侧一个手写 SVG sparkline：**实线 = 形态（20 点，`var(--primary)`）**，**虚线 = 之后（按 `afterBars`，琥珀色）**，
+  底色叠一条 35% 透明的**当前形态**（两段都归一化到形态末点 = 100，天然对齐）；
+- 没找到 / 样本不足 → 虚线灰块显示 `reason`；`note` 在所有状态都显示。
+
+**边界 / 已知缺口**：
+- 只比**收盘价形状**：不看成交量、不看大盘环境、不看消息面；两根走势形状像但量能完全不同的情况会算成相似；
+- 样本少（最多 6 段，常常 1–4 段），相关系数高≠会重演；页面上写死「历史相似不等于会重演」；
+- 相似度阈值 0.5：很多 ETF 的「最像的一段」也就 0.65–0.75（「有点像」），这是事实，不夸大；
+- 用的是前复权日线 + 实时价（与看盘其它模块同口径）；
+- 次新股/新 ETF（日线 < 60 根，如 2026-12 的 sh589490 只有 55 根）→ 明确说「样本不足」。
+
+**验证**：新增 `frontend/scripts/m-shape-e2e.mjs` **79 条**（纯函数：pearson / 分档 / summarizeFwd；合成 100 根日线里放一份相同的 20 日形态 →
+区间 / fwd / maxUp / path 归一化 / 排序 / summary 全对；「结束于当前段前一天」的同形段不算候选；相邻两份同形只算一段；
+minCorr / 60 根门槛 / maxMatches / 现价覆盖 / 乱序容错；HTTP：watch.shape 字段齐全、匹配段都在当前段之前、path 长度 20+10、
+两档（5 分钟 / 日 K）形态一致、`shape.to` = 行情日期（收盘后日线缺今天时被补上）、日 K 拿到 ≥240 根、场外基金无 shape、
+次新股 ok:false、指数也有）。
+另修 `m15` 一条「茅台分时 filled = 0」的写死断言（收盘后 14:58 / 14:59 无连续竞价成交 → 补 2 根是正常的，改成 ≤3）。
+全套 **1426 条全过**（1348 + 79 − 1 条时段门控断言）。
+
 ## 7. 存储层（mysql-supabase.mjs）
 
 - 仅实现 handler 用到的链式子集：`from().select/insert/update/delete + eq/in/order/limit/single/maybeSingle`，thenable 返回 `{data, error}`（supabase-js 语义）。
@@ -2145,6 +2201,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 宽基资金流（M11） | `functions/quotes.mjs` `BROAD_ETF_FAMILIES`/`fetchSseEtfShareMap()`；`functions/handler.mjs` `broadEtfFlow()`（§6.14） |
 | 趋势市判定与建议闸门（M13） | `functions/regime.mjs`（`trendOf/marketRegime/turningPoint/sectorTrend/gateAdvices` + `INDEX_UNIVERSE/SECTOR_UNIVERSE/GATE_CONFIG`，纯函数）；`functions/handler.mjs` `marketSnapshot()/cachedMarketBrief()/cachedBars()`（§6.16） |
 | 行业宽度（M14） | `functions/breadth.mjs`（`INDUSTRY_UNIVERSE/SECTOR_INDUSTRY_MAP/statsOf/scoreOf/zoneOf/industryBreadth/marketBreadth/mergeIndustries/sectorBreadthMap/withHistory`，纯函数）；`functions/handler.mjs` `breadthSnapshot()`；`functions/quotes.mjs` `fetchSw1Constituents()/fetchTradingDate()`（§6.17） |
+| 看盘历史形态（M37） | `functions/shape.mjs`（`SHAPE_CONFIG/SHAPE_NOTE/pearson/similarityLabel/summarizeFwd/buildShapeMatch`，纯函数）；`functions/handler.mjs` `watchPayload()` 里的 `shape`；`frontend/src/views/Watch.tsx` `ShapeCard`/`ShapeSpark`（§6.41） |
 | 总览今日提醒（M36） | `functions/alerts.mjs`（`TODAY_ALERT_CONFIG/priorRange/volState/alertFor/buildTodayAlerts`，纯函数）；`functions/handler.mjs` `todayAlertsPayload()/alertSession()/alertDailyBars()`；`frontend/src/views/Dashboard.tsx` 今日提醒区块（§6.40） |
 | 实时看盘（M15） | `functions/watch.mjs`（`HORIZONS/STRATEGY_WEIGHTS/INDEX_PRESETS/SECTOR_PROXIES/aggregateBars/emaSeries/macdSeries/atrSeries/bollingerSeries/swingPoints/supportResistance/buildForecast/SWING_CONFIG/buildSwingLine`，纯函数）；`functions/handler.mjs` `watchPayload()/watchPresetHits()/searchWatch()`；`functions/quotes.mjs` `fetchMinuteKline()/fetchMinuteKlineSina()/fetchMinuteKlineTencent()/searchSymbols()`（§6.18） |
 | 找机会（M20） | `functions/opps.mjs`（`OPP_TYPES/OPP_CONFIG/oppMetrics/gate*/evalOpportunity/buildOpportunities/buildEnv`，纯函数）；`functions/handler.mjs` `opportunitiesPayload()/oppCandidates()/cnStamp()`（§6.24） |
@@ -2160,6 +2217,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | M5 | 场外基金手续费：trades.fee/net_amount；成本含申购费；FIFO 赎回费 |
 | M4 | 定投 dca_plans；trades.source；盘中估算 |
 | M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
+| 2026-12-22 · M37 看盘「历史形态」 | 用户「看盘下面加个功能，历史形态」。看盘页签栏加第 5 个「历史形态」：最近 20 个交易日收盘走势，在 500 根日线（≈2 年）里找最像的 6 段（皮尔逊相关 0.5+、互不重叠、且那段的「之后 20 日」必须已在历史里走完），给出每段的相似度/区间涨跌/之后 5·10·20 日/后 10 日最高最低 + 三档汇总；手写 SVG 小图：实线形态 + 虚线之后 + 淡灰当前形态叠加。同时兜住两个行情坑：盘中用实时价覆盖今天未完成的 close；收盘后腾讯日线会撤掉今天那根 → 用实时行情拼一根补上（只给形态）。`m-shape` 79 条，全套 **1426 条全过** |
 | 2026-12-22 · M36 总览「今日提醒」 | 用户「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」。总览原来只有收盘后的「今日建议」，盘中没有任何「今天它怎么了」的提示。新增 `functions/alerts.mjs`：量比（腾讯，已按交易时间折算）+ 现价 vs **今天之前** 20 个交易日高低点 → 每只最多一条最要紧的提醒（放量突破/缩量突破/冲高回落/放量跌破新低/放量下跌/价涨量缩/量能不够/放量/涨跌≥3%…）；覆盖持仓场内 ∪ 自选场内，场外基金与积存金不进提醒但角注写明。`dashboard` 回包加 `today_alerts`（盘中 60s 缓存，休市/未开盘不拿昨天充今天）；前端总览加区块，点一条跳看盘带「← 返回「总览」」。新增 `m-alerts` 100 条，全套 **1348 条全过** |
 | 2026-12-10 · M35 分时线连续（空白分钟用前一笔价补齐） | 用户「sh589490 这个的分时图，跟啥似的，咋不连续呢」。不是画错，是冷门 ETF 有些分钟根本没有成交，1 分钟接口就不返回那根 bar，240 个槽空着 107 个，折线在这些空槽断成好几截。后端新增 `fillIntradayCloses()`（空槽补前一笔收盘价、只在首尾之间补、不往未来延伸、跨日丢弃），下发给前端 `intraday.closes`；`CandleChart` 加 `series` 优先画它，脚注说明补了几分钟。**只补线不补 K 线**：成交量柱、方向评分、T 点仍走真 bar。`m15` 380→**396**，全套 **1248 条全过** |
 | 2026-12-10 · M34 分档触及（重算保留上一档，触及只算生效期） | 用户「虽然价格重新计算了，但最好还是保留上一次的结果，重新设定有没有触及到上下点」。M32 只锁了价位：触及仍按整日高低点算（11:03 锁出来的档位，拿 09:35 的低点说「已触及」），重算后上一档也没结算。新增 `tPointTouches()`（窗口内首次触及时刻 + 窗口最低最高），`pin.seg` 记这一档的触及（起算时间三种来源、现价穿过即刻记、写库后不丢），`pin.prev` 在重算时把旧档连同触及与原因一起保留。`m15` 358→**380**，全套 **1232 条全过** |

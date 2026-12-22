@@ -1052,7 +1052,9 @@ ok(tiNN.length > 0 && tiHoles === 0, "HTTP：分时线首尾之间没有空洞�
 ok(Number.isFinite(ti.realBars) && ti.realBars > 0 && Number.isFinite(ti.filled) && ti.filled >= 0,
   "HTTP：realBars / filled 都给出来（脚注说明补了几根）", `real=${ti.realBars} filled=${ti.filled}`);
 const maotaiHTTP = await get("watch", { code: "sh600519", scale: "1" });
-ok((maotaiHTTP.body.intraday?.filled ?? 0) === 0, "HTTP：流动性好的票 filled = 0（没动它的图）",
+// 茅台这种流动性好的票基本不缺分钟；收盘后 14:58 / 14:59 没有连续竞价成交（15:00 那根就是收盘价），
+// 所以收盘后会补 2 根 —— 不能写死 === 0，否则上午跑绿、收盘后跑红（2026-12-22 踩过）。
+ok((maotaiHTTP.body.intraday?.filled ?? 0) <= 3, "HTTP：流动性好的票基本不用补（filled ≤ 3）",
   String(maotaiHTTP.body.intraday?.filled));
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`);

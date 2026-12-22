@@ -918,6 +918,56 @@ export type WatchReview = {
   note: string;
 };
 
+// ---------- 历史形态（M37）：按日线，最近 20 个交易日收盘走势 vs 历史相似段 ----------
+/** 某个持有期（之后 5 / 10 / 20 个交易日）的统计；没有样本时 n=0，其余为 null */
+export type WatchShapeHorizon = {
+  n: number;
+  up: number;
+  down: number;
+  flat: number;
+  median: number | null;
+  best: number | null;
+  worst: number | null;
+};
+
+/** 一段历史相似形态：path = 20 个形态点 + 之后最多 10 个点，形态末点（下标 len-1）= 100 */
+export type WatchShapeMatch = {
+  rank: number;
+  start: string;
+  end: string;
+  corr: number;
+  similarity: number;
+  label: string;
+  rangePct: number;
+  fwd: { d5: number | null; d10: number | null; d20: number | null };
+  maxUp10: number | null;
+  maxDown10: number | null;
+  afterBars: number;
+  path: number[];
+};
+
+/** 历史形态：固定按日线算；ok=false 时没有 from/to/path/matches/summary，只有 reason / note */
+export type WatchShape = {
+  ok: boolean;
+  reason?: string;
+  len: number;
+  note: string;
+  bars?: number;
+  from?: string;
+  to?: string;
+  returnPct?: number;
+  path?: number[];
+  candidates?: number;
+  bestCorr?: number | null;
+  matches?: WatchShapeMatch[];
+  summary?: {
+    count: number;
+    d5: WatchShapeHorizon;
+    d10: WatchShapeHorizon;
+    d20: WatchShapeHorizon;
+  };
+};
+
 export type WatchData = {
   ok: boolean;
   code: string;
@@ -958,6 +1008,8 @@ export type WatchData = {
   signals?: WatchSignals | null;
   /** 复盘：按今日行情推算的解读（不是预测）；场外基金也会有，字段少一些 */
   review?: WatchReview | null;
+  /** 历史形态：按日线，最近 20 个交易日收盘走势 vs 历史相似段；场外基金没有 */
+  shape?: WatchShape | null;
   /** 做 T 闸门：今天能不能低吸 */
   tguard?: TGuard | null;
   sources: { candle: string | null; m1: string | null; m5: string | null; flow?: string | null };
