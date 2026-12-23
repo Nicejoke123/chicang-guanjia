@@ -1135,8 +1135,12 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const decimals = decimalsFor(price);
   const overall = data?.forecast?.overall;
   const levels = data?.forecast?.levels;
-  // 当前标的是否在持仓里：今日操作的结论据此说「建议持仓不动」还是「建议观望」
-  const heldPosition = useMemo(() => (positions ?? []).find((p) => p.code === code) ?? null, [positions, code]);
+  // 当前标的是否在持仓里：今日操作的结论据此说「建议持仓不动」还是「建议观望」。
+  // 注意 quantity = 0 的「空壳持仓」（卖光了但行还在）不算持有 —— 否则会显示「你持有 0 份」。
+  const heldPosition = useMemo(() => {
+    const p = (positions ?? []).find((x) => x.code === code);
+    return p && Number(p.quantity) > 0 ? p : null;
+  }, [positions, code]);
   // 分时只画当天：日内走势就该是一个交易日的一段，跨日拼在一起反而误导。
   // 当天一根都没有（盘前 / 非交易日）就返回空数组，交给空状态说清楚，不拿昨天凑数。
   const kd = useMemo(() => {
