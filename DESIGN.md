@@ -39,6 +39,7 @@
 | M13（2026-11-04） | 趋势市判定 + 建议闸门：空头/偏弱市场里补仓类建议降级限流；新「市场」页趋势市卡片 + 18 个板块趋势与拐点（§6.16） | 无 DDL；run_state 增 `mkt:v1`（快照 10 分钟）、`mkt:k:{code}`（21 码 K 线 40 分钟） |
 | M14（2026-11-25） | 行业宽度：申万一级 31 行业 × 全部成分股的当日涨跌结构（上涨家数占比 / 中位涨幅 / 强弱占比 / 涨跌停 / 成交额）+ 全市场宽度分五档；18 个 ETF 板块挂行业宽度小标（§6.17） | 无 DDL；run_state 增 `mkt:bw:v1`（宽度快照 15 分钟 + 12 日历史） |
 | M19（2026-11-30） | 日 K 预测三档由 1/3/5 个交易日改为未来 1/2/3 天（`HORIZONS_DAILY` 改 d1/d2/d3 + aggregate 1/2/3，只动常量与文案）§6.23 | 无 DDL |
+| M38（2026-12-23） | **看盘「今日操作」+ 界面梳理**（用户「重新梳理看盘功能…尤其做 T…第一天买第二天卖 / 日间先卖后买 / 按不同股票给胜率最高的策略 / 建议持仓、建议加仓 / 更好看」）：新增 `functions/strategy.mjs`（`statOf`/`backtestPlays`/`buildStrategyPlan` 纯函数）——按这只票近两年日线回测 5 种打法（隔日 T / 逢跌买 / 先卖后买 / 回踩加仓 / 突破加仓）+ 基准，`watch` 回包新增 `plan`；前端新「今日操作」卡（结论徽标 + why + 胜率最高 + 胜率条对比 + 今日触发 + 持有信息）；行情头重排（大价格 + 6 格数据条 + 分段周期切换 + 分时说明压缩 + tab 样式）(§6.42) | 无 DDL、无新接口；`m-plan` **87 条**，全套 **1513 条全过** |
 | M37（2026-12-22） | **看盘「历史形态」页签**（用户「看盘下面加个功能，历史形态」）：新增 `functions/shape.mjs`（`pearson` / `similarityLabel` / `summarizeFwd` / `buildShapeMatch`，纯函数）—— 最近 20 个交易日收盘走势 vs 日线历史（500 根≈2 年）里最像的 6 段（corr ≥ 0.5、互不重叠、之后 20 日须已走完），给出每段之后 5/10/20 日与后 10 日最高/最低 + 汇总；`watch` 回包新增 `shape`（`watchPayload` 日线 240→500 根，无新接口/新上游请求）；前端 `Watch.tsx` 加第 5 个页签 `历史形态` + `ShapeCard`/`ShapeSpark`(手写 SVG) ( §6.41 ) | 无 DDL、无新接口；`m-shape` **79 条**，全套 **1426 条全过** |
 | M36（2026-12-22） | **总览「今日提醒」**（用户「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」）：新增 `functions/alerts.mjs`（`priorRange` 前 20 日高低点·不含今天、`volState` 量比分档、`alertFor` 13 种提醒、`buildTodayAlerts` 汇总排序），`dashboard` 回包增 `today_alerts`，覆盖「持仓场内 ∪ 自选场内」，场外基金/积存金排除并说明；盘中 60s 缓存、休市/未开盘不拿昨天充今天(§6.40)；前端 `Dashboard.tsx` 新增区块 + 点击跳看盘（返回「总览」） | 无 DDL、无新接口；新增 `m-alerts` **100 条**断言，全套 **1348 条全过** |
 | M35（2026-12-10） | **分时线连续性**（用户「sh589490 分时图咋不连续」）：冷门 ETF 有些分钟没成交、接口不给那根 bar，折线在空槽断成几截。新增 `fillIntradayCloses()` 纯函数（空槽用前一笔价补、不往未来延伸、跨日丢弃），`intraday.closes/filled/realBars` 下发，`CandleChart` 新 prop `series` 优先画它，脚注写「没成交的 N 分钟按前一笔价连起来」(§6.39) | 无 DDL、无新接口；只补「线」不补 K 线（成交量/评分/T 点仍用真 bar）；`m15` 380→**396**，全套 **1248 条全过** |
@@ -1948,6 +1949,65 @@ minCorr / 60 根门槛 / maxMatches / 现价覆盖 / 乱序容错；HTTP：watch
 另修 `m15` 一条「茅台分时 filled = 0」的写死断言（收盘后 14:58 / 14:59 无连续竞价成交 → 补 2 根是正常的，改成 ≤3）。
 全套 **1426 条全过**（1348 + 79 − 1 条时段门控断言）。
 
+### 6.42 看盘「今日操作」+ 界面梳理（M38，2026-12-23 用户「重新梳理看盘功能，设计的更适合人使用，尤其做T功能，我一般第一天买第二天卖，或者日间先卖后买，能不能根据不同股票设计出胜率最高的策略，建议持仓/建议加仓等等，界面更好看一点」）
+
+#### 1) 结论先行：新增「今日操作」卡片
+
+看盘页 K 线图下面、原 tab 栏上面，多了一张常驻卡片（`Watch.tsx` 的 `PlanCard` / `PlanRow` / `PlanBar`）：
+
+- **结论**：`可考虑加仓` / `可做隔日 T` / `可做先卖后买`，或者 `建议持仓不动`（你持有这只票时）/ `建议观望`（没持有）——
+  大字徽标 + 一句 `why`（触发事实 + 该打法历史胜率/平均每次/样本数）；持有的还会写 `你持有 N 份 · 成本 X`。
+- **近两年胜率最高**：`突破加仓 65.1%（43 次，平均 +6.22%）`；如果所有打法扣费后都是负的，会写「但扣费后平均是亏的，别照做」。
+- **打法对比**（按胜率从高到低）：一行一种打法 —— 名称 + 规则 + 胜率条（金色填充，中间 50% 刻度）+ 胜率 % + 平均每次（扣费后）+ 样本数；
+  今天触发的行有「今天触发」徽标 + 触发说明（如「现价 0.754 在 MA20 0.786 下方 4.05%」），满足「触发 + 胜率≥52% + 平均为正」的行整行描金。
+- **基准**：`任意一天买 → 持 10 日` 的胜率/平均/次数（打法要跑赢它才算真有优势）。
+- **脚注** `PLAN_NOTE`：扣费口径、样本小、只比价量、不是未来概率、不构成投资建议。
+
+#### 2) 五种打法（`functions/strategy.mjs`，纯函数；`watchPayload` 里算好放进 `plan` 字段）
+
+全部只用日线 OHLC 回测（**今天不算样本**：`hist = bars.filter(t < 行情日期)`；`minBars 120` 约半年才做）：
+
+| key | 名称 | 规则（回测口径） | 用户对应 |
+| --- | --- | --- | --- |
+| `overnight` | 隔日 T | 任意一天尾盘买 → 次日尾盘卖 | 「第一天买，第二天卖」 |
+| `dip_buy` | 逢跌买 | 当天跌 ≥2% → 尾盘买 → 次日尾盘卖 | 隔日 T 的条件版 |
+| `sell_spike` | 先卖后买 | 盘中冲高 ≥+1%（昨收×1.01 触价卖）→ 尾盘接回 | 「日间先卖后买」 |
+| `ma20_add` | 回踩加仓 | 收盘跌破 MA20 → 买 → 持 5 日 | 建议加仓 |
+| `breakout_add` | 突破加仓 | 收盘创 20 日新高 → 买 → 持 10 日 | 建议加仓 |
+| `baseline` | 基准 | 任意一天买 → 持 10 日 | 只作参照 |
+
+- **胜率** = **扣掉双边成本后**赚钱的比例；**平均** = 扣费后平均每次收益率（%）；**双边成本**沿用 T 点那套：股票 0.16% / ETF 0.06% / 指数 0.02%（指数不能直接买，只作参照）。
+  「先卖后买」的卖价用「昨收 × 1.01」这个**触价**（不是当天最高价），避免拿最高点当成交价。
+- **样本门槛** `minSamples = 20`：不到 20 次的打法只展示、不参与「胜率最高」也进不了「今天可做」的评选。
+- **今天触发**（同一套规则换成实时行情）：
+  `dip_buy` = 今日涨跌幅 ≤ −2%；`sell_spike` = 今日最高 ≥ 昨收×1.01；`ma20_add` = 现价 < MA20（含现价）；`breakout_add` = 现价 > 前 20 日最高；`overnight` 永远可做（所以它永远标「今天触发」）。
+- **结论算法**（`buildStrategyPlan` 里的 `verdict`）：
+  1. `strong` = 今天触发 且 样本 ≥20 且 扣费后平均 > 0 且 胜率 ≥ 52% → 取胜率最高的一条 → `add`（加仓）/ `t_overnight`（隔日 T）/ `t_sell`（先卖后买）；
+  2. 否则，若有「有条件才触发」的打法（四种里的）今天触发 → `none`，`why` 说清触发了哪条、为何不做（扣费后不赚 / 胜率不到 52%）；
+  3. 否则 → `none`，`why` 说「胜率最高的是 X，今天没到触发点」+ 隔日 T 每天可做但历史如何。
+- **best**：样本够且扣费后平均 > 0 里胜率最高的一条；都为负 → 退回「样本够里胜率最高」并标 `positive:false`。
+- **浮点坑**：`9.8/10−1 = −0.019999999999999907`，`<= −0.02` 会判 false → 回测里涨跌幅用百分比 + 1e-9 容差，触价用 `≥ target − 1e-6`。
+- **前端**：`WatchData.plan?: WatchPlan`；指数（`kind === "index"`）不显示「今日操作」（指数不能直接买卖），场外基金没有 `plan` 字段。
+
+**一个必须说的事实**：回测结果里「先卖后买（冲高 +1% 卖、尾盘接回）」在大多数票上是**负期望**（多数 40%–50% 胜率、平均每次 −0.2%~−0.6%）——
+A 股日内强势往往延续到收盘，冲高就卖、尾盘接回经常是卖飞；「隔日 T」无条件版也基本在 45%–53%、平均接近 0（扣费后为负）。
+真正跑出正期望的往往是「逢跌买」（部分票 60%+）和「突破加仓」（部分 ETF 60%–70%）；**不同票不一样**，所以按票回测、按票给结论，而不是给一个万能打法。
+这些都在页面上如实展示（胜率、平均、样本、基准都在），没有挑好看的数字。
+
+#### 3) 看盘页界面梳理（同一批改动）
+
+- **行情头重排**：名称放大到 `text-base` 加粗；价格 `text-2xl → text-3xl` 且和涨跌幅同一行；更新时刻跟在后面；
+  「今开 / 最高 / 最低 / 均价 / 量比 / 成交额」从一行 10px 小字 → **6 格数据条**（`QuoteStat`，`grid gap-px` 细线分隔，手机 3 列 / 桌面 6 列）；场外基金用 4 格（单位净值 / 净值日 / 近 N 日 / 我的买入均价）。
+- **周期切换**做成分段控件（`bg-secondary/60` 里面选中项 `bg-card shadow-sm`），和自动刷新状态一起靠右。
+- **分时说明**从 3 行压成 1 行（详细口径仍在 `title` 里）。
+- **tab 栏**：字号 12→13px、内边距微调、选中态加 `ring-1 ring-primary/20`；「今日操作」不占 tab，永远在图下面先看到。
+- 其余 tab（播报 / 复盘 / 方向评分 / T 点 / 历史形态）内容不变。
+
+**验证**：新增 `frontend/scripts/m-plan-e2e.mjs` **87 条**（`statOf` 扣费口径/边界；6 根小手算 `backtestPlays` 的隔日 T / 逢跌买 / 先卖后买；45 根手工序列核对回踩加仓 13 次、突破加仓 1 次、基准 35 次；
+250+ 根合成数据验证 verdict 的 `add` / `t_overnight` / `none`（弱触发、无触发、全亏 `best.positive=false`）分支；今日触发逐条核对；`days` 不含今天 / bars 含今天也会被剔掉；成本按品种；HTTP：`plan` 字段齐全、
+`enough = n≥20`、触发与行情自洽、ETF 0.06% / 股票 0.16% / 指数 0.02%、场外基金无 plan、5 分钟档与日 K 档同一份）。
+全套 **1513 条全过**（1426 + 87）。
+
 ## 7. 存储层（mysql-supabase.mjs）
 
 - 仅实现 handler 用到的链式子集：`from().select/insert/update/delete + eq/in/order/limit/single/maybeSingle`，thenable 返回 `{data, error}`（supabase-js 语义）。
@@ -2201,6 +2261,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | 宽基资金流（M11） | `functions/quotes.mjs` `BROAD_ETF_FAMILIES`/`fetchSseEtfShareMap()`；`functions/handler.mjs` `broadEtfFlow()`（§6.14） |
 | 趋势市判定与建议闸门（M13） | `functions/regime.mjs`（`trendOf/marketRegime/turningPoint/sectorTrend/gateAdvices` + `INDEX_UNIVERSE/SECTOR_UNIVERSE/GATE_CONFIG`，纯函数）；`functions/handler.mjs` `marketSnapshot()/cachedMarketBrief()/cachedBars()`（§6.16） |
 | 行业宽度（M14） | `functions/breadth.mjs`（`INDUSTRY_UNIVERSE/SECTOR_INDUSTRY_MAP/statsOf/scoreOf/zoneOf/industryBreadth/marketBreadth/mergeIndustries/sectorBreadthMap/withHistory`，纯函数）；`functions/handler.mjs` `breadthSnapshot()`；`functions/quotes.mjs` `fetchSw1Constituents()/fetchTradingDate()`（§6.17） |
+| 看盘今日操作（M38） | `functions/strategy.mjs`（`PLAN_CONFIG/PLAN_NOTE/PLAN_PLAY_LABELS/statOf/backtestPlays/buildStrategyPlan`，纯函数）；`functions/handler.mjs` `watchPayload()` 里的 `plan`；`frontend/src/views/Watch.tsx` `PlanCard`/`PlanRow`/`PlanBar`/`QuoteStat`（§6.42） |
 | 看盘历史形态（M37） | `functions/shape.mjs`（`SHAPE_CONFIG/SHAPE_NOTE/pearson/similarityLabel/summarizeFwd/buildShapeMatch`，纯函数）；`functions/handler.mjs` `watchPayload()` 里的 `shape`；`frontend/src/views/Watch.tsx` `ShapeCard`/`ShapeSpark`（§6.41） |
 | 总览今日提醒（M36） | `functions/alerts.mjs`（`TODAY_ALERT_CONFIG/priorRange/volState/alertFor/buildTodayAlerts`，纯函数）；`functions/handler.mjs` `todayAlertsPayload()/alertSession()/alertDailyBars()`；`frontend/src/views/Dashboard.tsx` 今日提醒区块（§6.40） |
 | 实时看盘（M15） | `functions/watch.mjs`（`HORIZONS/STRATEGY_WEIGHTS/INDEX_PRESETS/SECTOR_PROXIES/aggregateBars/emaSeries/macdSeries/atrSeries/bollingerSeries/swingPoints/supportResistance/buildForecast/SWING_CONFIG/buildSwingLine`，纯函数）；`functions/handler.mjs` `watchPayload()/watchPresetHits()/searchWatch()`；`functions/quotes.mjs` `fetchMinuteKline()/fetchMinuteKlineSina()/fetchMinuteKlineTencent()/searchSymbols()`（§6.18） |
@@ -2217,6 +2278,7 @@ refresh 闸门    ─→ marketSnapshot.regime.gated ? gateAdvices(advices, regi
 | M5 | 场外基金手续费：trades.fee/net_amount；成本含申购费；FIFO 赎回费 |
 | M4 | 定投 dca_plans；trades.source；盘中估算 |
 | M1–M3 | 基础持仓/交易/快照/建议/设置 + 规则引擎 v1 |
+| 2026-12-23 · M38 看盘「今日操作」+ 界面梳理 | 用户「重新梳理看盘功能，尤其做 T 功能，我一般第一天买第二天卖，或者日间先卖后买…能不能根据不同股票设计出胜率最高的策略，比如建议持仓、建议加仓…界面更好看一点」。看盘页 K 线下新「今日操作」卡（结论先行：可考虑加仓 / 可做隔日 T / 可做先卖后买 / 建议持仓不动 / 建议观望 + why + 胜率最高 + 5 种打法胜率条 + 今日触发 + 持有信息 + 基准）；`functions/strategy.mjs` 按个股 500 根日线回测（隔日 T、逢跌买、先卖后买、回踩加仓、突破加仓），胜率/平均都是扣双边成本后的口径，样本 <20 不参与评选；同步重排行情头（大价格、6 格数据条、分段周期切换、精简说明、tab 样式）。实测「先卖后买」在多数票上是负期望，页面如实展示。`m-plan` 87 条，全套 **1513 条全过** |
 | 2026-12-22 · M37 看盘「历史形态」 | 用户「看盘下面加个功能，历史形态」。看盘页签栏加第 5 个「历史形态」：最近 20 个交易日收盘走势，在 500 根日线（≈2 年）里找最像的 6 段（皮尔逊相关 0.5+、互不重叠、且那段的「之后 20 日」必须已在历史里走完），给出每段的相似度/区间涨跌/之后 5·10·20 日/后 10 日最高最低 + 三档汇总；手写 SVG 小图：实线形态 + 虚线之后 + 淡灰当前形态叠加。同时兜住两个行情坑：盘中用实时价覆盖今天未完成的 close；收盘后腾讯日线会撤掉今天那根 → 用实时行情拼一根补上（只给形态）。`m-shape` 79 条，全套 **1426 条全过** |
 | 2026-12-22 · M36 总览「今日提醒」 | 用户「在总览上加上今日提醒的功能，例如量能不够啊，或者突破放量啥的」。总览原来只有收盘后的「今日建议」，盘中没有任何「今天它怎么了」的提示。新增 `functions/alerts.mjs`：量比（腾讯，已按交易时间折算）+ 现价 vs **今天之前** 20 个交易日高低点 → 每只最多一条最要紧的提醒（放量突破/缩量突破/冲高回落/放量跌破新低/放量下跌/价涨量缩/量能不够/放量/涨跌≥3%…）；覆盖持仓场内 ∪ 自选场内，场外基金与积存金不进提醒但角注写明。`dashboard` 回包加 `today_alerts`（盘中 60s 缓存，休市/未开盘不拿昨天充今天）；前端总览加区块，点一条跳看盘带「← 返回「总览」」。新增 `m-alerts` 100 条，全套 **1348 条全过** |
 | 2026-12-10 · M35 分时线连续（空白分钟用前一笔价补齐） | 用户「sh589490 这个的分时图，跟啥似的，咋不连续呢」。不是画错，是冷门 ETF 有些分钟根本没有成交，1 分钟接口就不返回那根 bar，240 个槽空着 107 个，折线在这些空槽断成好几截。后端新增 `fillIntradayCloses()`（空槽补前一笔收盘价、只在首尾之间补、不往未来延伸、跨日丢弃），下发给前端 `intraday.closes`；`CandleChart` 加 `series` 优先画它，脚注说明补了几分钟。**只补线不补 K 线**：成交量柱、方向评分、T 点仍走真 bar。`m15` 380→**396**，全套 **1248 条全过** |

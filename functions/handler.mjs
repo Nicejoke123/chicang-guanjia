@@ -36,6 +36,7 @@ import { buildNewsDigest, fetchAnnouncementList, capGradeByNews, NEWS_NOTE } fro
 import { fetchFlashNews, fetchSinaFlash, buildHotPayload, HOT_NOTE } from "./hot.mjs";
 import { buildTodayAlerts, TODAY_ALERT_NOTE } from "./alerts.mjs";
 import { buildShapeMatch } from "./shape.mjs";
+import { buildStrategyPlan } from "./strategy.mjs";
 
 const json = (body, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -210,6 +211,9 @@ async function watchPayload(supabase, code, scale) {
     // 同一天：日线那根还没收完（盘中）→ 用实时价覆盖收盘价；日期对不上就不覆盖
     price: quoteDay && quoteDay === lastDailyDay ? q?.price : null,
   });
+  // M38 今日操作：按这只票近两年的日线回测 5 种打法（隔日 T / 逢跌买 / 先卖后买 / 回踩加仓 / 突破加仓），
+  // 给出各自的胜率、扣费后平均收益、样本数，以及「今天触发了哪条」和一句结论（见 functions/strategy.mjs）
+  const plan = buildStrategyPlan({ bars: dailyBars, quote: q, kind });
   const signals = buildWatchSignals({
     bars,
     quote: q,
@@ -266,6 +270,7 @@ async function watchPayload(supabase, code, scale) {
     tguard: buildTGuard({ quote: q, signals, market: quotes?.["sh000001"] ?? null }),
     review: buildReview({ bars: dailyBars, quote: q, flow: moneyFlow, minuteBars: m5?.bars ?? null, scale, isFund: false }),
     shape,
+    plan,
     sources: {
       candle: scale === 240 ? "daily" : (minute?.source ?? null),
       m1: m1?.source ?? null,

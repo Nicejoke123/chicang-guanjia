@@ -968,6 +968,53 @@ export type WatchShape = {
   };
 };
 
+// ---------- 今日操作（M38）：按个股两年日线回测几种打法 → 胜率 + 今日触发 + 一句结论 ----------
+/** 一种打法：winRate / avgNet 都是「扣掉双边成本」之后的口径（%）；todayTrigger = 今天的行情是否满足它的条件 */
+export type WatchPlanPlay = {
+  key: "overnight" | "dip_buy" | "sell_spike" | "ma20_add" | "breakout_add";
+  name: string;
+  rule: string;
+  group: "t" | "add";
+  n: number;
+  winRate: number | null;
+  avgNet: number | null;
+  best: number | null;
+  worst: number | null;
+  /** 样本是否 ≥ 20 次（不够就不参与「胜率最高」和「今天可做」的评选） */
+  enough: boolean;
+  todayTrigger: boolean;
+  todayNote: string;
+};
+
+/** 今日操作：plays 按胜率从高到低；baseline 是「随便买持 10 日」的参照；verdict 是今天的结论 */
+export type WatchPlan = {
+  ok: boolean;
+  reason?: string;
+  kind?: string;
+  /** 双边成本（%） */
+  costPct?: number;
+  from?: string;
+  to?: string;
+  asOf?: string;
+  days?: number;
+  ma20?: number | null;
+  hi20?: number | null;
+  plays?: WatchPlanPlay[];
+  baseline?: {
+    key: string; name: string; rule: string;
+    n: number; winRate: number | null; avgNet: number | null; best: number | null; worst: number | null;
+  };
+  best?: { key: string; name: string; rule: string; winRate: number; avgNet: number; n: number; positive: boolean } | null;
+  verdict?: {
+    key: "add" | "t_overnight" | "t_sell" | "none";
+    label: string;
+    tone: "up" | "muted";
+    playKey: string | null;
+    why: string;
+  };
+  note?: string;
+};
+
 export type WatchData = {
   ok: boolean;
   code: string;
@@ -1010,6 +1057,8 @@ export type WatchData = {
   review?: WatchReview | null;
   /** 历史形态：按日线，最近 20 个交易日收盘走势 vs 历史相似段；场外基金没有 */
   shape?: WatchShape | null;
+  /** 今日操作：按个股两年日线回测几种打法 → 胜率最高的是哪种 + 今天触发没有；场外基金没有 */
+  plan?: WatchPlan | null;
   /** 做 T 闸门：今天能不能低吸 */
   tguard?: TGuard | null;
   sources: { candle: string | null; m1: string | null; m5: string | null; flow?: string | null };

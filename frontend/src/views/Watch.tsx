@@ -19,8 +19,8 @@ import { Button } from "@/components/ui/button";
 import { fmtNum, fmtPct } from "../shared";
 import { useCountUp } from "../motion";
 import type {
-  PositionView, TGuard, WatchData, WatchHorizon, WatchReview, WatchReviewTone, WatchSearchResult,
-  WatchShape, WatchSignalAlert, WatchSignals, WatchTPoint, WatchTPoints, WatchlistEntry,
+  PositionView, TGuard, WatchData, WatchHorizon, WatchPlan, WatchPlanPlay, WatchReview, WatchReviewTone,
+  WatchSearchResult, WatchShape, WatchSignalAlert, WatchSignals, WatchTPoint, WatchTPoints, WatchlistEntry,
 } from "../types";
 
 const SCALES = [
@@ -625,6 +625,140 @@ function ShapeCard({ shape, scale }: { shape: WatchShape; scale: number }) {
   );
 }
 
+// ---- 今日操作（M38）----
+// 结论先行：先说「今天该怎么做」，再把这只票近两年 5 种打法的胜率摊开（胜率都是扣完双边成本后的）。
+// 数字和文案全来自后端 plan（functions/strategy.mjs），前端只负责排版；不是预测、不保证。
+const PLAN_VERDICT_TONE: Record<string, string> = {
+  up: "border-primary/45 bg-primary/[0.06]",
+  muted: "border-border bg-secondary/30",
+};
+
+// 行情头下面的小数据格（开/高/低/均价/量比/成交）
+function QuoteStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0 bg-secondary/30 px-2.5 py-1.5">
+      <p className="text-[10px] text-muted-foreground">{label}</p>
+      <p className="num mt-0.5 truncate text-xs font-medium">{value}</p>
+    </div>
+  );
+}
+
+// 胜率条：金色填充 + 中间那道 50% 小刻度（过半才算有优势）
+function PlanBar({ value }: { value: number | null }) {
+  const w = Math.max(0, Math.min(100, value ?? 0));
+  return (
+    <div className="relative h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-secondary sm:w-24">
+      <div className="h-full rounded-full bg-primary/75" style={{ width: `${w}%` }} />
+      <i className="absolute left-1/2 top-0 h-full w-px bg-card/80" aria-hidden="true" />
+    </div>
+  );
+}
+
+function PlanRow({ p, isBest }: { p: WatchPlanPlay; isBest: boolean }) {
+  const wr = p.winRate ?? 0;
+  const pos = (p.avgNet ?? 0) > 0;
+  const good = p.enough && p.todayTrigger && pos && wr >= 52;
+  return (
+    <div className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border px-2.5 py-2 transition-colors ${
+      good ? "border-primary/45 bg-primary/[0.05]" : p.todayTrigger ? "border-border bg-secondary/40" : "border-border/60 bg-secondary/15"
+    }`}>
+      <div className="min-w-0 flex-1 basis-[220px]">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className="text-xs font-medium">{p.name}</span>
+          <span className="text-[10px] text-muted-foreground">{p.rule}</span>
+          {isBest && <span className="rounded bg-primary/10 px-1 py-0.5 text-[9px] leading-none text-primary">胜率最高</span>}
+          {p.todayTrigger && (
+            <span className={`rounded px-1 py-0.5 text-[9px] leading-none ${
+              good ? "bg-primary text-primary-foreground" : "bg-secondary text-muted-foreground"
+            }`}>今天触发</span>
+          )}
+        </div>
+        {p.todayTrigger && p.todayNote && (
+          <p className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground">{p.todayNote}</p>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <PlanBar value={p.winRate} />
+        <span className="num w-[50px] text-right text-xs font-medium">{p.winRate == null ? "--" : `${p.winRate}%`}</span>
+        <span className={`num w-[54px] text-right text-[11px] ${pos ? "text-up" : "text-down"}`}>{signedPct(p.avgNet)}</span>
+        <span className="num w-[42px] text-right text-[10px] text-muted-foreground">{p.n} 次</span>
+      </div>
+    </div>
+  );
+}
+
+function PlanCard({ plan, held }: { plan: WatchPlan; held: PositionView | null }) {
+  if (!plan.ok) {
+    return (
+      <section className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
+        <h3 className="text-sm font-medium">今日操作</h3>
+        <p className="mt-2 text-xs text-muted-foreground">{plan.reason ?? "样本不足，今天给不出操作参考。"}</p>
+        {plan.note && <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">{plan.note}</p>}
+      </section>
+    );
+  }
+  const v = plan.verdict;
+  if (!v) return null;
+  const plays = [...(plan.plays ?? [])].sort((a, b) => (b.winRate ?? -1) - (a.winRate ?? -1));
+  const actionable = v.key !== "none";
+  const headline = actionable ? v.label : (held ? "建议持仓不动" : "建议观望");
+  const best = plan.best;
+  const cost = held ? Number(held.cost_price) : NaN;
+  return (
+    <section className="anim-rise d2 rounded-xl border border-border bg-card p-3 lg:p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">今日操作</h3>
+        <span className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[10px] text-muted-foreground">
+          按这只票近两年日线回测{plan.days ? ` · ${plan.days} 个交易日` : ""}
+        </span>
+      </div>
+
+      {/* 结论 */}
+      <div className={`mt-2.5 rounded-xl border px-3.5 py-3 ${PLAN_VERDICT_TONE[v.tone] ?? PLAN_VERDICT_TONE.muted}`}>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className={`rounded-lg px-2.5 py-1 text-sm font-semibold ${
+            actionable ? "bg-primary text-primary-foreground" : "bg-secondary text-foreground"
+          }`}>{headline}</span>
+          {!actionable && <span className="text-[11px] text-muted-foreground">{v.label}</span>}
+          {held && (
+            <span className="ml-auto text-[10px] text-muted-foreground">
+              你持有 <span className="num text-foreground">{fmtNum(Number(held.quantity), 0)}</span> 份
+              {Number.isFinite(cost) && cost > 0 && (
+                <> · 成本 <span className="num text-foreground">{cost.toFixed(cost >= 10 ? 2 : 3)}</span></>
+              )}
+            </span>
+          )}
+        </div>
+        <p className="mt-2 text-xs leading-relaxed text-foreground/85">{v.why}</p>
+      </div>
+
+      {/* 胜率最高 */}
+      {best && (
+        <p className="mt-2.5 text-[11px] leading-relaxed text-muted-foreground">
+          近两年胜率最高：<span className="font-medium text-foreground">{best.name}</span>
+          <span className="num"> {best.winRate}%</span>（{best.n} 次，平均{" "}
+          <span className={`num ${best.avgNet > 0 ? "text-up" : "text-down"}`}>{signedPct(best.avgNet)}</span>）
+          {!best.positive && " —— 但扣费后平均是亏的，别照做。"}
+        </p>
+      )}
+
+      {/* 打法对比（按胜率从高到低） */}
+      <div className="mt-2.5 space-y-1.5">
+        {plays.map((p) => <PlanRow key={p.key} p={p} isBest={best?.key === p.key} />)}
+      </div>
+
+      {plan.baseline && (
+        <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">
+          基准（{plan.baseline.rule}）：<span className="num">{plan.baseline.winRate ?? "--"}%</span> 赚钱 · 平均{" "}
+          <span className={`num ${(plan.baseline.avgNet ?? 0) > 0 ? "text-up" : "text-down"}`}>{signedPct(plan.baseline.avgNet)}</span>
+          {" "}· {plan.baseline.n} 次 —— 打法要跑赢它才算真有优势。
+        </p>
+      )}
+      {plan.note && <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">{plan.note}</p>}
+    </section>
+  );
+}
+
 function HorizonCard({ h, decimals }: { h: WatchHorizon; decimals: number }) {
   const top = [...h.votes].sort((a, b) => Math.abs(b.score * b.weight) - Math.abs(a.score * a.weight)).slice(0, 3);
   return (
@@ -1001,6 +1135,8 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
   const decimals = decimalsFor(price);
   const overall = data?.forecast?.overall;
   const levels = data?.forecast?.levels;
+  // 当前标的是否在持仓里：今日操作的结论据此说「建议持仓不动」还是「建议观望」
+  const heldPosition = useMemo(() => (positions ?? []).find((p) => p.code === code) ?? null, [positions, code]);
   // 分时只画当天：日内走势就该是一个交易日的一段，跨日拼在一起反而误导。
   // 当天一根都没有（盘前 / 非交易日）就返回空数组，交给空状态说清楚，不拿昨天凑数。
   const kd = useMemo(() => {
@@ -1256,10 +1392,10 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
 
       {/* 行情头 + K 线 */}
       <div className="card-lift anim-rise d1 rounded-xl border border-border bg-card p-3 lg:p-4">
-        <div className="flex flex-wrap items-end justify-between gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="truncate text-sm font-medium">{nameOf}</h2>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <h2 className="truncate text-base font-semibold tracking-tight">{nameOf}</h2>
               <span className="num rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">{code}</span>
               {/^(sh|sz|bj)\d{6}$/.test(code) && (
                 <button type="button" onClick={() => void toggleWatch(code, nameOf)}
@@ -1276,49 +1412,33 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
                 }`}>{data.market.label}</span>
               )}
             </div>
-            <div className="mt-1 flex items-baseline gap-2">
-              <span className={`num text-2xl font-semibold tracking-tight ${pct == null ? "" : pct > 0 ? "text-up" : pct < 0 ? "text-down" : ""}`}>
+            <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className={`num text-3xl font-semibold leading-none tracking-tight ${pct == null ? "" : pct > 0 ? "text-up" : pct < 0 ? "text-down" : ""}`}>
                 {price == null ? "--" : fmtNum(shownPrice, decimals)}
               </span>
-              <span className={`num text-sm ${pct == null ? "text-muted-foreground" : pct > 0 ? "text-up" : pct < 0 ? "text-down" : "text-muted-foreground"}`}>
+              <span className={`num text-sm font-medium ${pct == null ? "text-muted-foreground" : pct > 0 ? "text-up" : pct < 0 ? "text-down" : "text-muted-foreground"}`}>
                 {fmtPct(pct)}
               </span>
-            </div>
-            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground">
-              {isFund ? (
-                <>
-                  <span>单位净值 {fmtNum(price, decimals)}</span>
-                  <span>净值日 {data?.quote?.quoteTime ?? "--"}</span>
-                  <span>近 {kd.length} 个交易日</span>
-                  {costLine != null && <span>我的买入均价 {fmtNum(costLine, decimals)}</span>}
-                  {markers.length > 0 && <span className="text-success">图上 {markers.length} 个买卖点</span>}
-                </>
-              ) : (
-                <>
-              <span>开 {fmtNum(data?.quote?.open, decimals)}</span>
-              <span>高 {fmtNum(data?.quote?.high, decimals)}</span>
-              <span>低 {fmtNum(data?.quote?.low, decimals)}</span>
-              <span>均价 {fmtNum(data?.quote?.avgPrice, decimals)}</span>
-              <span>量比 {data?.quote?.volumeRatio ?? "--"}</span>
-              <span>成交 {data?.quote?.amount != null ? `${(data.quote.amount / 1e4).toFixed(2)} 亿` : "--"}</span>
-              {data?.market?.as_of && <span>更新 {data.market.as_of.slice(11, 19)}</span>}
-                </>
+              {!isFund && data?.market?.as_of && (
+                <span className="text-[10px] text-muted-foreground">更新 {data.market.as_of.slice(11, 19)}</span>
               )}
             </div>
           </div>
           <div className="flex flex-col items-end gap-1.5">
-            <div className="flex flex-wrap justify-end gap-1">
-              {!isFund && SCALES.map((s) => (
-                <button key={s.value} type="button" onClick={() => setScale(s.value)}
-                  className={`tab-pill rounded-md px-2 py-1 text-[11px] transition-colors ${
-                    scale === s.value
-                      ? "bg-primary/10 font-medium text-primary"
-                      : "text-muted-foreground hover:bg-secondary/60"
-                  }`}>
-                  {s.label}
-                </button>
-              ))}
-            </div>
+            {!isFund && (
+              <div className="flex flex-wrap justify-end gap-0.5 rounded-lg bg-secondary/60 p-0.5">
+                {SCALES.map((s) => (
+                  <button key={s.value} type="button" onClick={() => setScale(s.value)}
+                    className={`tab-pill rounded-md px-2 py-1 text-[11px] transition-colors ${
+                      scale === s.value
+                        ? "bg-card font-medium text-primary shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}>
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            )}
             {isFund ? (
               <span className="rounded-full border border-border px-2 py-0.5 text-[10px] text-muted-foreground">
                 场外基金 · 每日净值 · 不做日内
@@ -1338,6 +1458,27 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
               </span>
             ))}
           </div>
+        </div>
+
+        {/* 关键数据条：开 / 高 / 低 / 均价 / 量比 / 成交 —— 六个小格，比一行 10px 文字好扫 */}
+        <div className={`mt-2.5 grid gap-px overflow-hidden rounded-lg border border-border bg-border ${isFund ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3 sm:grid-cols-6"}`}>
+          {isFund ? (
+            <>
+              <QuoteStat label="单位净值" value={fmtNum(price, decimals)} />
+              <QuoteStat label="净值日" value={String(data?.quote?.quoteTime ?? "--")} />
+              <QuoteStat label="近 N 个交易日" value={`${kd.length} 个交易日`} />
+              <QuoteStat label="我的买入均价" value={costLine != null ? fmtNum(costLine, decimals) : "--"} />
+            </>
+          ) : (
+            <>
+              <QuoteStat label="今开" value={fmtNum(data?.quote?.open, decimals)} />
+              <QuoteStat label="最高" value={fmtNum(data?.quote?.high, decimals)} />
+              <QuoteStat label="最低" value={fmtNum(data?.quote?.low, decimals)} />
+              <QuoteStat label="均价" value={fmtNum(data?.quote?.avgPrice, decimals)} />
+              <QuoteStat label="量比" value={data?.quote?.volumeRatio != null ? Number(data.quote.volumeRatio).toFixed(2) : "--"} />
+              <QuoteStat label="成交额" value={data?.quote?.amount != null ? `${(data.quote.amount / 1e4).toFixed(2)} 亿` : "--"} />
+            </>
+          )}
         </div>
 
         <div className="mt-2.5">
@@ -1369,10 +1510,8 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
           )}
         </div>
         {isIntraday && (
-          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground" title={intraday?.note}>
-            分时固定一天（09:31–11:30 + 13:01–15:00 正好 240 格），不缩放、图上也
-            没有「根数」可调；虚线是阻力/支撑（当日高低、昨收、均价、5 分钟结构高低点），
-            均价线是当日成交均价。这些位置是公开量价算出来的参考，不是「到了就会反弹」的必到点。
+          <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground" title={intraday?.note}>
+            分时固定一天 240 格（09:31–11:30 + 13:01–15:00），不缩放；虚线是支撑 / 压力（位置参考，不是必到点），均价线是当日成交均价。
           </p>
         )}
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
@@ -1432,16 +1571,22 @@ export default function Watch({ initialCode, userId, notify, positions, onChange
         )}
       </div>
 
+      {/* 今日操作（M38）：结论先行 —— 今天该怎么做 + 这只票近两年各打法胜率（都扣完双边成本） */}
+      {/* 指数本身不能直接买卖（没有「买指数」这回事），不给「操作」结论；要看就看对应 ETF */}
+      {data?.plan && data.kind !== "index" && <PlanCard plan={data.plan} held={heldPosition} />}
+
       {/* K 线下方几块内容收成 tab：播报 / 复盘 / 方向评分 / T 点 / 历史形态 */}
       {cardTabs.length > 1 && (
-        <div className="anim-rise d2 flex flex-wrap items-center gap-1 rounded-xl border border-border bg-card p-1">
+        <div className="anim-rise d2 flex flex-wrap items-center gap-1 rounded-xl border border-border bg-card p-1.5">
           {cardTabs.map((t) => (
             <button
               key={t.key}
               type="button"
               onClick={() => pickTab(t.key)}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition-colors ${
-                tab === t.key ? "bg-primary/10 font-medium text-primary" : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] transition-colors ${
+                tab === t.key
+                  ? "bg-primary/10 font-medium text-primary ring-1 ring-inset ring-primary/20"
+                  : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
               }`}
             >
               {t.label}
